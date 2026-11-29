@@ -81,7 +81,7 @@ You can verify MCP in a few ways:
 
 - Hermes banner/status should show MCP integration when configured
 - ask Hermes what tools it has available
-- use `/reload-mcp` after config changes
+- use `/reload mcp` after config changes
 - check logs if the server failed to connect
 - run `hermes mcp test <server>` from a shell — it connects, lists the
   discovered tools, and exits `0` on a completed connect, `1` when the
@@ -160,7 +160,7 @@ hermes mcp test chrome-devtools-win
 Then start a fresh Hermes session or run:
 
 ```text
-/reload-mcp
+/reload mcp
 ```
 
 ### Typical prompt
@@ -427,7 +427,7 @@ tools:
 Then reload:
 
 ```text
-/reload-mcp
+/reload mcp
 ```
 
 ### Phase 3: add a second server with different policy
@@ -485,7 +485,7 @@ Examples:
 ### Reload after config changes
 
 ```text
-/reload-mcp
+/reload mcp
 ```
 
 Do this after changing:
