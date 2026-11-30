@@ -23,10 +23,17 @@ platform-gated features are supported), see **[Platform Support](./platform-supp
 :::
 
 ## Quick Install
-### Desktop packages on macOS or Windows
+### Desktop packages on macOS, Windows, and Linux
 
-Download the package for your platform from the
-[Hermes website](https://hermes-agent.nousresearch.com/).
+Download the macOS or Windows package from the
+[Hermes website](https://hermes-agent.nousresearch.com/). Linux AppImages are
+built on canary and opt-in `--with linux` stable releases, but no download page
+lists them yet. Until one does, install Hermes on Linux with
+[`install.sh`](#linux--macos--wsl2), or build an AppImage yourself with
+`scripts/build-bundle.sh` (see the
+[desktop build guide](https://github.com/NousResearch/hermes-agent/blob/main/apps/desktop/BUILDING.md)).
+A local build is a one-off commit build: its CLI command is
+`hermes-<short-sha>`, and it does not update itself.
 
 - **Windows (Windows 11 22H2 / `10.0.22621.0` or later, x64 or ARM64):**
   install from the Microsoft Store, or download the `.appinstaller` file and
@@ -36,6 +43,22 @@ Download the package for your platform from the
 - **macOS (macOS 13 Ventura or later, Apple Silicon `arm64`):** open the DMG,
   then copy `Hermes Agent.app` to Applications. The ZIP artifact carries the
   signed app used by the in-app updater.
+- **Linux (AppImage, `x86_64` or `arm64`):** make the `.AppImage` executable
+  (`chmod +x HermesBundled-*.AppImage`) and run it. Requires **Ubuntu 22.04 /
+  Debian 12 (`glibc 2.35`)** or later on `x86_64` (optional CUDA/ROCm local
+  inference engines require `glibc 2.38`),
+  or **Ubuntu 24.04 / Debian 13 (`glibc 2.39`)** or later on `arm64`. On the
+  first launch of each build from its FUSE mount, the AppImage unpacks its
+  bundled `agent-payload` into
+  `$XDG_DATA_HOME/hermes/bundles/<version>-<commit>-<build time>/`
+  (`~/.local/share/hermes/bundles/` when `XDG_DATA_HOME` is unset), so CLI
+  symlinks (`~/.local/bin/`) and the background gateway remain usable after the
+  AppImage exits. An extracted AppImage makes no copy and runs the payload in
+  place (see the note below). A daily canary updates the Linux in-app updater
+  feeds only when both AppImages pass its install smoke. A stable release cut
+  with `--with linux` moves them only after it publishes, and only when the
+  stable sequencer's reconcile finds the receipt recording that both passed;
+  otherwise the stable feeds stay where they were.
 
 Bundled packages contain the agent, Python, supported dependencies, and prebuilt
 interfaces. First launch does not build that base runtime. Provider access and
@@ -54,6 +77,7 @@ from **Settings → Gateways**; see
 :::note Desktop bundle OS requirements and fallbacks
 - **macOS Desktop Bundle:** requires **macOS 13 Ventura or later on Apple Silicon (`arm64`)**. Intel (x86_64) Macs and macOS 12 Monterey or earlier are not supported by the desktop bundle — use the [CLI / source installer (`install.sh`)](#linux--macos--wsl2) below.
 - **Windows Desktop Bundle (Microsoft Store & `.appinstaller` MSIX):** requires **Windows 11 22H2 or later (`10.0.22621.0`)**, x64 or ARM64. On Windows 10 or Windows 11 earlier than 22H2, use the [Windows source installer (`install.ps1`)](#windows-native) below or [WSL2](../user-guide/windows-wsl-quickstart.md).
+- **Linux Desktop AppImage:** requires **Ubuntu 22.04 / Debian 12 (`glibc 2.35+`)** on `x86_64` (CUDA/ROCm local engines need `glibc 2.38+`) or **Ubuntu 24.04 / Debian 13 (`glibc 2.39+`)** on `arm64`, with FUSE (`libfuse2` / FUSE 3) or `--appimage-extract-and-run`. Under `--appimage-extract-and-run` the app runs from a temporary extraction that is deleted when it quits (unless `NO_CLEANUP` is set), so CLI links and the background gateway stop working then. Older glibc systems, musl distros, and headless servers use [`install.sh`](#linux--macos--wsl2) below.
 :::
 
 ### Without Hermes Desktop:
@@ -125,7 +149,8 @@ directory; a failed step prints its last lines and the log path. CI (`CI` or
 |---|---|---|---|
 | POSIX source script | `~/.hermes/hermes-agent/` | `~/.local/bin/hermes` wrapper | `~/.hermes/` |
 | Windows source script | `%LOCALAPPDATA%\hermes\hermes-agent\` | `%LOCALAPPDATA%\hermes\bin\` | `%LOCALAPPDATA%\hermes\` |
-| Desktop bundle | Inside the installed app package | Packaged launchers; Windows execution aliases | Platform default Hermes data directory |
+| Desktop bundle (macOS / Windows) | Inside the installed app package | Packaged launchers; Windows execution aliases | Platform default Hermes data directory |
+| Linux AppImage bundle | `agent-payload` unpacked on each build's first FUSE-mounted launch into `$XDG_DATA_HOME/hermes/bundles/<version>-<commit>-<build time>/` (default `~/.local/share/hermes/bundles/`); an extracted AppImage runs it in place | Symlinks in `~/.local/bin/`: `hermes` (stable), `hermes-canary` (canary), `hermes-<short-sha>` (local and other commit builds) | `~/.hermes/` |
 | Docker | `/opt/hermes/` | Image entrypoint and `hermes` shim | Mounted `/opt/data/` |
 | Termux APT | `$PREFIX/lib/hermes-agent/` | Symlinks in `$PREFIX/bin/` | `~/.hermes/` |
 
@@ -879,6 +904,7 @@ Choose the update method for the installation that is running:
 | Windows sideload MSIX | The desktop Update control and Windows App Installer. |
 | Microsoft Store package | Microsoft Store updates. |
 | macOS bundled app | The desktop Update control, through `electron-updater`. |
+| Linux bundled AppImage | The desktop Update control, through `electron-updater` (`AppImageUpdater`). |
 | Docker image | Pull the chosen image and recreate the container with the same data mount. |
 | Nix | Update the flake/profile and rebuild. |
 | Termux APT | `pkg update`, then `pkg upgrade hermes-agent`. |
@@ -932,10 +958,13 @@ is baked into the package (see below).
 ### Bundled desktop updates
 
 Packaged desktop bundles require **macOS 13 Ventura or later on Apple Silicon
-(`arm64`)** (`Hermes Agent.app`) or **Windows 11 22H2 or later (`10.0.22621.0`)**,
-x64 or ARM64 (both Microsoft Store and `.appinstaller` MSIX). Intel Macs and
-macOS 12 or earlier use the CLI / source installer (`install.sh`); Windows 10
-and Windows 11 earlier than 22H2 use `install.ps1` or
+(`arm64`)** (`Hermes Agent.app`), **Windows 11 22H2 or later (`10.0.22621.0`)**,
+x64 or ARM64 (both Microsoft Store and `.appinstaller` MSIX), or **Linux**
+AppImage on **Ubuntu 22.04 / Debian 12 (`glibc 2.35+`)** for `x86_64` (CUDA/ROCm
+local inference engines need `glibc 2.38+`) or **Ubuntu 24.04 / Debian 13
+(`glibc 2.39+`)** for `arm64`. Intel Macs, macOS 12 or earlier, and older/musl
+Linux systems use the CLI / source installer (`install.sh`); Windows 10 and
+Windows 11 earlier than 22H2 use `install.ps1` or
 [WSL2](../user-guide/windows-wsl-quickstart.md).
 
 On Windows, the sideload app checks the registered App Installer source. Apply
@@ -948,6 +977,22 @@ On macOS, apply downloads the signed ZIP update and waits for Squirrel.Mac to
 accept the signed app before stopping backends. Only that apply
 flow requests install and relaunch. An ordinary quit does not install a pending
 download. Download or verification failures leave backends running.
+
+On Linux, AppImage builds check their channel feed (`releases/linux/<channel>/<channel>-linux{,-arm64}.yml`)
+through `electron-updater` (`AppImageUpdater`). Apply first checks that the
+AppImage's folder is writable; if it is not, Apply stops and asks you to download
+the new AppImage and replace the file yourself. Otherwise it downloads the update
+(a differential download against the AppImage's embedded blockmap when the feed
+entry lists its `blockMapSize`, else, or if that fails, the full image), stops app-owned
+backends, moves the new AppImage into the same folder, and relaunches into the
+new version (which, when it runs from its FUSE mount, unpacks its `agent-payload`
+into a new `$XDG_DATA_HOME/hermes/bundles/<version>-<commit>-<build time>/`
+directory and updates CLI links). A versioned file name such as
+`HermesBundled-<version>-linux-x86_64.AppImage` gives way to the new version's
+file name, and the old file is removed once the new one is in place; a file name
+without a version number is kept.
+An ordinary quit does not install a pending download, and local builds without a
+baked feed URL are replaced externally.
 
 Store packages use the Store instead of either sideload feed. A broken or
 unavailable update check must not be interpreted as "already up to date."
@@ -968,6 +1013,12 @@ time. The sizes below are approximate and change between releases:
   your host architecture and apply differential block updates between releases,
   so incremental downloads are typically smaller than a fresh install, followed
   by local package deployment.
+- **Linux (AppImage):** full AppImages are ~1.88 GiB (`x86_64`) and ~1.72 GiB
+  (`arm64`). In-app updates download only the changed blocks, using HTTP range
+  requests against the AppImage's embedded blockmap, when the feed entry lists
+  its `blockMapSize`; otherwise, or if that download fails, they fetch the full
+  image. Either is followed by the new build's payload copy under `$XDG_DATA_HOME/hermes/bundles/`
+  on its first FUSE-mounted launch.
 
 Stable and canary desktop bundles are separate applications. Installing canary
 does not replace stable, including on Windows with MSIX. Each application keeps
@@ -42599,6 +42650,10 @@ the remaining cooldown (or the `hermes auth add <provider>` re-login for a dead 
 "No inference provider is configured yet" wizard is offered only when the resolver finds nothing
 configured at all.
 
+## Agent-CLI providers (several logins in one profile)
+
+A provider plugin that runs an agent CLI (for example the Claude Subscription DirectSDK plugin, which runs Claude Code) can pool that CLI's logins the same way: `hermes auth add <provider>` stores one row per login (the plugin decides what a row is: a CLI config directory, or a long-lived token), and every request, auxiliary call and rotation hands the selected row to the CLI. A usage-limit error benches that login until its reset time and the next request uses the next login; a signed-out login shows as `signed out (left rotation; sign in again)` in `hermes auth list` and is skipped. `credential_pool_strategies` applies to them like any pool: the pick moves on each runtime resolution, not each turn (a chat keeps the login it started on until that login is benched; a one-shot run can resolve more than once), and every resolution is saved, so `least_used` and `round_robin` balance across sessions, one-shot runs and processes. Keep the default `fill_first` for these: every switch to another account starts with a cold prompt cache there. When every login is cooling down or signed out, the turn is refused with the soonest reset instead of running the CLI on its default login; an auxiliary task (titles, compression) with a `fallback_chain` uses that backup instead. A signed-out login stays in the pool (it is not pruned after a day like a dead API key), so the profile keeps refusing until you sign it in again or `hermes auth remove` it. These logins belong to the profile that added them: unlike API keys, a named profile never falls back to the root profile's rows, so its own login (and the plugin's profile-isolation setting) still applies.
+
 ## Custom Endpoint Pools
 
 Custom OpenAI-compatible endpoints (Together.ai, RunPod, local servers) get their own pools, keyed by the endpoint name from the `providers:` dict in config.yaml (or the legacy `custom_providers` list, which is auto-migrated).
@@ -69462,6 +69517,18 @@ class MyAgentProfile(ProviderProfile):
 
 Keep the class attributes in step with the profile's `process_*` fields. Override `_handle_server_message(msg, *, process, cwd, text_parts, reasoning_parts, allow_file_requests=True)` to render extra `session/update` kinds (call `super()` for the rest). `hermes_cli.auth.resolve_external_process_provider_credentials(name)` returns the resolved `command`/`args`/`base_url` for a `fetch_models()` probe.
 
+### Several logins in one profile (credential pool)
+
+An agent CLI keeps its login outside Hermes (a config directory, a keychain entry, a long-lived token), so by default one profile means one login. To let a user put several of their logins in one profile, ship an `auth_handler` whose `add` step stores one credential-pool row per login (`agent.credential_pool.load_pool(name).add_entry(PooledCredential(...))`). The row's `access_token` is whatever names that login to your CLI: a token, or a reference such as `my-cli-config-dir:/home/u/.my-cli-work`. Core then does the rest with the pool's own machinery:
+
+| Step | What core does |
+|---|---|
+| Every client | The main agent, its rebuild after a rotation, and the auxiliary client (titles, compression, vision) call `create_client(api_key=<row>, command=..., args=...)` with a pooled row: the runtime picks it through the pool's selection (so `credential_pool_strategies` applies), and the auxiliary client uses the main agent's row while it is in rotation (else the row the pool would serve, read without moving the pool). With an empty pool, `api_key` is the placeholder (the provider id) and your client keeps its default login; a pool whose every row is benched or signed out refuses the request instead (`AuthError`, code `model_rate_limited` naming the soonest reset, or a sign-in-again message), so the CLI never falls back to its default login, which is another account or none. An auxiliary task then moves on to its `fallback_chain` / the main fallback providers. `agent.credential_pool_plugin.external_process_pool_key(name)` returns that same row for spawns core does not make (setup probes, `/usage`), or `None`; a plugin can also import it to detect a Hermes that has this seam. |
+| Usage limit | An error with `status_code = 429` (a `body` with `resets_at` epoch seconds sets the bench until then) benches the row and the next request rotates to the next one, after one retry (at once when the error carries the rejected plan window's `anthropic-ratelimit-unified-*` headers as `response.headers`); `status_code = 402` rotates at once. The default `fill_first` strategy stays on the first row until it is benched, which keeps the prompt cache warm on one account; `round_robin` and `least_used` move on each runtime resolution (not each turn: a session keeps its row until it is benched; a one-shot run can resolve more than once), and each pick is saved under the auth-store lock, so concurrent processes advance it too. |
+| Signed out | An error with `status_code = 401` and `body = {"type": "invalid_token"}` (any reason in the pool's terminal set) takes the row out of rotation; `hermes auth list` shows it as signed out until `hermes auth reset <name> <row>`. |
+
+`hermes auth list/remove/reset/priority` stay core's. Rows are per profile, and a named profile never reads an agent CLI's rows through the root `auth.json` fallback that API-key pools use (`hermes_cli.auth_plugin_providers.pool_is_per_profile`). Rotation happens between requests (core builds a new client), so a client keeps one login for its whole life.
+
 `agent.copilot_acp_client.CopilotACPClient` is a deprecated alias of `ACPClient` with the old GitHub Copilot launch defaults. The module keeps its whole former surface for listed catalog plugins pinned to it (`ACP_MARKER_BASE_URL`, its former private helpers, `subprocess` for `Popen` patching); the first access of any of its names warns once per process. Subclass `ACPClient` instead (set `placeholder_model` to your own placeholder id). The alias stays for at least two minor releases.
 
 ### Picker rows for non-api-key plugins
@@ -71392,10 +71459,11 @@ plugin's own tools, and spends your main model's tokens."
 ### Signature and rules
 
 `ctx.fork_session(token, prompt, *, tools=(), max_iterations=8,
-input_budget=None, task=None, timeout=None)` returns a handle, or `None`
+input_budget=None, task=None, timeout=None, on_tool=None)` returns a handle, or `None`
 when nothing was started.
 
-* `token` is `post_llm_call`'s `side_question_token`: the [lease
+* `token` is `post_llm_call`'s `side_question_token` (or a slash command's,
+  see [From a slash command](#from-a-slash-command)): the [lease
   rules](#lease-rules) above apply unchanged. One token backs one request
   per turn, a side question *or* a fork, shared by every plugin;
   unattended turns (cron, subagents) get none; another profile's plugin
@@ -71411,7 +71479,8 @@ when nothing was started.
   registered with `register_tool` (the name's current registration is
   this plugin's, and Hermes dispatches it to the tool registry), plus
   the core tools Hermes marks fork-safe in one central list (currently
-  none). Every other tool is outside it: another plugin's tools, every
+  none), plus the core tools the user grants this plugin by name in
+  `plugins.entries.<plugin id>.fork_tools` (below). Every other tool is outside it: another plugin's tools, every
   MCP tool, and every core tool not marked fork-safe, including
   `delegate_task`, `message_agent`, `cronjob_manage` and the Kanban
   tools. A name Hermes dispatches before the tool registry is outside
@@ -71449,7 +71518,10 @@ when nothing was started.
   input tokens are bounded like the background review's
   (`auxiliary.background_review.max_input_tokens`, default 75% of the
   context window); `input_budget` can only lower that bound.
-* Dangerous-command approvals are auto-denied, and nothing the fork does
+* An approval the fork needs (a dangerous command, an `execute_code`
+  script, a plugin-flagged action) is denied before any prompt: no
+  approval card reaches the session's chat or terminal and the guardian
+  LLM is not asked, whatever `approvals.mode` says. Nothing the fork does
   is written to the transcript or the session database.
 * The fork is cancelled as soon as the session starts its next turn,
   whether it is running, starting or still deferred; a deferred fork
@@ -71489,6 +71561,124 @@ when nothing was started.
   waits for the machine to go idle like the background review
   (`outcome == "deferred"`); a newer deferred fork of the same plugin for
   the same session replaces the queued one (`"superseded"`).
+
+* `on_tool(name, args)` is called on the fork's thread as each allowed tool
+  call starts, with a copy of the call's arguments, secrets redacted:
+  editing it never changes the call that runs. Use it for live progress (`ctx.post_message` and
+  `handle.edit`, or `ctx.emit_to_session` for a Desktop pane); an exception it
+  raises is logged and never reaches the fork. A denied call never reaches it.
+
+### Granting core tools to one plugin's forks (`fork_tools`)
+
+No core tool is fork-safe by default: a handler like `terminal` starts
+processes, and `read_file` reads whatever the workspace holds. The user can
+still let ONE plugin's forks call named core tools:
+
+```yaml
+plugins:
+  entries:
+    btw-explore:
+      granted_capabilities: [llm.session_fork]
+      fork_tools: [read_file, search_files, web_search, web_extract, terminal]
+```
+
+The grant is read from the plugin's own profile at request time and again
+when the fork starts, so removing a name takes effect on the next fork, and a
+fork queued while the plugin is disabled, uninstalled or reloaded starts with
+neither its tools nor the grant. Only
+tools Hermes ships count: naming an MCP server's tool or another plugin's tool
+grants nothing. A
+granted name must still be in the session and still dispatch to the tool
+registry: an agent-level tool (`delegate_task`, `memory`, ...), a legacy
+alias, the Tool Search bridge, a connector name and the session's memory and
+context-engine tools stay refused whatever the grant says. Approvals are
+denied without a prompt and secret prompts are never shown. The fork has
+exactly the tools granted here; nothing makes them read-only. A granted
+`terminal` runs in the session's own terminal environment (the same machine,
+container or remote host the session's commands run in), and a granted
+`process_manage` can list, read, write to and kill the session's background
+processes: both resolve against the session the fork belongs to, not the
+fork's own task id. Grant only what the plugin's job needs: an MCP tool or a tool that
+starts background work can outlive the fork's dispatch guard.
+
+### From a slash command
+
+A slash-command handler that names a `side_question_token` keyword gets a
+lease on the calling session's live agent, taken when the command runs, on
+every surface (classic CLI, TUI, Desktop, messaging). It is redeemed exactly
+like the turn's token, by `ctx.side_question` or `ctx.fork_session`, with the
+same rules: one request, 60 seconds, void once the session's next turn starts,
+another profile's plugin cannot spend it. It is `None` before the session's
+first turn and when no plugin holding `llm.side_question` or
+`llm.session_fork` is granted. It does not spend or replace the turn's own
+`post_llm_call` token.
+
+The command may run while the main turn is still working (register it with
+`busy_policy="dispatch"`, or the classic CLI and messaging chats hold it until
+the turn ends): the fork replays the
+conversation up to the last finished assistant reply (a half-finished tool
+round is left out), on the warm prompt cache, and the main turn keeps going.
+The fork is cancelled when the session's *next* turn starts, and by an
+interrupt or the session ending, like every plugin fork.
+
+### Building a side-thread plugin (the `/btw --explore` pattern)
+
+These pieces are enough to run a tool-using side investigation beside the main
+conversation, report back, and bring the report in only when the user asks:
+
+```python
+import contextvars
+import threading
+
+THREADS = {}  # session key -> handle; keep plain data, never the fork
+
+
+def register(ctx):
+    def explore(raw_args, *, side_question_token=None, session_key=""):
+        task = raw_args.strip()
+        if task.startswith("--promote"):
+            report = THREADS.get(session_key)
+            if report is None or not report.done or not report.result:
+                return "No finished side thread to promote."
+            # A user turn is the cache-safe way in: history only grows by real turns. On a
+            # messaging chat the gateway needs the chat's session key to find the conversation.
+            delivered = ctx.inject_message(f"[side thread findings, verify before acting]\n{report.result}",
+                                           session_key=session_key or None)
+            if not delivered:
+                return "Promotion refused: set allow_gateway_injection, or the session is gone."
+            return "Promoted the side thread's report as your next message."
+        status = ctx.post_message(f"🔭 exploring: {task}")
+        handle = ctx.fork_session(
+            side_question_token,
+            "SIDE THREAD. Investigate only this, then report with evidence: " + task,
+            tools=["read_file", "search_files", "web_search"], max_iterations=12,
+            on_tool=lambda name, args: status.edit(f"🔭 {task}\n┊ {name}"))
+        if handle is None:
+            return "Side thread unavailable (no grant, no live session, or a tool is not granted)."
+        THREADS[session_key] = handle
+
+        def _report():
+            handle.wait(900)
+            status.edit(f"🔭 {task}\n\n{handle.result or handle.outcome}\n\n/explore --promote")
+
+        # The status handle is bound to this command's conversation: keep its context.
+        threading.Thread(target=contextvars.copy_context().run, args=(_report,), daemon=True).start()
+        return None
+
+    # busy_policy="dispatch": /explore runs while the main turn is still working, as /btw does.
+    ctx.register_command("explore", explore, description="Explore in a side thread", args_hint="<task>",
+                         busy_policy="dispatch")
+```
+
+With `capabilities: [llm.session_fork]` in `plugin.yaml`, the user's
+`granted_capabilities` and `fork_tools` grant above, and
+`allow_gateway_injection: true` for promotion on gateway-hosted sessions.
+On Desktop the same plugin can dock its side chat beside the conversation: a
+`panes` contribution with `placement: 'right'` (see the
+[Desktop Plugin SDK](./desktop-plugin-sdk.md#panes)) fed by
+`ctx.emit_to_session(session_id, "thread.progress", {...})` from `on_tool`,
+with its follow-up box sending the plugin's slash command for the session, so
+each follow-up gets a fresh `side_question_token`.
 
 ### The handle
 
@@ -73697,13 +73887,14 @@ def register(ctx):
 
 After registration, users can type `/mystatus` in any session. The command appears in autocomplete, `/help` output, and the Telegram bot menu.
 
-**Signature:** `ctx.register_command(name: str, handler: Callable, description: str = "", args_hint: str = "")`
+**Signature:** `ctx.register_command(name: str, handler: Callable, description: str = "", args_hint: str = "", argument_mode: str | None = None, busy_policy: str | None = None)`
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `name` | `str` | Command name without the leading slash (e.g. `"lcm"`, `"mystatus"`) |
 | `handler` | `Callable[[str], str \| None]` | Called with the raw argument string, plus any calling-session keywords it declares (see below). May also be `async`. |
 | `description` | `str` | Shown in `/help`, autocomplete, and Telegram bot menu |
+| `busy_policy` | `str \| None` | `"dispatch"` runs the command while the session's turn is still running, as built-in `/btw` does. By default the classic CLI holds a plugin command until the turn ends and a messaging chat treats it like a follow-up message. The TUI and Desktop already run every plugin command at once. A handler that opts in must return promptly and leave the running turn alone (start a [session fork](../plugin-llm-access.md#from-a-slash-command), post a status). On the classic CLI and messaging chats a `quick_commands` entry of the same name owns the name mid-turn as it does between turns, and waits for the turn. |
 
 **Key differences from `register_cli_command()`:**
 
@@ -73724,6 +73915,7 @@ After registration, users can type `/mystatus` in any session. The command appea
 | `session_key` | The routing key of the calling chat. |
 | `platform` | Where the command came from: `telegram`, `discord`, …, `local` (CLI/Desktop sessions owned by the gateway), `cli`, `tui`, `desktop`. |
 | `source` | The adapter-derived `gateway.session.SessionSource` (`user_id`, `chat_id`, `chat_type`, `thread_id`, …) when the gateway dispatched the command, else `None`. |
+| `side_question_token` | A lease on the calling session's live agent for [`ctx.side_question` / `ctx.fork_session`](../plugin-llm-access.md#from-a-slash-command), or `None` (no live agent yet, no consented plugin loaded). Only a handler that **names** it gets one (`**kwargs` alone does not), because issuing it captures the whole conversation. |
 
 Every surface passes them: messaging platforms, the classic CLI, the TUI and Desktop. Sync handlers run in the gateway executor and async handlers are awaited, as before.
 
@@ -73767,6 +73959,8 @@ A sync slash-command handler can ask the user who ran it to pick one option with
 | Telegram, Discord, Slack | A card with one button per choice (plus "Other") |
 | Other messaging platforms | A numbered list; the user replies with the number or the label |
 | Classic CLI, Ink TUI, Desktop | The clarify picker |
+
+A command running while the agent works (`busy_policy="dispatch"`) can ask while the agent's own `clarify` question is open. The classic CLI shows them one at a time, and each answer goes back to the one that asked it: the command's `clarify` request carries the `ask_owner` token its `slash.exec` sent, as `owner`.
 
 A choice is a string (the label and the value) or a dict `{"value", "label", "description"}`; the description is shown after the label. A typed value or label, in any case, also picks that choice. `ask_choice` returns `None` when the user cancels, types something that is not a choice, or lets the clarify timeout (`agent.clarify_timeout`) pass. It also returns `None` when nothing can ask: a hook, a cron job, an async handler (blocking would stall the event loop that delivers the answer). The handler then falls back to its text usage:
 
@@ -75161,6 +75355,7 @@ with a name allows that one name only.
 | `agent.browser_provider` | whole module | developer-guide / plugins docs |
 | `agent.context_engine` | whole module | developer-guide / plugins docs |
 | `agent.credential_pool` | whole module | developer-guide / plugins docs |
+| `agent.credential_pool_plugin` | `external_process_pool_key` | developer-guide / plugins docs |
 | `agent.delegation_backends` | whole module | developer-guide / plugins docs |
 | `agent.delegation_provider` | whole module | developer-guide / plugins docs |
 | `hermes_cli.auth_model_picker` | `prompt_model_selection` | developer-guide / plugins docs |
@@ -78416,9 +78611,13 @@ The macOS dmgbuild acquisition owner is part of packaging preparation, not the
 strict build. Native DMG creation, detach diagnostics, signing and notarization
 must be exercised after tool-provider changes. Windows x64/ARM64 and
 macOS x64/ARM64 cold/warm and signed-artifact acceptance remain separate from
-Linux helper tests. Linux desktop AppImages build on canary tags as diagnostic
-artifacts with a non-gating install-and-chat smoke; their canary feed publishes only
-when both arches pass it.
+Linux helper tests. Linux desktop AppImages build on canary tags and opt-in
+`--with linux` stable claims as diagnostic artifacts with a non-gating
+install-and-chat smoke; canary feeds publish via `publish-linux-updater` only
+when both arches pass smoke, and opt-in stable claims persist
+`linux-evidence.json` under the same condition for post-publication feed
+reconciliation in
+`scripts/releases/sequencer.py`.
 
 Focused helper tests cannot establish all of these requirements:
 
@@ -78840,7 +79039,7 @@ lists every lane.
 | `windows-store` | on | the unsigned Microsoft Store bundle, submitted to Partner Center (needs no Azure signing) |
 | `macos-arm64` | on | macOS Apple Silicon DMG and ZIP |
 | `termux` | off | Termux (Android aarch64) APT package |
-| `linux` | off | diagnostic Linux x64 + arm64 AppImage builds (non-gating; on for canaries) |
+| `linux` | off | diagnostic Linux x64 + arm64 AppImage builds, install/chat smoke, and updater feeds (non-gating; on for canaries, opt-in on stable) |
 | `ci`, `nix`, `docker-tests`, `pm-bundle`, `windows-live`, `install-e2e`, `bootstrap-version` | on | the standalone suites |
 | `termux-checks` | on | Termux verification; runs only with `termux` |
 | `smoke` | on | native install and chat smoke of each built desktop package |
@@ -79018,10 +79217,16 @@ retain no downloadable job artifacts.
 
 The desktop workflow takes a `jobs` input with the groups `darwin-arm64`,
 `win32-arm64`, `win32-x64`, `win32-bundle`, `linux-x64`, `linux-arm64`, and
-`termux`. Stable calls it once per group, except the linux groups, whose
-diagnostic AppImage builds no lane selects yet, and the `termux` and any other
-group whose lane the
-claim leaves out, which it does not call. The Mac arch and the Windows bundle
+`termux`. Stable calls it once per group whose lane the claim selects (leaving
+out `termux`, `linux`, and any other disabled lane). The `linux` lane runs
+`candidates-linux-x64` and `candidates-linux-arm64` strictly outside
+`candidate-manifest` and `acceptance`: on canaries `publish-linux-updater`
+publishes `releases/linux/canary/canary-linux{,-arm64}.yml` one-way after
+`publish-canary` when both arches stage and pass smoke; on opt-in `--with linux`
+stable claims `stage-linux-evidence` records `releases/tag/<archive>/linux-evidence.json`
+under the same condition, and `scripts/releases/sequencer.py` reconciles
+`releases/linux/stable/` from it only after publication succeeds (a release with
+no evidence receipt leaves the stable feeds unchanged). The Mac arch and the Windows bundle
 stage a receipt, and each install arm starts from its own receipt as soon as
 its own bytes are staged. `acceptance` is the one join that blocks publication.
 
@@ -79307,9 +79512,9 @@ See [the bundled update contract](https://github.com/NousResearch/hermes-agent/b
   All applicable source CI jobs still run, regardless of changed paths.
 - OSV vulnerability findings retain their existing advisory policy. Required
   scanner execution failures are failures, not advisory findings.
-- Linux desktop AppImages, diagnostic canary builds, are not claimed as
-  shipped. Native Linux
-  PM bundles, Docker, Nix and install/update checks remain required.
+- Linux desktop AppImages (canary and opt-in `--with linux` stable builds)
+  remain diagnostic and non-gating until promoted out of `DIAGNOSTIC_LANES`.
+  Native Linux PM bundles, Docker, Nix and install/update checks remain required.
 - Housekeeping, autofix, comment and skills-index/deploy workflows are not
   release acceptance suites.
 
@@ -81268,7 +81473,7 @@ We strive to never break installations and updates for these. Issues & regressio
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **macOS** (Apple Silicon)                                                     | [Hermes Desktop](https://hermes-agent.nousresearch.com/), [`install.sh`](./installation.md) | The macOS desktop bundle (`Hermes Agent.app`) requires **macOS 13 Ventura or later** on Apple Silicon (`arm64`). Intel Macs and macOS 12 or earlier use [`install.sh`](./installation.md#linux--macos--wsl2). |
 | [**Windows 10 / 11**](../user-guide/windows-native.md) (x86_64, aarch64) | [Microsoft Store / MSIX desktop](../user-guide/windows-native.md), [`install.ps1`](./installation.md) | Desktop bundles (Microsoft Store and `.appinstaller` MSIX, x64 or ARM64) require **Windows 11 22H2 or later (`10.0.22621.0`)**. Windows 10 and Windows 11 earlier than 22H2 use [`install.ps1`](./installation.md#windows-native) or [WSL2](../user-guide/windows-wsl-quickstart.md). Optional dependencies have [architecture limits](../user-guide/windows-native.md). |
-| **Linux / [WSL2](../user-guide/windows-wsl-quickstart.md)** (x86_64, aarch64) | [`install.sh`](./installation.md)                                                           | We test on the latest Ubuntu and WSL2. If your distro has glibc, systemd, and follows the Filesystem Hierarchy Standard, it's likely to work pretty well. |
+| **Linux / [WSL2](../user-guide/windows-wsl-quickstart.md)** (x86_64, aarch64) | [`install.sh`](./installation.md) | We test on the latest Ubuntu and WSL2. If your distro has glibc, systemd, and follows the Filesystem Hierarchy Standard, `install.sh` works broadly. Desktop AppImages require **Ubuntu 22.04 / Debian 12 (`glibc 2.35`)** on `x86_64` (CUDA/ROCm local engines require `glibc 2.38`) or **Ubuntu 24.04 / Debian 13 (`glibc 2.39`)** on `arm64`; no download page lists them yet ([details](./installation.md#desktop-packages-on-macos-windows-and-linux)). |
 | [**Docker Container**](../user-guide/docker.md) (x86_64, aarch64) | [`docker pull`](../user-guide/docker.md)                                                                           | Docker installs do not support `hermes update`. Updating is done by running a new image.                                                                  |
 
 ---
@@ -81306,8 +81511,19 @@ when it is cut with `release.py release --with termux`. A release without Termux
 leaves the Termux APT channel on its previous release.
 The legacy `Hermes-Setup.dmg` bootstrap installer is built for Apple Silicon
 only, so on an Intel Mac it reports "not supported on this Mac".
-Linux desktop AppImages are built on canary tags as diagnostic artifacts that no
-release offers yet; local AppImage builds and native Linux PM bundle checks exist.
+Linux desktop AppImages (`x86_64` on Ubuntu 22.04 / Debian 12 `glibc 2.35+`
+with optional CUDA/ROCm engines on `glibc 2.38+`; `arm64` on Ubuntu 24.04 /
+Debian 13 `glibc 2.39+`) are built and install-smoked on canary tags. A canary
+updates the in-app updater feeds (`releases/linux/canary/canary-linux{,-arm64}.yml`)
+only when both architectures build and pass that smoke; otherwise the feeds keep
+the previous canary. A stable release cut with `release.py release --with linux`
+updates `releases/linux/stable/stable-linux{,-arm64}.yml` only after the release
+publishes, and only when the stable sequencer's reconcile finds the receipt
+recording that both architectures passed; otherwise the stable feeds stay where
+they were. Until Linux joins default release
+gating, default stable cuts leave Linux feeds unchanged. No release download
+page lists Linux AppImages yet, so [`install.sh`](./installation.md#linux--macos--wsl2)
+remains the Linux installer.
 
 ## Unsupported
 
@@ -89489,7 +89705,7 @@ See [Profiles](./profiles.md) for the underlying primitive and [Profile Commands
 
 The Hermes desktop app is a native app built around the **same** agent you get from the CLI and the gateway — same config, same API keys, same sessions, same skills, same memory. It is not a separate product or a lightweight clone; it uses the same Hermes Agent core and settings, and drives it through a modern & thoughtfully designed UI. If you have used `hermes` in a terminal, everything you set up there is already here, and anything you do here shows up there.
 
-It runs on **macOS (Apple Silicon), Windows, and Linux**. Packaged bundles cover macOS and Windows; [Platform Support](../getting-started/platform-support.md) lists the OS versions each bundle requires and the installers to use on other systems.
+It runs on **macOS (Apple Silicon), Windows, and Linux**. Packaged bundles cover macOS (DMG/ZIP) and Windows (Microsoft Store and `.appinstaller` MSIX). Linux AppImages are built on canary and opt-in `--with linux` stable releases, but no download page lists them yet. [Platform Support](../getting-started/platform-support.md) lists the OS versions each bundle requires and the installers to use on other systems.
 
 :::tip Which interface is which?
 Hermes has several front ends that all talk to the same agent:
@@ -89505,13 +89721,13 @@ Pick whichever fits the moment. They share state, so you can start a session in 
 
 Download the desktop package from the [Hermes Desktop product page](https://hermes-agent.nousresearch.com/desktop), or follow the [installation instructions for Hermes Desktop](../getting-started/installation.md), which give each package's OS requirements and the installer to use on older systems.
 
-On Linux, follow the [source install instructions](../getting-started/installation.md#linux--macos--wsl2) first. Once you have a source install of Hermes, run
+On Linux, follow the [source install instructions](../getting-started/installation.md#linux--macos--wsl2) and run
 
 ```bash
 hermes desktop
 ```
 
-That uses your current config, keys, sessions, and skills.
+That uses your current config, keys, sessions, and skills. An AppImage you build yourself uses them too; [Desktop packages on macOS, Windows, and Linux](../getting-started/installation.md#desktop-packages-on-macos-windows-and-linux) covers running one.
 
 ## Use the Desktop workspace from a browser
 
