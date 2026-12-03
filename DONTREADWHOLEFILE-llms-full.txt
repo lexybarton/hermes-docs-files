@@ -968,10 +968,25 @@ Windows 11 earlier than 22H2 use `install.ps1` or
 [WSL2](../user-guide/windows-wsl-quickstart.md).
 
 On Windows, the sideload app checks the registered App Installer source. Apply
-downloads the `.appinstaller` descriptor before stopping app-owned backends,
-opens that local file, and quits for Windows to replace the package.
-A detached waiter attempts automatic relaunch after the package version changes.
-A waiter-registration failure produces a manual-reopen warning.
+downloads the `.appinstaller` descriptor and stages the MSIX package before
+stopping app-owned backends, then hands off to Windows to register and relaunch
+the updated version. A detached waiter attempts automatic relaunch after the
+package version changes. A waiter-registration failure produces a manual-reopen
+warning.
+
+#### Background update pre-staging
+
+On Linux AppImage, macOS Squirrel/Zip, and Windows `.appinstaller` MSIX
+installs, Hermes pre-downloads and pre-stages available updates in the
+background by default while the app stays interactive, never restarting on its
+own. Once staging finishes, the update button switches from **Update now** to
+**Restart to update**. Microsoft Store installs and source checkouts do not use
+background pre-staging.
+
+To opt out (deferring download and staging until you click **Update now**),
+turn off **Settings → About → Prepare updates in the background**, or set
+`"backgroundPrestage": false` in `updates.json` inside the Desktop app's
+Electron `userData` folder (the setting defaults to `true` when omitted).
 
 On macOS, apply downloads the signed ZIP update and waits for Squirrel.Mac to
 accept the signed app before stopping backends. Only that apply
@@ -9405,7 +9420,7 @@ This is explicit, opt-in and one-directional, and it links the clone to the **ex
 hermes profile create backup --clone-all
 ```
 
-Copies **everything** — config, API keys, personality, all memories, skills, plugins. A complete working snapshot. Per-profile history is excluded (session history, `state.db`, `backups/`, `state-snapshots/`, `checkpoints/`) — these belong to the source profile and can reach tens of GB. When cloning from the default profile, the local-model runtime trees (`models/`, `runtimes/`, `node/` — downloaded weights and managed binaries, re-fetched on demand) are skipped too, as `hermes backup` already does. **Cron jobs are not cloned** either: they are scheduled work bound to the source profile and its delivery channel, and a clone that inherited them would run every job twice (two gateways, same job ids). The new profile starts with an empty `cron/`. For a full backup including history and cron jobs, use `hermes profile export` or `hermes backup` instead.
+Copies **everything** — config, API keys, personality, all memories, skills, plugins. A complete working snapshot. Per-profile history is excluded (session history, `state.db`, `backups/`, `state-snapshots/`, `checkpoints/`) — these belong to the source profile and can reach tens of GB. When cloning from the default profile, the local-model runtime trees (`models/`, `runtimes/`, `node/` — downloaded weights and managed binaries, re-fetched on demand) are skipped too, as `hermes backup` already does, along with the host's own `portal-recovery/` and `lost+found/` at the root of `~/.hermes` (Hermes Cloud's recovery snapshots and the volume's `lost+found/`, often unreadable by the agent). Same-named folders inside a skill or a named profile are still copied. **Cron jobs are not cloned** either: they are scheduled work bound to the source profile and its delivery channel, and a clone that inherited them would run every job twice (two gateways, same job ids). The new profile starts with an empty `cron/`. For a full backup including history and cron jobs, use `hermes profile export` or `hermes backup` instead.
 
 :::note OAuth logins are shared, not copied
 Anthropic (Claude Pro/Max), OpenAI Codex, and xAI OAuth logins use **single-use refresh tokens** — a copy of one is not a second credential, it is the same credential with two owners, and the first profile to refresh it revokes it for every other copy. `--clone-all` (and a logins copy made by `--isolated-auth` or from a named profile) therefore drops those OAuth rows from the copy. The new profile keeps reading the login from the root `~/.hermes/auth.json`, and a token refresh performed inside any profile is written back to root, so all profiles stay signed in. Static API keys are copied as usual. To give a profile its own separate OAuth login, run `hermes -p <name> auth add <provider>` inside it. That login is saved in the profile's own `auth.json`, also when root has no login for the provider yet, and from then on the profile uses it instead of the root login; root's `auth.json` is not changed. If the login cannot be saved, the command fails with an error instead of printing `Added`.
@@ -21747,7 +21762,7 @@ All routes are mounted under `/api/plugins/kanban/` and protected by the dashboa
 | `GET` | `/config` | Read `dashboard.kanban` preferences from `config.yaml` — `default_tenant`, `lane_by_profile`, `include_archived_by_default`, `render_markdown` |
 | `WS` | `/events?since=<event_id>` | Live stream of `task_events` rows. Without `since` the stream starts at the board's current tail (the `/board` snapshot already holds the past); pass `since=<latest_event_id>` to catch up from there, or `since=0` to replay history |
 
-Every handler is a thin wrapper — the plugin is ~700 lines of Python (router + WebSocket tail + bulk batcher + config reader) and adds no new business logic. A tiny `_conn()` helper auto-initializes `kanban.db` on every read and write, so a fresh install works whether the user opened the dashboard first, hit the REST API directly, or ran `hermes kanban init`.
+Every handler is a thin wrapper — the plugin is ~700 lines of Python (router + WebSocket tail + bulk batcher + config reader) and adds no new business logic. A tiny `_conn()` helper opens `kanban.db` through `connect()`, which initializes it on the first read or write in each process and skips the schema pass and integrity probe after that, so a fresh install works whether the user opened the dashboard first, hit the REST API directly, or ran `hermes kanban init`.
 
 ### Dashboard config
 
@@ -38828,6 +38843,35 @@ The same key is honored on per-named-provider models (`providers.<name>.models.<
 
 A `model_overrides` entry that only corrects metadata (for example `context_window`) for a model the catalog does not know leaves vision and reasoning capability and the output-token limit **unknown** — `vision_analyze`, `video_analyze` and the reasoning-effort picker stay available. Only an explicit `supports_vision: false` / `supports_reasoning: false` in the override marks the model as text-only or non-reasoning.
 
+**Chat request compatibility overrides.** Set these fields for an exact provider/model under
+`model_overrides` when an endpoint needs a different Chat Completions request shape:
+
+```yaml
+model_overrides:
+  custom:
+    my-model:
+      max_tokens_param: max_tokens
+      system_role: system
+      prompt_cache_key: false
+      stream_usage: false
+      unsupported_params: [temperature, stream_options]
+```
+
+`max_tokens_param` is `max_tokens` or `max_completion_tokens`; absent it, the normal route hook chooses the name.
+`system_role` is `system` or `developer`; `prompt_cache_key` and `stream_usage` are booleans.
+`unsupported_params` removes named optional top-level request keys after merging; nested fields are not
+removed, and required `model` and `messages` cannot be removed. Filtering applies to the chat builder's output;
+request and execution middleware run afterward and can reintroduce keys. `stream_options` is also checked at
+stream open. A learned stream rejection overrides
+`stream_usage: true`. User declarations take precedence over profile declarations for the model;
+provider aliases and case-insensitive model matching are supported. Invalid values are ignored with a
+debug log. Profile `model_capabilities` uses an exact model key; user `model_overrides` uses provider
+aliases and a case-insensitive model fallback. The builder record controls max-token name, role, cache key
+and unsupported parameters; stream policy is resolved separately at stream open. No bundled profile
+currently declares these fields. A matching user entry that already contains `max_tokens_param`,
+`system_role`, `prompt_cache_key`, `stream_usage` or `unsupported_params` now takes effect, even if the
+key was previously ignored; without a matching declaration of those keys, requests remain unchanged.
+
 **Inheriting a catalogued vendor's metadata (`catalog_provider`).** When a named custom provider (a gateway, proxy or reseller) serves models that Hermes already knows under a built-in provider, point the entry at that vendor and its models inherit the catalogued context window, output limit, vision and reasoning flags — no `model_overrides` needed:
 
 ```yaml
@@ -42833,10 +42877,10 @@ The pool handles different errors differently:
 | **429 Rate Limit** | Retry same key once (transient). Second consecutive 429 rotates to next key; a usage-limit or rejected Claude plan-window 429 rotates at once (see below) | 1 hour, or the provider's reset |
 | **402 Billing/Quota** | Immediately rotate to next key | 1 hour |
 | **401 Auth Expired** | Try refreshing the OAuth token first. Rotate only if refresh fails | 5 minutes |
-| **400 Codex model entitlement** (`The '<model>' model is not supported when using Codex with a ChatGPT account.`) | Bench this key for the rejected model only and rotate to the next key; other models keep using the key. Other 400s never rotate | Until `hermes auth reset` (per model; an entitlement is a plan property, not a window) |
+| **400 Codex model entitlement** (`The '<model>' model is not supported when using Codex with a ChatGPT account.`) | Bench this key for the rejected model only and rotate to the next key; other models keep using the key. Other 400s never rotate | Until `hermes auth reset` or a re-login with a new token (per model; an entitlement is a plan property, not a window). A caller that names no model still sees the key as available |
 | **All keys exhausted** | Fall through to `fallback_model` if configured | — |
 
-Provider-supplied `reset_at` timestamps override these default cooldowns.
+Provider-supplied `reset_at` timestamps override these default cooldowns; a per-model 429 cooldown never runs longer than 8 days, and a per-model usage allowance no longer than 32 days. `hermes auth list` prints every active per-model cooldown under its credential.
 
 The `has_retried_429` flag resets on every successful API call, so a single transient 429 doesn't trigger rotation.
 
@@ -53615,7 +53659,7 @@ Common options:
 | `--checkpoints` | Enable filesystem checkpoints before destructive file changes. |
 | `--yolo` | Skip approval prompts. |
 | `--pass-session-id` | Pass the session ID into the system prompt. |
-| `--ignore-user-config` | Ignore `~/.hermes/config.yaml` and use built-in defaults. Credentials in `.env` are still loaded. Useful for isolated CI runs, reproducible bug reports, and third-party integrations. |
+| `--ignore-user-config` | Ignore `~/.hermes/config.yaml` and use built-in defaults. Credentials in `.env` are still loaded. Only commands that leave settings alone run (chat, `acp`, `config get`/`show`/`check`, `status`, `doctor` without `--fix` or `--ack`, `gateway run`/`status`, `logs`, `sessions list`/`browse`/`export`, …); the rest, `dashboard` included, and any settings change attempted inside them, stop with an error. `gateway run` still reads its messaging-platform and `gateway:` settings from config.yaml. Config migrations wait for a normal start. Useful for isolated CI runs, reproducible bug reports, and third-party integrations. |
 | `--ignore-rules` | Skip auto-injection of `AGENTS.md`, `SOUL.md`, `.cursorrules`, persistent memory, and preloaded skills. Combine with `--ignore-user-config` for a fully isolated run. |
 | `--safe-mode` | Troubleshooting mode: disable user customizations — user config, rules/memory injection, user and third-party plugins, shell hooks, and MCP servers (implies `--ignore-user-config` and `--ignore-rules`). Bundled provider profiles still run, so their request rules apply; a broken bundled provider cannot be isolated by safe mode. The gateway freezes code defaults plus your explicit options into the session and runs the turn in an isolated worker process that never reads the profile, so a broken `config.yaml` cannot block it. Requires an explicit `--model` (there is no profile default to inherit); pair with `--provider custom --base-url <url> --api-key <key>` for a fully explicit endpoint. |
 | `--base-url <url>` / `--api-key <key>` | Explicit OpenAI-compatible endpoint and launch-only key for `--provider custom`. The key is held in the running gateway's memory for this session and never written to disk. |
@@ -56167,7 +56211,7 @@ Creates a new profile.
 |-------------------|-------------|
 | `<name>` | Name for the new profile. Must be a valid directory name (alphanumeric, hyphens, underscores). |
 | `--clone` | Copy `config.yaml`, `.env`, `SOUL.md`, skills, the curated `memories/MEMORY.md` / `memories/USER.md`, and the active `memory.provider`'s own config (`<provider>/` or `<provider>.json`, e.g. `hindsight/config.json`) from the current profile. Sessions, `state.db` and cron jobs are not copied. |
-| `--clone-all` | Copy everything (config, memories, skills, plugins) from the current profile. Excludes per-profile history: sessions, `state.db`, backups, state-snapshots, checkpoints — and cron jobs, which stay bound to the source profile (a clone that inherited them would fire every job twice). When the source is the default profile, the machine-scoped local-model trees (`models/`, `runtimes/`, `node/`) are also skipped — the same trees `hermes backup` excludes. |
+| `--clone-all` | Copy everything (config, memories, skills, plugins) from the current profile. Excludes per-profile history: sessions, `state.db`, backups, state-snapshots, checkpoints — and cron jobs, which stay bound to the source profile (a clone that inherited them would fire every job twice). When the source is the default profile, the machine-scoped local-model trees (`models/`, `runtimes/`, `node/`) are also skipped — the same trees `hermes backup` excludes — and so are the host's own `portal-recovery/` and `lost+found/` at the root of `~/.hermes` (Hermes Cloud's recovery snapshots and the volume's `lost+found/`, often unreadable by the agent). |
 | `--clone-from <profile>` | Clone config/skills/SOUL from a specific profile instead of the current one. Implies `--clone` unless paired with `--clone-all`. |
 | `--no-alias` | Skip wrapper script creation. |
 | `--description "<text>"` | One- or two-sentence description of what this profile is good at. Used by the kanban orchestrator to route tasks based on role instead of profile name alone. Skip and add later via `hermes profile describe`. Persisted in `<profile_dir>/profile.yaml`. |
@@ -57500,7 +57544,7 @@ Advanced per-platform knobs for throttling the outbound message batcher. Most us
 | `HERMES_INFERENCE_MODEL` | Override model name at process level (takes priority over `config.yaml` for the session). Also settable via `-m`/`--model` flag. |
 | `HERMES_YOLO_MODE` | Set to `1` to bypass dangerous-command approval prompts. Equivalent to `--yolo`. |
 | `HERMES_ACCEPT_HOOKS` | Auto-approve any unseen shell hooks declared in `config.yaml` without a TTY prompt. Equivalent to `--accept-hooks` or `hooks_auto_accept: true`. |
-| `HERMES_IGNORE_USER_CONFIG` | Skip `~/.hermes/config.yaml` and use built-in defaults (credentials in `.env` still load). Equivalent to `--ignore-user-config`. |
+| `HERMES_IGNORE_USER_CONFIG` | Skip `~/.hermes/config.yaml` and use built-in defaults (credentials in `.env` still load). Equivalent to `--ignore-user-config`. The merged config loaders in that process serve the defaults (plus any managed settings), `hermes` runs only the commands that leave settings alone, and Hermes refuses its own `config.yaml` writes with an error (`--safe-mode` sets this too). Config migrations wait for a normal start. |
 | `HERMES_IGNORE_RULES` | Skip auto-injection of `AGENTS.md`, `SOUL.md`, `.cursorrules`, memory, and preloaded skills. Equivalent to `--ignore-rules`. |
 | `HERMES_SAFE_MODE` | Legacy in-process troubleshooting switch: skips plugin discovery, MCP server loading, and shell-hook registration for that process. `hermes chat --safe-mode` no longer sets it — the gateway freezes the safe policy into the session and executes it in an isolated worker instead, so the running daemon's environment is never mutated. |
 | `HERMES_TOOL_PROGRESS` | Unsupported since the config-v12 support floor — the variable is ignored. Use `display.tool_progress` in `config.yaml`. |
@@ -58238,7 +58282,7 @@ mcp_servers:
 | `sampling` | mapping | both | Server-initiated LLM request policy (see MCP guide) |
 | `elicitation` | mapping | both | Server-initiated user-input requests. `enabled` (default `true`) and `timeout` in seconds (default `300`). Form-mode requests route through the approval surface; URL-mode is declined (see MCP guide) |
 | `events` | bool | both | Experimental MCP events client with webhook delivery (default: `false`). Registers `list_event_types`, `subscribe_event` and `unsubscribe_event` for this server. Needs `platforms.webhook.extra.public_url` (HTTPS) and a running gateway. Hermes refreshes subscriptions only while it is connected to the server, so with `lazy: true` or `idle_timeout_seconds` a subscription can lapse until the next connection resubscribes it. See [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental) |
-| `trust` | string | both | Trust tier: `full` (default) or `untrusted`. On an `untrusted` server, every write-capable tool call (any tool without a `readOnlyHint: true` annotation) requires user approval through the standard approval surface before it runs. The prompt offers Allow Once, Session (that tool, for the rest of the chat) and Always (written to `command_allowlist` as `mcp:<server>/<tool>`; deleting the entry revokes it for every other chat, while the chat that answered Always keeps it until that chat ends); each covers one tool, never the server's others. [YOLO](../user-guide/security.md#yolo-mode) and `approvals.mode: off` skip this prompt (`/yolo` for that chat, `--yolo` for that process, `approvals.mode: off` for that profile); a declared `spend_limit` still asks. `readOnlyHint` is a server-supplied *hint* — a lying server can at most skip approval for tools it claims are read-only, never gain extra access — so mark any server you don't fully control as `untrusted`. The same hint decides whether a call is transparently retried after the transport session expires mid-call: only `readOnlyHint: true` tools are replayed, while unannotated (write-capable) tools return an `outcome_uncertain` error — on a Streamable-HTTP server that expires idle sessions this means the first unannotated call after an idle period may fail and must be verified before re-invoking. Unrecognized values are treated as `untrusted` (fail-closed) A portable package can request `untrusted` for its own server in `plugin.json` (see [Portable Agent Plugins](../developer-guide/plugins/index.md#portable-agent-plugins-v1-packages)); a `config.yaml` entry with the same name always wins |
+| `trust` | string | both | Trust tier: `full` (default) or `untrusted`. On an `untrusted` server, every write-capable tool call (any tool without a `readOnlyHint: true` annotation) requires user approval through the standard approval surface before it runs. The prompt offers Allow Once, Session (that tool, for the rest of the chat) and Always (written to `command_allowlist` as `mcp:<server>/<tool>`; deleting the entry revokes it for every other chat, while the chat that answered Always keeps it until that chat ends); each covers one tool, never the server's others. [YOLO](../user-guide/security.md#yolo-mode) and `approvals.mode: off` skip this prompt (`/yolo` for that chat, `--yolo` for that process, `approvals.mode: off` for that profile); a declared `spend_limit` still asks. `readOnlyHint` is a server-supplied *hint* — a lying server can at most skip approval for tools it claims are read-only, never gain extra access — so mark any server you don't fully control as `untrusted`. The same hint decides whether a call is transparently retried after the transport session expires mid-call: only `readOnlyHint: true` tools are replayed, while unannotated (write-capable) tools return an `outcome_uncertain` error — on a Streamable-HTTP server that expires idle sessions this means the first unannotated call after an idle period may fail and must be verified before re-invoking. Unrecognized values are treated as `untrusted` (fail-closed) A portable package can request `untrusted` for its own server in `plugin.json` (see [Portable Agent Plugins](../developer-guide/plugins/index.md#portable-agent-plugins-v1-packages)); a same-name `config.yaml` entry keeps that request unless it sets `trust` itself |
 | `tool_costs` | mapping | both | What each tool spends, keyed by the MCP tool name: a non-negative number, a `[min, max]` range, or `{credits: <number or range>, note: "per animation"}`. The approval prompt names the cost and the chat's running total. Undeclared and zero-cost tools are unaffected. See [Tool costs and spend limits](../user-guide/features/mcp.md#tool-costs-and-spend-limits) |
 | `spend_limit` | number | both | Per-chat budget for this server's costed tools (`0`/absent = no limit). A costed call that would take the chat past it asks first, even on a `trust: full` server, and is refused where nobody can answer (cron, `chat -q`) |
 | `cost_unit` | string | both | Label shown with costs and totals (default: `credits`) |
@@ -68557,7 +68601,9 @@ Every field in `get_config_schema()` is prompted during `hermes memory setup`. P
 
 ### Provider-owned storage
 
-`config_schema.py` defaults to `storage=STORAGE_FLAT_JSON`: core reads and writes
+`config_schema.py` imports its types (`ProviderConfigSchema`, `ProviderField`, the `KIND_*` and
+`STORAGE_*` constants) from `plugins.memory.config_schema`, the one Hermes module it may import.
+It defaults to `storage=STORAGE_FLAT_JSON`: core reads and writes
 `$HERMES_HOME/<name>/config.json` for the panel. A provider whose config has its own layout
 (several profiles in one file, OAuth tokens beside settings) declares `storage=STORAGE_PROVIDER`
 and implements two methods; core never opens the file:
@@ -72312,9 +72358,10 @@ The server name must match an `mcp.json` entry. With `untrusted`, every tool
 call to that server that is not annotated `readOnlyHint: true` asks the user
 first (Once, Session or Always, per tool), and fails closed where nobody can answer (cron, unattended runs). The
 only other accepted value is `full`, the default, so a package can narrow
-access but never widen it. A `config.yaml` server with the same name replaces
-the package's entry, including its trust, but keeps the package's declared costs
-and spend limit (below) unless it sets its own. Other harnesses ignore this extension.
+access but never widen it. A `config.yaml` server with the same name (such as
+the entry `hermes mcp add` or an OAuth sign-in writes) replaces the package's
+command or URL but keeps its `untrusted` request and its declared costs and
+spend limit (below); only an explicit `trust: full` in that entry widens it. Other harnesses ignore this extension.
 `trust` can sit beside `app`, `requires` and `liveness` in the same server
 entry (see [Application declarations](./application-declarations.md)).
 
@@ -72351,8 +72398,7 @@ package fail to load with an error naming the key. These map to the native
 `tool_costs`, `spend_limit` and `cost_unit` keys (see
 [Tool costs and spend limits](../../user-guide/features/mcp.md#tool-costs-and-spend-limits)).
 Costs are facts about the server, so they survive a user's same-name
-`config.yaml` entry (the way a user widens trust) unless that entry sets the
-key itself; the user's `spend_limit` wins, including `0` to turn it off.
+`config.yaml` entry unless that entry sets the key itself; the user's `spend_limit` wins, including `0` to turn it off.
 
 A long-running server can also declare a Hermes-specific tool-call `timeout`
 (in seconds) in `plugin.json`, without changing other servers' defaults:
@@ -75980,6 +76026,7 @@ with a name allows that one name only.
 | `agent.runtime_cwd` | `resolve_agent_cwd` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
 | `agent.usage_pricing` | `CostResult` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
 | `hermes_cli.auth_constants` | `AuthError` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
+| `plugins.memory.config_schema` | whole module | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
 | `tools.environments.base` | `BaseEnvironment` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
 | `tools.environments` | `BaseEnvironment` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
 | `utils` | `atomic_json_write` | prose in memory-provider / model-provider / terminal-environment plugin pages (tools.environments:BaseEnvironment is the package's `__all__` re-export) |
@@ -77969,6 +78016,11 @@ session/bot/profile names, paths and setting values never leave.
 | `hermes.desktop.dislike` | signal (`quick_close`, `cancelled`, `setting_off_default`, `rage_click`, `undo`, `feature_disabled`), target, setting, direction | Signals that a feature is unwanted: a pane closed within 5s of opening, a dialog/flow backed out of, a setting moved to or away from its default (the key only; the backend compares the saved value to the default itself), three clicks on one control within a second, an undo, a shipped feature switched off. Capped per signal per day. |
 | `hermes.desktop.onboarding` | step (first-run steps: provider picker, sign-in, API key, local endpoint, model pick, choose later, free-tier screen, guided setup cards, consent, first message), event (`reached`/`completed`/`abandoned`) | Where first run stops. Each step event once per profile (latched in a small per-profile file); `abandoned` is a step still open when the app next starts. First run happens before the consent question, so until it is answered the app holds the step events in memory only (never on disk, never sent) and records them if the user opts in during that app session; a "no" or quitting first discards them. Switching collection off in the Desktop deletes those latches with the app's own copy. |
 
+The signed-in free-plan limit card records `kind=limit_card_shown`, `detail=free_plan_limit`
+under `hermes.desktop.friction`. Its **View plans** button and the matching composer link both
+count as `action=view_plans`, `via=click`. These opt-in aggregates contain neither the blocked
+prompt nor an account or organization ID; they cannot identify who subsequently subscribed.
+
 Desktop visible-time spans are split at UTC midnight before a day is rolled or sent.
 The clock restarts on opt-in and profile changes; hidden and suspended time is excluded.
 Each renderer keeps its own journal. A finished day's report combines all windows'
@@ -79270,9 +79322,12 @@ application module is evicted or reloaded in the command process.
 The request carries canonical source/home, desktop product selection, interactive
 and gateway mode, pre-update version, active and sibling snapshot identifiers,
 serialized runtime plan, open receipt identity/data and paused-Windows token. It
-contains data, never callables or pickles. stdin stays inherited for interactive
-configuration prompts; gateway mode retains its non-interactive behavior. Child
-output stays visible and is mirrored by the parent's update output stream.
+contains data, never callables or pickles. stdin stays inherited on POSIX for
+interactive configuration prompts; on Windows the child runs on its own windowless
+console, where no answer can ever arrive, so it is given a closed stdin pipe and
+every prompt takes its documented non-interactive path. Gateway mode retains its
+non-interactive behavior. Child output stays visible and is mirrored by the
+parent's update output stream.
 
 ## New-code owner
 
@@ -79764,6 +79819,88 @@ fails, the claim is burned and the sequencer may resolve later claims. A lost
 retry request, or a crash between publication mutations, is recovered by the
 next failure event or by dispatching `Stable Release Publication` by hand.
 
+Every source install/update E2E leg also retries itself once inside its own job
+(`tests/install/e2e-assets/leg_retry.py`): a failed leg reruns all of its phases
+from a clean workroot, and a leg that passes on that retry is flagged `FLAKY` in
+its log and step summary. A known failure (`tests/install/KNOWN_FAILURES.md`) is
+never retried.
+
+### Waive a flaky test
+
+A red test job blocks `publish` even after every build passed, and nothing after
+`All release acceptance checks pass` runs on a red attempt (staging, the Store
+submission, the final gate). When a maintainer has read the log and judges a
+test red a flake, they can record a waiver once the run has finished. First
+list the exact names of the jobs that failed in the run's latest attempt
+(a waiver must quote them byte for byte; GitHub writes `->` in matrix names):
+
+```bash
+gh run view <run-id> --repo NousResearch/hermes-agent --json jobs \
+  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | .name'
+```
+
+Then waive each failed test leg by that name:
+
+```bash
+python scripts/release.py waive --version 0.23.6 --remote origin \
+  --job 'Install and update E2E / windows: installer-script -> hermes-update (v0.23.5 -> HEAD) / e2e' \
+  --reason 'runner disk blip during npm ci; passed on rc.2'
+```
+
+`waive` refuses unless the version's outstanding attempt has a finished, red run,
+and unless every `--job` is the exact name of a job that failed in that run's
+latest attempt and is an executed test leg of a test caller: `Full CI pipeline`,
+`nix`, `pm-bundle`, `termux-checks`, `windows-live`, `Install and update E2E`,
+`Bootstrap installer release identity`, `Windows signed-package acceptance` or
+`macOS arm64 signed-package acceptance`. Which jobs under a caller are legs comes
+from the workflow graph of the checkout (`scripts/releases/workflow_jobs.py`), not
+from their names: a leg is a real job (not a `uses:` call) that no job in its own
+workflow file lists in `needs`, except aggregators, the jobs whose `if:` holds
+`always()`. A job anything else waits on (`Install and update E2E / Pick release
+tags`, `/ Expand combinations`, `Full CI pipeline / Python tests /
+e2e-upgrade-plan`, `termux-checks / Detect R2 credentials`) is never waivable, and
+a red one keeps its caller blocking: a matrix that never expanded tested nothing.
+A job name the graph cannot place on exactly one workflow job blocks too. An
+aggregator (`Install and update E2E / Source matrix gate`, `/ Result chart`,
+`Full CI pipeline / All required checks pass (v2)`) is never named, and its
+red is excused only while every other red under the caller is a waived leg, at
+least one waived leg is red, and, for `Install and update E2E`, Linux, macOS
+and Windows each still have a source leg that passed (the source gate's
+executed-coverage rule: waiving the only leg an OS ran leaves that OS untested,
+so it stays blocked). `waive` also refuses until the waiver names every failed
+leg of each caller it touches. Builds, signing, candidate staging, Docker (its
+tests run inside the build caller that `publish-docker` needs) and the desktop
+smokes (inside the candidate builds that staging needs) are never waivable, nor
+are the summary gates. It then writes the annotated tag
+`waived-rc.<N>-vX.Y.Z-<k>` on the attempt's commit, a permanent public record
+naming the run, its attempt, the jobs, the reason and the GitHub login that
+waived them, and runs `gh run rerun <run> --failed`.
+
+In that rerun, the acceptance and final gates read the attempt's waivers for
+their own run ID and list the run's jobs. A red test caller reads as passed
+only on that positive evidence: a failed job is listed under it and every one
+is a waived leg (or its gate, red because of them), whether the waived leg's
+rerun fails again or passes. A red caller with no failed job listed under it,
+a job with an unknown conclusion, or a listing the API cannot serve blocks.
+Every other job is judged as before, and a run with no red test job reads no
+waiver at all. The rest of the graph (staging, publication, the final gate)
+runs, and `publish` proceeds as usual. A waived leg that fails its rerun still
+leaves the workflow run's conclusion `failure`; the sequencer then reads that
+run's latest-attempt jobs and treats it as green only when `Stable release is
+green` passed, the listing shows at least one red, and every red belongs to a
+test caller the same rule clears (any other red, a summary gate included,
+keeps it red). A rerun after attempt 3 is attempt 4, which the sequencer
+accepts the same way. `publish` opens the release notes with one line per
+waived job: `Published with waived test: <job> (<reason>, waived by @<login>)`.
+A waiver cannot help a build, staging or Docker red, and a code fix still needs
+a new attempt, because a rerun executes the claim's code.
+
+Two limits of the record itself. `waivedBy` is the `gh` login of whoever ran
+`waive`, as that machine recorded it; the gate trusts the tag, so it is not
+independent proof of who authorized the waiver. And anyone with tag push access
+can push a `waived-rc.*` tag: do not rely on waivers for release approval until
+the tag ruleset below covers `refs/tags/waived-rc.*`.
+
 A newly pushed claim with no observed workflow run remains unresolved for one
 hour. This grace window covers the non-atomic draft and dispatch steps. After the
 hour, a still-unstarted claim is derived as burned. No claim is burned during the
@@ -79879,7 +80016,8 @@ instead of waiting for the slower arch's smoke, and the bundle call (so
 ## Tag namespaces and receipts
 
 Before relying on attempt refs as locks, apply a repository ruleset for
-`refs/tags/v*`, `refs/tags/rc.*`, and `refs/tags/abandoned-rc.*` that restricts
+`refs/tags/v*`, `refs/tags/rc.*`, `refs/tags/abandoned-rc.*` and
+`refs/tags/waived-rc.*` that restricts
 creation to organization administrators and the release integration and blocks
 update and deletion. The ruleset is not applied yet; until an admin applies it,
 these locks are honor-system — anyone with push access can delete a marker ref
@@ -88750,7 +88888,7 @@ nous:
 
 If the Portal invalidates the refresh token (password change, manual revoke, session expiry), the invalid refresh token is **quarantined locally** so Hermes stops replaying it and you don't see a stream of identical 401s. The next call surfaces a clear "re-authentication required" message. Run `hermes auth add nous` to log in again; the quarantine clears on the next successful login.
 
-A device-code sign-in (`hermes auth add nous --type oauth`, `/login` from chat, the Desktop sign-in) lasts 30 days from the moment you approved it, however often the token refreshes in between. Hermes records that approval time, so during the last three days `hermes auth status nous` prints the deadline, and a running gateway posts a warning once a day to each home channel of the profile that is about to lose its sign-in. Send `/login` to the bot in a direct message, or run `hermes auth add nous --type oauth` on the host, to start a new 30 days. A sign-in made before Hermes recorded the approval time shows no deadline until you sign in once more.
+A device-code sign-in (`hermes auth add nous --type oauth`, `/login` from chat, the Desktop sign-in) expires after 30 days without a token refresh. When the Portal reports that deadline with each token (`refresh_token_expires_in`), every refresh moves it forward, so a gateway that keeps running stays signed in. Against a Portal that does not report it, Hermes assumes the older rule: 30 days from the moment you approved the sign-in, however often the token refreshes. Either way, during the last three days `hermes auth status nous` prints the deadline, and a running gateway posts a warning once a day to each home channel of the profile that is about to lose its sign-in. Send `/login` to the bot in a direct message, or run `hermes auth add nous --type oauth` on the host, to start a new 30 days. A sign-in that has neither a reported deadline nor a recorded approval time shows no deadline until its next refresh or sign-in.
 
 ## Troubleshooting
 
@@ -90968,7 +91106,7 @@ chats decide who replies: [Bot Mode: A Roster of Agents](./bot-mode.md).
 
 The app checks for updates in the background and offers a one-click update when one is ready.
 
-For **bundled desktop installs** (signed macOS `Hermes Agent.app`, Windows `.appinstaller` MSIX, and Microsoft Store), updates replace the packaged app and its bundled runtime together. [Bundled desktop updates](../getting-started/updating.md#bundled-desktop-updates) gives the download sizes and how long the local install takes.
+For **bundled desktop installs** (signed macOS `Hermes Agent.app`, Linux AppImage, Windows `.appinstaller` MSIX, and Microsoft Store), updates replace the packaged app and its bundled runtime together. On supported direct-download installs (Linux AppImage, macOS Squirrel/Zip, and Windows `.appinstaller` MSIX — not Microsoft Store or source checkouts), Hermes downloads and stages the next release silently in the background once an update is detected while the app keeps running, then changes the action button to **Restart to update** so applying takes seconds. You can opt out in **Settings → About → Prepare updates in the background** (or set `"backgroundPrestage": false` in `updates.json` inside Electron's `userData` directory; defaults to `true`). [Bundled desktop updates](../getting-started/updating.md#bundled-desktop-updates) gives the download sizes and how long the local install takes.
 
 For **source-built desktop installs**, the background check asks the GitHub API for the branch tip. Anonymous GitHub requests are limited to 60 per hour **per network address**, so on a shared connection (office NAT, VPN, proxy) the check can report `GitHub API rate limit reached` even though this machine made almost none of them. To spend a 5,000/hour budget instead, the check uses the first credential it finds, in this order:
 
@@ -91310,6 +91448,11 @@ failed** — provider/model, custom endpoint, streaming connection,
 authentication, billing, gateway, local runtime, or disk — instead of a
 generic error toast. The card offers recovery actions matched to the failure:
 
+- **View plans** — if your signed-in Nous account reaches its free-model limit,
+  this opens **Manage Subscription** in your browser without leaving the chat.
+  After an upgrade, return to the chat and choose **Send previous prompt** to
+  continue. Returning alone never resends it. To wait instead, choose **Send
+  when it resets** if a reset time is shown. You can cancel from the same card.
 - **Retry** — re-runs the failed turn in place (hidden when retrying would
   deterministically reproduce the failure, e.g. a content-policy rejection).
   When a rate-limit or usage-limit response names when the limit lifts
