@@ -53593,8 +53593,8 @@ The install also ships `hermes-agent`, a minimal runner that sends one query and
 | `hermes insights` | Show token/cost/activity analytics. |
 | `hermes claw` | OpenClaw migration (`migrate`, `cleanup`), from the [`agent-importers`](../user-guide/import-from-other-agents.md) plugin; `hermes claw migrate` is the same as `hermes import-agent openclaw`. |
 | `hermes import-agent` | Import an OpenClaw, Claude Code, Codex CLI or Cursor setup (from the [`agent-importers`](../user-guide/import-from-other-agents.md) plugin). |
-| `hermes dashboard` | Launch the web dashboard for managing config, API keys, and sessions. |
-| `hermes serve` | Start the Hermes backend server (headless; powers the desktop app and remote backends). |
+| `hermes dashboard` | Launch the web dashboard for managing config, API keys, and sessions. Deprecated: the gateway's Webapp and Hermes Desktop replace it. |
+| `hermes serve` | Start the Hermes backend server (headless; powers the desktop app and remote backends). Deprecated as a way to host chats: the gateway is the supported backend. |
 | `hermes webapp` | Open the Desktop workspace in a browser, served by the gateway. |
 | `hermes desktop` (alias `gui`) | Build and launch the native Electron desktop app. |
 | `hermes profile` | Manage profiles — multiple isolated Hermes instances. |
@@ -55472,6 +55472,8 @@ hermes import-agent openclaw --source /home/user/old-openclaw
 hermes serve [options]
 ```
 
+**Deprecated as a way to host chats:** the gateway is the supported backend for Hermes Desktop, the Webapp and the mobile apps. Started from a terminal, the command says so once on stderr after its ready line (also in `--help`); the ready and port-in-use sentinels stay the first line, a refusal prints what it always did, and a backend an app starts for itself (`--isolated`, or `HERMES_DESKTOP` set) prints no notice.
+
 Start the Hermes **backend server** — the JSON-RPC/WebSocket gateway the [desktop app](../user-guide/desktop.md) and remote clients connect to. It is the same server `hermes dashboard` runs, but **headless**: it never opens a browser UI. The desktop app launches its own `hermes serve` backend; use this command directly when you want a headless backend on a remote host. Accepts the same `--host` / `--port` / `--insecure` / `--skip-build` / `--stop` / `--status` options as `hermes dashboard` below (a non-loopback bind engages the same auth gate). Requires the `[web]` extra; the embedded Chat socket additionally needs `[pty]` on a POSIX host.
 
 **Port conflicts:** if the requested port (default `9119`) is already held by another process (e.g. a second `hermes serve` or the gateway), the command prints a machine-readable sentinel line `BACKEND_PORT_IN_USE port=<port>` to stdout, a human hint naming the likely holder, and exits with code **75** (`EX_TEMPFAIL`) instead of a generic error — so scripts and the desktop app can tell "port occupied" apart from "backend broken". Pass `--port 0` to bind a free ephemeral port (the successful boot announces the chosen port via `HERMES_BACKEND_READY port=<port>`). When the holder is this profile's own gateway (a host whose Webapp the gateway now serves on that address), the hint says so, that the address serves the Webapp and not the Web Dashboard's pages, and that the old command cannot start on that port (`--port <other>` runs it beside the gateway), and the exit code is **78** (`EX_CONFIG`) instead: no retry can free the port. After a backend migration has retired the old backend (`backend_migration.json` in the home), the old command gets the same exit 78 even where the operating system would allow the second bind (macOS lets `127.0.0.1:<port>` bind beside the gateway's `*:<port>`), so it never runs beside the gateway on its port (only then is the gateway asked before the bind). The sentinel line stays first. The gateway is asked only after the port is found held, so a free port starts exactly as before. A supervisor still restarts the old command on 78 unless it is told not to: a systemd unit needs `RestartPreventExitStatus=78` (`Restart=always` otherwise retries 78 as it retries 75), and a launchd job with `KeepAlive` relaunches on any exit, so unload and disable it (`launchctl bootout` and `launchctl disable`). On Windows, disable the Task Scheduler task or remove the Startup-folder entry that starts it.
@@ -55480,6 +55482,8 @@ Start the Hermes **backend server** — the JSON-RPC/WebSocket gateway the [desk
 ```bash
 hermes dashboard [options]
 ```
+
+**Deprecated:** the gateway's Webapp (`hermes webapp`) and Hermes Desktop replace it. See what a move would do with `hermes gateway migrate --backends --apply --dry-run`. Started from a terminal, the command says so once on stderr after its ready line (also in `--help`), and the dashboard shows a banner; the ready sentinel stays the first line.
 
 Launch the web dashboard to manage configuration, API keys, and sessions. For a headless backend, use [`hermes serve`](#hermes-serve). FastAPI, Uvicorn, and the platform PTY helper are core dependencies. The `web` extra adds exact HTTP-stack constraints and is selected by standard PM setup through `all`. If dependencies are damaged, run `hermes pm repair`. The embedded Chat tab requires a POSIX PTY environment, such as Linux, macOS, or WSL2. See [Web Dashboard](../user-guide/features/web-dashboard.md).
 
@@ -55838,6 +55842,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | Command | Description |
 |---------|-------------|
 | `/tools [list\|disable\|enable] [name...]` | Manage tools: list available tools, or disable/enable specific tools for the current session. Disabling a tool removes it from the agent's toolset and triggers a session reset. |
+| `/mcp` | CLI-only. Open the interactive MCP server picker to inspect configured and plugin MCP servers, toggle individual tools live (zero reconnects), reconnect, enable/disable, or authenticate/deauthenticate OAuth servers. |
 | `/toolsets` | List available toolsets |
 | `/browser [connect\|disconnect\|status]` | Manage a local Chromium-family CDP connection. `connect` attaches browser tools to a running Chrome, Brave, Chromium, or Edge instance (default: `http://127.0.0.1:9222`). `disconnect` detaches. `status` shows current connection. Auto-launches a supported Chromium-family browser if no debugger is detected. |
 | `/skills` | Search, install, inspect, or manage skills from online registries. Also the review surface for the skill write-approval gate: `/skills pending`, `/skills diff <id>`, `/skills approve <id>`, `/skills reject <id>`, `/skills approval on\|off`. See [Gating agent skill writes](../user-guide/features/skills.md#gating-agent-skill-writes-skillswrite_approval). |
@@ -56038,7 +56043,7 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 
 ## Notes
 
-- `/skin`, `/backup`, bare `/reload` (`.env`), `/tools`, `/toolsets`, `/browser`, `/config`, `/cron`, `/paste`, `/image`, `/statusbar`, `/plugins`, `/wake`, `/journey`, `/redraw`, `/clear`, `/history`, `/copy`, `/handoff`, `/prompt`, `/pet`, `/timestamps`, and `/quit` are **CLI-only** commands.
+- `/skin`, `/backup`, bare `/reload` (`.env`), `/tools`, `/mcp`, `/toolsets`, `/browser`, `/config`, `/cron`, `/paste`, `/image`, `/statusbar`, `/plugins`, `/wake`, `/journey`, `/redraw`, `/clear`, `/history`, `/copy`, `/handoff`, `/prompt`, `/pet`, `/timestamps`, and `/quit` are **CLI-only** commands.
 - `/skills` is **CLI-only for search/browse/install**; its write-approval review subcommands (`pending`, `approve`, `reject`, `diff`, `approval`) also work on messaging platforms when `skills.write_approval` is on. `/memory` works on **both** surfaces.
 - `/verbose` is **CLI-only by default**, but can be enabled for messaging platforms by setting `display.tool_progress_command: true` in `config.yaml`. When enabled, it cycles the `display.tool_progress` mode and saves to config.
 - `/verbose focus` and the `/verbose` modes share one suppression path (`display.tool_progress`), so they can never contradict each other: `/verbose focus on` pins tool progress to `off` and stashes your mode under `display.focus_saved_tool_progress`; `/verbose focus off` restores it; cycling `/verbose` while focus is on takes the mode back and clears the focus badge. Focus view is display-only — it never changes conversation history, the system prompt, or anything sent to the model, so it has zero prompt-cache impact.
@@ -65932,7 +65937,7 @@ narrower routes (`hermes_cli/gateway_chat_commands.py`).
 setting to this local session (its next turn and `config.get`), saving config.yaml only where the
 handler does; `client-local (cli_only)` commands are terminal/UI features of a client.
 
-90 registry commands: 26 control, 18 read, 46 refused.
+91 registry commands: 26 control, 18 read, 47 refused.
 
 | Command | Gateway (`slash.exec`) | Classic CLI | Ink | Desktop | ACP | Notes |
 |---|---|---|---|---|---|---|
@@ -65974,6 +65979,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/learn` | control | HermesCLI._handle_learn_command | slash.exec | slash.exec | slash.exec |  |
 | `/login` | control | HermesCLI._handle_login_command | slash.exec | unavailable: settings | slash.exec |  |
 | `/loop` | control | HermesCLI._handle_loop_command | slash.exec | slash.exec | slash.exec |  |
+| `/mcp` | refused | HermesCLI._cmd_mcp | slash.exec: refused | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/memory` | read (bare / `pending`) | HermesCLI._handle_memory_command | slash.exec | slash.exec | slash.exec |  |
 | `/moa` | control | HermesCLI._cmd_moa | slash.exec | slash.exec | slash.exec |  |
 | `/model` | refused | HermesCLI._handle_model_switch | canonical route | picker: model | session.mutate model |  |
@@ -72607,12 +72613,12 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.hook_output_spill` | `agent.hook_output_spill` |
 | `tools.interrupt` | `tools.context` |
 | `tools.mcp_oauth_manager` | `tools.mcp.auth.coordinator` |
-| `tools.mcp_tool` | `tools.mcp.client` |
-| `tools.mcp_tool_common` | `tools.mcp.state` |
-| `tools.mcp_tool_config` | `tools.mcp.config` |
+| `tools.mcp_tool` | `tools.mcp.connection` |
+| `tools.mcp_tool_common` | `tools.mcp.models` |
+| `tools.mcp_tool_config` | `tools.mcp.transport` |
 | `tools.mcp_tool_handlers` | `tools.mcp.handlers` |
 | `tools.mcp_tool_schema` | `tools.mcp.schema` |
-| `tools.mcp_tool_scope` | `tools.mcp.state` |
+| `tools.mcp_tool_scope` | `tools.mcp.models` |
 | `tools.path_security` | `utils.path_safety` |
 | `tools.process_registry` | `terminal_backends.process_registry` |
 | `tools.process_registry_awaiting` | `agent.completion_notices.awaiting` |
@@ -81046,7 +81052,7 @@ Each import triggers the module's `registry.register()` calls. Errors in optiona
 
 After core tool discovery, MCP tools and plugin tools are also discovered:
 
-1. **MCP tools** — `tools.mcp.discovery.discover_mcp_tools()` (re-exported by the `tools.mcp.client` facade) reads MCP server config and registers tools from external servers.
+1. **MCP tools** — `tools.mcp.manager.discover_mcp_tools()` reads MCP server config and registers tools from external servers.
 2. **Plugin tools** — `hermes_cli.plugins.discover_plugins()` loads user/project/pip plugins that may register additional tools.
 
 ## Tool availability checking (`check_fn`)
@@ -99110,6 +99116,15 @@ hermes config set wake_word.input_device null
 # Hermes Web Dashboard
 
 The web dashboard is a browser-based UI for managing your Hermes Agent installation. Instead of editing YAML files or running CLI commands, you can configure settings, manage API keys, and monitor sessions from a clean web interface.
+
+:::warning Deprecated
+`hermes dashboard` is deprecated: the gateway's Webapp (`hermes webapp`) and Hermes Desktop replace it. See what a
+move would do with `hermes gateway migrate --backends --apply --dry-run` (see
+[Moving a dashboard backend to the gateway](#moving-a-dashboard-backend-to-the-gateway)). `hermes serve` is
+deprecated as a way to host chats: the gateway is the supported backend for Hermes Desktop, the Webapp and the
+mobile apps. Both commands say so once, after their ready line, when started in a terminal, and in `--help`, and the
+dashboard shows a banner; nothing else about them changes.
+:::
 
 :::tip
 Hosted-mode auth uses Nous Portal OAuth; if you also want the dashboard to talk to a real backend, `hermes setup --portal` wires up the model and tool gateway too. See [Nous Portal](../../integrations/nous-portal.md).
