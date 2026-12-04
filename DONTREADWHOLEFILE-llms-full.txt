@@ -932,7 +932,8 @@ hermes update --set-channel stable   # back to releases only
 hermes update --channel main         # one run against main; nothing is saved
 ```
 
-The choice is stored per install under `update.installs` in `config.yaml`. An
+The choice is stored per install under `update.installs` in the root
+`config.yaml` (shared across all profiles using that checkout). An
 install that never chose a channel only moves forward: a checkout already newer
 than the latest release (for example one that tracked `main` before this default)
 stays where it is until a newer release ships. Running `--set-channel stable`
@@ -8543,11 +8544,14 @@ same flag the Desktop sidebar's Pinned section uses — pin from either surface
 and both see it.
 
 Restoring a session export (the dashboard import, or a profile adopting a
-stranded session) keeps the pinned, archived and hidden flags, and whether an
-archive came from the `sessions.auto_archive` sweep. A restored pinned session
-stays exempt from retention cleanup, an adopted Bot Mode chat stays hidden, and
-a restored sweep archive still comes back when you resume it. Exports that
-predate these flags restore as ordinary, unpinned, visible sessions.
+stranded session) keeps the pinned, archived and hidden flags, whether an
+archive came from the `sessions.auto_archive` sweep, and the chat's project
+filing. A restored pinned session stays exempt from retention cleanup, an
+adopted Bot Mode chat stays hidden, and a restored sweep archive still comes
+back when you resume it. A chat you detached from its folder's project stays
+detached; a chat filed into a project stays there when this profile has that
+project and it is not archived, and is otherwise filed by its folder again.
+Exports that predate these flags restore as ordinary, unpinned, visible sessions.
 
 ```bash
 # Pin one or more sessions (unique ID prefixes work)
@@ -11244,7 +11248,7 @@ approvals:
   timeout: 300                    # seconds to wait for user response (default: 300)
   cron_mode: deny                 # deny | approve — what cron jobs do when they hit a dangerous command
   single_query_mode: deny         # deny | approve — what single-query (-q) sessions do on a dangerous command
-  unattended_mode: deny           # deny | approve — what webhook/API sessions do on a dangerous command
+  unattended_mode: deny           # deny | approve — what webhook/API sessions and turns Hermes starts itself do on a dangerous command
   mcp_reload_confirm: true        # /reload mcp asks before invalidating the MCP tool cache
   destructive_slash_confirm: true # /clear, /new, /reset, /undo prompt before discarding state
 ```
@@ -11258,7 +11262,7 @@ The full set of keys:
 | `discord_prompt_timeout` | `300` | Seconds Discord's interactive buttons (approvals, clarify, update and slash-command prompts) stay clickable; minimum 30. See [Discord](./messaging/discord.md). |
 | `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command (the agent must find another path); `approve` auto-approves everything in cron context. |
 | `single_query_mode` | `deny` | How one-shot [`hermes chat -q`](./cli.md) sessions behave when they trigger a dangerous-command prompt. A `-q` session runs a single turn and exits with no user waiting to answer prompts; `deny` blocks the command (the agent must find another path), `approve` auto-approves everything in single-query context. Mirrors `cron_mode`. |
-| `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly (the agent must find another path) and `approve` auto-approves everything in unattended context. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. Mirrors `cron_mode`. |
+| `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly (the agent must find another path) and `approve` auto-approves everything in unattended context. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. The same mode governs a turn Hermes starts by itself in a chat or local session: a [Kanban](./features/kanban.md) card's completion waking its subscriber (`notify+wake` / `wake`), a background process's notification and an async delegation's result. Nobody typed those turns, so they never post an approval card. A person's steer joining such a turn makes it attended again. Mirrors `cron_mode`. |
 | `approvers` | `["*"]` | Who may answer a pending approval from a messaging chat. `["*"]`: any admitted member. `[]` or a list of user ids: the requester, those ids and the platform admins only — see [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
 | `approvers_only` | `false` | Opt-in for independent approval of dangerous commands: the requester is not automatically trusted, only explicitly listed ids or chat-scope admins may approve. Deny remains available to admitted members. Use a finite `approvers` list (not `["*"]`). |
 | `mcp_reload_confirm` | `true` | When true, `/reload mcp` asks before rebuilding the MCP tool set. Rebuilding invalidates the provider prompt cache (tool schemas live in the system prompt), so the next message re-sends full input tokens. Users who click **Always Approve** flip this key to `false`. |
@@ -11293,6 +11297,8 @@ The `/yolo` command is a **toggle** — each use flips the mode on or off:
 ```
 
 YOLO mode is available in both CLI and gateway sessions. `/yolo` applies only to the session it was typed in. It is saved with the session, so it survives a restart: a messaging chat keeps it across gateway restarts, and the TUI and the Desktop app keep it when you reopen or resume the session. On a messaging platform, `/new` and `/resume` start the next conversation with approvals back on.
+
+On a messaging platform, turning YOLO **on** takes a gateway admin (`allow_admin_from` / `group_allow_admin_from`, the same check `/approvals` uses; with no admins configured, every allowed user counts as one) and a chat only you are in: a DM or a per-user group session. It is refused in a chat or thread several people share (a shared thread, a group with `group_sessions_per_user: false`, a Slack group DM, an ntfy topic, a webhook route), because every member would inherit the bypass. Turning it **off** has no admin or shared-chat check, but the sender still needs access to `/yolo` itself (an admin, or a user whose `user_allowed_commands` / `group_user_allowed_commands` lists it).
 
 When YOLO is active, Hermes shows two persistent visual reminders so it's hard to forget that approval prompts are bypassed:
 
@@ -11389,7 +11395,7 @@ approvals:
 Details:
 
 - Patterns are [fnmatch](https://docs.python.org/3/library/fnmatch.html) globs (`*`, `?`, `[...]`) matched **case-insensitively** against the whole command text and individual executable-command candidates. `git push --force*` matches `git push --force origin main` but not `git push origin main`.
-- Matching runs over the same normalized/deobfuscated command variants the dangerous-pattern detector uses, so simple quoting tricks (`git pu""sh --force`) don't slip past a rule.
+- Matching runs over the same normalized/deobfuscated command variants the dangerous-pattern detector uses, so simple quoting tricks (`git pu""sh --force`) don't slip past a rule. Those variants also read a quoted command word or option word made only of plain characters as the shell passes it, so `git push '--force'`, `git reset --'hard'` and `rm "-rf" build` are caught like their unquoted spellings (the hardline floor and the dangerous-command prompt read the same variants). That pass leaves the quotes on every other word, and on text containing spaces, globs, `~`, `$`, or separators; the executable candidates below are still matched with their argument quotes removed.
 - Executable candidates retain the literal path and also match its basename: `sudo *` covers `/usr/bin/sudo -n id` and `./sudo -n id`. A path-specific rule such as `/usr/bin/sudo *` does **not** become a rule for every binary named `sudo`.
 - Quote-aware parsing exposes commands after assignments, leading redirections, `;`, `&&`, `||`, pipelines, groups, command substitutions, and ordinary `if`/`then`/`else`/`do` transitions. Supported launchers include `sudo`, `env`, `command`, `exec`, `nohup`, `setsid`, `time`, `nice`, `timeout`, `stdbuf`, `ionice`, `chrt`, `taskset`, and `chroot`. Known option operands are skipped; `command -v`/`-V` lookups are not executions. Shell `-c` payloads are inspected recursively. Literal executable-and-argument strings in `env -S` / `--split-string` use GNU quoting and escapes (including `\_` word boundaries and `\c` termination), with the remaining command arguments appended; shell punctuation inside those arguments stays data unless an actual shell `-c` consumes it. `env -a` / `--argv0` values are arguments, not executable names. Shell and GNU split-string comments do not introduce executable candidates.
 - In the additional executable candidates, whitespace **between** words is collapsed, but quoted argument content and argument paths are retained. An exact rule such as `git status` therefore also matches `env git\tstatus; echo done` (where `\t` represents a tab). Quoted mentions such as `echo 'sudo -n id'` are not promoted to commands. Existing whole-input globs such as `*sudo*` still intentionally match mentions anywhere.
@@ -11460,6 +11466,31 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 :::info
 **Container bypass**: When running in `docker`, `modal`, `daytona`, or `vercel_sandbox` backends (or a container plugin backend such as `singularity` or `sprites`), dangerous command checks are **skipped** because the container itself is the security boundary. Destructive commands inside a container can't harm the host.
 :::
+
+### Remote repository writes with nobody present
+
+A turn a person asked for merges, publishes and pushes with no prompt: an attended session, or your own
+`hermes chat -q`. A turn Hermes started by itself (a cron job, a webhook/API or other unattended platform
+session, or a turn a Kanban wake, a background process or a delegation result started), when its
+`cron_mode`/`unattended_mode` is `deny`, refuses these instead:
+
+- `gh pr merge`
+- `gh release create` / `gh release delete`, and `gh release edit` (its own rule key)
+- `gh api` writes: `-X`/`--method` POST, PUT, PATCH or DELETE, field flags (`-f`/`-F`/`--input`) on a REST endpoint, and GraphQL mutations
+- `git push` to `main` or `master` (including `HEAD:main`, `+main`, `:main` and `--delete main`), `git push --all` and `--mirror`, past any git global options (`git --git-dir=<repo>/.git push origin main`)
+
+A `-q` run counts as yours unless a Hermes turn launched it. A `hermes chat -q` that a Hermes turn
+ran (from its terminal tool, a background process, `execute_code` or a delegate) and every
+[Kanban](./features/kanban.md) worker is that turn's request, not yours: under
+`single_query_mode: deny` it refuses the writes above too, so a woken turn cannot get a merge through
+by running `hermes chat -q "merge PR 5"`. The terminal tool stamps each command it runs, and the `-q`
+reads only its own environment, never the processes above it, so a `-q` you type in your own shell
+is always yours. Under a pseudo-terminal such a Hermes-launched `-q` still runs single-query instead
+of opening an interactive session. A command that deliberately strips the stamp is not caught.
+
+A push to any other branch still runs, so cron jobs and woken turns keep pushing their work branches.
+To let an unattended job do one of these, add its rule key (shown in the refusal, e.g.
+`git push to main/master (default branch)`) to `command_allowlist`, or set the context's mode to `approve`.
 
 ### `execute_code` Scripts {#execute-code-scripts}
 
@@ -17934,7 +17965,7 @@ Hooks, tools and injected turns of every chat and every local session (CLI, TUI,
 - `os.getcwd()` is the gateway's own directory, shared by every session; Hermes never changes it. Use `ctx.session_cwd()` for the working directory of the session the hook or tool runs for: the workspace a CLI/TUI/Desktop session was started in, or the profile's terminal cwd for a chat (`""` when there is none). Pass it as `cwd=` to subprocesses. It reads the session from the running turn, so it works in code that runs for a session: turn hooks, tool handlers and approval hooks. Ingress hooks such as `pre_gateway_dispatch` run before the message is admitted to any session; there it returns the profile's terminal cwd, or `""` when none is configured.
 - `ctx.session_surface()` names the calling session's client: `"cli"`, `"tui"`, `"desktop"`, `"acp"`, or the messaging platform (`"telegram"`, …); `""` outside a session.
 - `hermes_cli.plugin_session.session_client()` returns the client that created the calling local session, as it named itself on `session.create` (`{"name": "my-client", "version": "1.2.0"}`; `version` only when sent), or `None`: outside a session, for a messaging chat, and for a client that sent no name (the TUI, Desktop, the classic CLI and ACP send none today). Under `plugins.isolation: host` the plugin's process has no session context, so read `info["client"]` in a system prompt section instead. The name is a label the client chose, not an authentication: never grant anything, or skip a check, because of it.
-- `hermes_cli.plugin_session.turn_client()` (also `ctx.turn_client()`) returns the client that submitted the turn running now, as its connection announced itself (`{"name": "hermes-desktop", "version": "2.1.0", "kind": "desktop"}`; `version` and `kind` only when sent), or `None`: outside a turn, in a delegated child, for a client that announced nothing, and for a messaging, cron or other automation turn. `hermes_cli.plugin_session.session_viewers()` (also `ctx.session_viewers()`) lists the clients attached to the calling session right now, one dict per connection: `name` and `kind` (`None` when it announced nothing), `idle_seconds` since the user's last input there (`None` when none was seen), `basis` (`"system"`: the device's idle clock, `"page"`: input inside the Hermes window, `"input"`: only what the gateway saw itself) and `can_alert` (whether that client can get the user's attention itself; `None` while no report of that client counts for this session, and a report that leaves it out says `True`). It is `[]` when the calling code is bound to no session, in a delegated child, in a managed worker, and when the session is not live. `hermes_cli.plugin_session.turn_origin()` (also `ctx.turn_origin()`) names the Hermes producer of the turn running now, only where Hermes knows it: `"process_notification"` for a turn a background process's completion, watch match or liveness tick started, and `"delegation_result"` for an async delegation's result re-entering its parent session. It is `None` for every other turn, whoever started it: typed in a client (whether or not its connection announced itself), sent on a messaging chat, an API request, a Bot Chat delivery or `hermes peer dm`, a restart resuming an interrupted turn, a goal continuation, cron, Kanban and other automation wakes, a message a plugin injected, and a steer or interrupt text that runs as the next turn. It is `None` too outside a turn, in a delegated child, in a detached fork (a plugin fork, a side question or a background review: `fork_origin()` is not empty), in a managed worker and in a plugin's own slash command. Once a person's input joins the running turn (an accepted steer or redirect: Steer or `/steer` in a client, a steered or redirected chat message), it is `None` for the rest of that turn, since the reply now answers that person too; a steer that is refused changes nothing. More values may be added later, so compare against the ones you handle rather than testing for `None`. `turn_client()` is `None` both for a client that announced nothing and for a process or delegation wake; `turn_origin()` tells those two apart. Under `plugins.isolation: host` the two forms answer differently: the module-level `plugin_session.turn_client()` / `turn_origin()` / `session_viewers()` run in the plugin's own process, which has no gateway and no turn, so they always return `None` / `None` / `[]` there, while `ctx.turn_client()` / `ctx.turn_origin()` / `ctx.session_viewers()` call back into the gateway with the calling hook's context and answer as they would in-process. Use the `ctx` form in a plugin that may run hosted; the module-level form answers only inside the gateway process. Both read the calling context, so they answer for the right session in turn hooks such as `post_llm_call` and `on_session_end`. In the plugin's own slash command no turn is running: `turn_client()` is `None` there, and `session_viewers()` answers for the session the command was typed in. A notification plugin uses them to skip a phone alert while the user is active at the client that sent the turn. Detect them with `getattr(plugin_session, "turn_client", None)` (and `"turn_origin"`, which is newer). Like `session_client()`, these are labels and reports the clients chose: never grant anything on them.
+- `hermes_cli.plugin_session.turn_client()` (also `ctx.turn_client()`) returns the client that submitted the turn running now, as its connection announced itself (`{"name": "hermes-desktop", "version": "2.1.0", "kind": "desktop"}`; `version` and `kind` only when sent), or `None`: outside a turn, in a delegated child, for a client that announced nothing, and for a messaging, cron or other automation turn. `hermes_cli.plugin_session.session_viewers()` (also `ctx.session_viewers()`) lists the clients attached to the calling session right now, one dict per connection: `name` and `kind` (`None` when it announced nothing), `idle_seconds` since the user's last input there (`None` when none was seen), `basis` (`"system"`: the device's idle clock, `"page"`: input inside the Hermes window, `"input"`: only what the gateway saw itself) and `can_alert` (whether that client can get the user's attention itself; `None` while no report of that client counts for this session, and a report that leaves it out says `True`). It is `[]` when the calling code is bound to no session, in a delegated child, in a managed worker, and when the session is not live. `hermes_cli.plugin_session.turn_origin()` (also `ctx.turn_origin()`) names the Hermes producer of the turn running now, only where Hermes knows it: `"process_notification"` for a turn a background process's completion, watch match or liveness tick started, `"delegation_result"` for an async delegation's result re-entering its parent session, and `"kanban_wake"` for a turn a Kanban card's terminal event woke in its subscriber's session. It is `None` for every other turn, whoever started it: typed in a client (whether or not its connection announced itself), sent on a messaging chat, an API request, a Bot Chat delivery or `hermes peer dm`, a restart resuming an interrupted turn, a goal continuation, cron, `/loop` ticks and other automation wakes, a message a plugin injected, and a steer or interrupt text that runs as the next turn. It is `None` too outside a turn, in a delegated child, in a detached fork (a plugin fork, a side question or a background review: `fork_origin()` is not empty), in a managed worker and in a plugin's own slash command. Once a person's input joins the running turn (an accepted steer or redirect: Steer or `/steer` in a client, a steered or redirected chat message), it is `None` for the rest of that turn, since the reply now answers that person too; a steer that is refused changes nothing. More values may be added later, so compare against the ones you handle rather than testing for `None`. `turn_client()` is `None` both for a client that announced nothing and for a process or delegation wake; `turn_origin()` tells those two apart. Under `plugins.isolation: host` the two forms answer differently: the module-level `plugin_session.turn_client()` / `turn_origin()` / `session_viewers()` run in the plugin's own process, which has no gateway and no turn, so they always return `None` / `None` / `[]` there, while `ctx.turn_client()` / `ctx.turn_origin()` / `ctx.session_viewers()` call back into the gateway with the calling hook's context and answer as they would in-process. Use the `ctx` form in a plugin that may run hosted; the module-level form answers only inside the gateway process. Both read the calling context, so they answer for the right session in turn hooks such as `post_llm_call` and `on_session_end`. In the plugin's own slash command no turn is running: `turn_client()` is `None` there, and `session_viewers()` answers for the session the command was typed in. A notification plugin uses them to skip a phone alert while the user is active at the client that sent the turn. Detect them with `getattr(plugin_session, "turn_client", None)` (and `"turn_origin"`, which is newer). Like `session_client()`, these are labels and reports the clients chose: never grant anything on them.
 - `hermes_cli.plugin_session.session_source()` (also `ctx.session_source()`) returns the label the calling session was created with, its `source`: `"cli"`, `"tui"`, `"gui"` or `"acp"` for a chat opened in that client, `"tool"` for a run a third-party integration launched (`hermes chat --source tool`), `"oneshot"` for a finite `chat -q` / `-z` run. Any other non-empty value is a label Hermes gives a session it starts itself. It is a launch label, not proof that a person is waiting. `""` says only that no launch policy is bound, not who started the session: it is what you get outside a session, for a person's messaging chat turn (use `session_surface()` for the platform there) and for a cron run (use `ctx.current_cron_execution()` to recognize one). A delegated child reads its parent session's label. It reads only the running turn, never the process environment.
 - `hermes_cli.plugin_session.in_delegated_child()` (also `ctx.in_delegated_child()`) is `True` while the calling code runs for a `delegate_task` child, `False` otherwise. Pass `include_subprocesses=True` to also get `True` in a process a delegated child started, such as a terminal command it ran.
 - `hermes_cli.plugin_session.fork_origin()` (also `ctx.fork_origin()`) is `""` for a session's own agent and every other regular agent (CLI, gateway, cron, subagent). Inside a detached fork Hermes runs beside a turn it returns the fork's label: `"background_review"` (the self-improvement review), `"side_question"` (`/btw` or `ctx.side_question()`), or `"plugin_fork:<plugin id>"` for a fork started with `ctx.fork_session()`. A notification plugin uses these three to alert only for the user's own turn: `if ctx.in_delegated_child() or ctx.fork_origin(): return`. Under `plugins.isolation: host` use the `ctx` forms: they run in the gateway in the calling hook's context, while the module-level forms answer for the plugin's own process.
@@ -22205,6 +22236,8 @@ may store the thread's own id as `chat_id`, so it still needs `--parent-chat-id`
 For `notify+wake`, delivery completes only once the wake is admitted to the adapter's turn queue as well as the passive ping being sent. Missing handlers, rejected routes, and full queues are retried on later notifier ticks without expiring the subscription. Sent pings are checkpointed separately in SQLite, so a rejected wake does not repeat an already checkpointed ping. `notify` remains passive and never starts a turn. Admission is not a guarantee of model execution or a successful reply; normal turn gates still apply. This is not exactly-once delivery: a process crash between a send and its checkpoint can repeat the ping, and the existing claim-before-delivery cursor is not a crash-recoverable queue.
 
 A "wake" forges a synthetic inbound message to the destination gateway agent so it takes a normal turn (reads the comment + result, reasons, replies) instead of getting a one-line passive notification. It only fires when the notifier runs inside a live gateway process; otherwise a `notify+wake` subscription still delivers its passive message, while a `wake`-only subscription does nothing in that process.
+
+Nobody typed a wake turn, so it runs unattended: a command that would ask for approval resolves from `approvals.unattended_mode` (default `deny`) instead of posting an approval card to the chat, and it cannot merge a PR, write through `gh api`, publish a release or push to `main`/`master` on its own. Pushing a work branch still runs. A message you send into the running wake turn makes it attended again. Turns a background process's notification or a delegation's result starts are treated the same way, so a wake turn cannot hand the write to one of those, and neither can a `hermes chat -q` it runs or a Kanban worker (under `approvals.single_query_mode: deny`). See [Remote repository writes with nobody present](../security.md#remote-repository-writes-with-nobody-present).
 
 **Which events wake.** The ones that return a task outcome or require orchestration attention: `completed`, `blocked`, `gave_up`, `crashed`, `timed_out`, `review_requested` (a worker finished the implementation and handed off via `kanban_request_review`) and `block_loop_detected` (the task was routed to `triage` after repeated blocks). `status`, `archived` and `unblocked` are delivered but never wake — they are bookkeeping transitions, not attention signals. When a `completed` or `review_requested` event carries a summary, that handoff rides the wake turn, so the woken agent sees what the worker actually did.
 
@@ -34178,6 +34211,7 @@ platforms:
 | **Logged out unexpectedly** | WhatsApp unlinks devices after long inactivity. Keep the phone on and connected to the network, then re-pair with `hermes whatsapp` if needed. |
 | **Bridge crashes or reconnect loops** | Restart the gateway and update Hermes. For a 405 loop see [WhatsApp Web version](#whatsapp-web-version); re-pair only if the log says the session logged out. |
 | **Bot stops working after WhatsApp update** | Update Hermes to get the latest bridge version. Re-pair only if the log says the session logged out. |
+| **`bridge.log` says "WhatsApp cannot decrypt incoming messages … (Bad MAC)"** | The socket is up but the paired session no longer decrypts what contacts send (repeated `Bad MAC` / `No session record` with no successful decrypt since). The dashboard and desktop app show WhatsApp as `retrying` with this message, and the bridge's `/health` reports `healthy: false` with a `decrypt` block. Re-pair from the dashboard or run `hermes whatsapp`; the warning clears by itself if a message decrypts again. |
 | **macOS: "Node.js not installed" but node works in terminal** | launchd services don't inherit your shell PATH. Run `hermes gateway install` to re-snapshot your current PATH into the plist, then `hermes gateway start`. See the [Gateway Service docs](./index.md#macos-launchd) for details. |
 | **Messages not being received** | Verify `WHATSAPP_ALLOWED_USERS` includes the sender's number (with country code, no `+` or spaces), or set it to `*` to allow everyone. Set `WHATSAPP_DEBUG=true` in `.env` and restart the gateway to see raw message events in `bridge.log`. |
 | **Bot replies to strangers with a pairing code** | Set `whatsapp.unauthorized_dm_behavior: ignore` in `~/.hermes/config.yaml` if you want unauthorized DMs to be silently ignored instead. |
@@ -39196,105 +39230,51 @@ List the files in /home/user/projects and summarize the repo structure.
 
 Hermes will discover the MCP server's tools and use them like any other tool.
 
-## Catalog: one-click install for Nous-approved MCPs
+## Adding a server from the command line
 
-Hermes ships a curated catalog of MCP servers that Nous staff has reviewed
-and merged. They're disabled by default — install only what you actually
-want.
-
-You can also ask in chat: "add the Linear MCP". The agent calls
-`manage_connections` with an `mcp: true` target and a setup card appears. The
-card works the same way in the desktop app (a dialog), the terminal UI
-(`hermes --tui`, a callout above the composer) and the classic CLI (a panel):
-
-1. **Fields.** If the entry declares setup values, the card shows all of them
-   at once. A plain value is prefilled with its default. A secret is masked.
-   Nothing is saved while you type.
-2. **Connect or Cancel.** Cancel skips that one server; other servers in the
-   same request continue.
-3. **Authorization.** For an OAuth entry the card shows the authorization link.
-   Hermes never opens the browser by itself: click **Open in browser** on the
-   desktop, or press Enter in the terminal. Over SSH the card tells you how to
-   reach the callback port or paste the redirected URL.
-4. **Save.** Hermes saves the server configuration, the tokens and your setup
-   values together, once the server has accepted the new token and the first
-   connection has returned. If the server rejects the token, or you cancel
-   before that point, nothing from the attempt is kept, your earlier
-   configuration and tokens stay as they were, and a failed form reopens with
-   what you typed. A server that is already authorized connects with its saved
-   tokens; Hermes asks you to authorize again only when they no longer work.
-5. **Tools.** Hermes then lists the server's tools and registers them. The
-   agent can call them in the same turn. If authorization worked and the tool
-   list failed, the card says "Authorized. Tools unavailable." and the agent can
-   run discovery again later without asking you to authorize again.
-
-In messaging apps there is no card; the agent relays the commands below.
+`hermes mcp add` connects to a server, lists its tools, lets you pick which
+ones the agent sees, and saves the result to `config.yaml`:
 
 ```bash
-hermes mcp                   # interactive picker (default)
-hermes mcp catalog           # plain-text list, scriptable
-hermes mcp install deepwiki  # install a catalog entry by name
+hermes mcp add deepwiki --url https://mcp.deepwiki.com/mcp             # remote, no auth
+hermes mcp add linear --url https://mcp.linear.app/mcp --auth oauth    # remote, browser OAuth
+hermes mcp add filesystem --command npx --args -y @modelcontextprotocol/server-filesystem /home/user/projects
 ```
 
-The picker shows each entry with its current status:
+With `--auth oauth`, Hermes runs the OAuth sign-in before it lists the tools
+(see [OAuth-authenticated HTTP servers](#oauth-authenticated-http-servers)).
+Otherwise an HTTP server asks whether it needs authentication; yes prompts for
+a bearer token, stored in `~/.hermes/.env` as `MCP_<NAME>_API_KEY` with only a
+`${VAR}` reference in `config.yaml`. `--env
+KEY=VALUE` passes environment variables to a stdio server, and `--args` must
+come last.
 
-```
-deepwiki     available              Ask questions about public GitHub repositories
-linear       enabled                Linear issue/project management (remote OAuth)
-github       installed (disabled)   GitHub repo + PR tools
-```
+If the server cannot be reached, Hermes offers to save it disabled so you can
+fix the problem and run `hermes mcp test <name>` later. Start a new session,
+or run `/reload mcp`, to load a newly added server into a running session.
 
-Hit `Enter` on a row to install (and walk through any required credentials),
-enable, disable, or uninstall. Catalog entries are stored under
-`optional-mcps/` in the hermes-agent repo — presence in that directory means
-Nous approval. There is no community submission tier; entries are added by
-merging a PR.
+Once a server is configured you can also ask in chat to enable it or to
+authorize it again. The agent calls `manage_connections` with an `mcp: true`
+target. For an OAuth server a setup card appears in the desktop app (a
+dialog), the terminal UI (`hermes --tui`, a callout above the composer) and
+the classic CLI (a panel). The card shows the authorization link; Hermes never
+opens the browser by itself: click **Open in browser** on the desktop, or
+press Enter in the terminal. Over SSH the card tells you how to reach the
+callback port or paste the redirected URL. In messaging apps there is no card;
+the agent relays the link.
 
-The third-party n8n bridge is no longer available for catalog installation.
-Existing installations keep their `mcp_servers` configuration, credentials,
-installed files, and selected tools. They continue to load as configured MCP
-servers and appear as custom entries in the picker, where you can still
-configure tools or enable and disable them. Catalog reinstall is no longer
-available. This change does not migrate existing connections to
-[n8n's official MCP server](https://docs.n8n.io/connect/connect-to-n8n-mcp-server/).
+:::note The MCP catalog was removed
+Earlier releases shipped a catalog of reviewed MCP servers, installed with
+`hermes mcp install <name>`. Servers you installed that way are ordinary
+`mcp_servers` entries in `config.yaml` and keep working unchanged.
+`hermes mcp install`, `hermes mcp catalog` and `hermes mcp picker` now only
+print the `hermes mcp add` command to use instead.
+:::
 
-Catalog entries can require:
+### Tool selection
 
-- **API key** — Hermes prompts at install time and writes the value to
-  `~/.hermes/.env`. Non-secret values (base URLs) go to the same file.
-- **OAuth** (remote MCP) — written as `auth: oauth` in your config; the MCP
-  client opens a browser on first connection.
-- **OAuth** (third-party provider like Google/GitHub) — Hermes points you at
-  `hermes auth <provider>` if you haven't authenticated already.
-
-### n8n's official MCP server
-
-The `n8n-official` catalog entry connects directly to your n8n Cloud or
-self-hosted instance over HTTP with browser OAuth. No local bridge or n8n
-API key is required.
-
-1. Ask an owner or admin to enable **Settings > Instance-level MCP** in n8n.
-2. Open **Connect** and copy the full **Server URL** ending in
-   `/mcp-server/http`, not the editor URL. Older versions show the endpoint
-   directly on the MCP settings page.
-3. Run `hermes mcp install n8n-official` and enter that URL when prompted.
-4. Complete browser OAuth. If needed, run `hermes mcp login n8n-official`
-   or use **Authorize** on the configured server in Desktop or the dashboard.
-5. Review tools with `hermes mcp configure n8n-official`, then start a new
-   session or use `/reload mcp`.
-
-The Hermes backend must be able to reach the URL. n8n controls permissions
-and workflow exposure; some tools modify or run workflows. See
-[n8n's connection guide](https://docs.n8n.io/connect/connect-to-n8n-mcp-server/).
-
-This entry uses the existing catalog setup and storage behavior. It is
-separate from the retired `n8n` bridge, so existing connections, credentials,
-installed files, and tool selections are not replaced.
-
-### Tool selection at install time
-
-After credentials are configured, Hermes probes the MCP server to list every
-tool it exposes and presents a checklist:
+After the connection succeeds, Hermes lists every tool the server exposes and
+asks `Enable all N tools? [Y/n/select]`. `select` opens a checklist:
 
 ```
 Select tools for 'linear' (SPACE toggle, ENTER confirm)
@@ -39305,66 +39285,30 @@ Select tools for 'linear' (SPACE toggle, ENTER confirm)
   ...
 ```
 
-The pre-checked rows come from:
+Submit the checklist with ENTER. The checked tools are saved in
+`mcp_servers.<name>.tools.include`, even if every box is checked. Answer `Y`
+at the initial prompt instead to leave the filter unset. For servers with very
+large surfaces, edit `mcp_servers.<name>.tools.exclude` in `config.yaml`
+instead: a block-list of names and glob patterns keeps tools the server adds
+later enabled.
 
-1. **Your prior selection** if you've installed this entry before (reinstalls
-   preserve what you had — the manifest's defaults don't override it)
-2. **The manifest's `tools.default_enabled`** if the entry declares one (some
-   catalog entries pre-prune mutating or rarely-useful tools)
-3. **Everything** if neither applies
+### Updating tool selection later
 
-Some entries with very large auto-generated surfaces (e.g. `cloudflare`,
-~3,300 OpenAPI endpoint tools) instead declare `tools.default_excluded` — a
-curated block-list of names and glob patterns. Installing one of these skips
-the checklist entirely and writes `tools.exclude`; everything not matched
-stays enabled, including tools the server adds later. Edit
-`mcp_servers.<name>.tools.exclude` in config.yaml to re-enable a family.
+```bash
+hermes mcp configure linear
+```
 
-Submit the checklist with ENTER. Only the checked tools end up in
-`mcp_servers.<name>.tools.include`. If you select everything, no filter is
-written (cleanest config shape, identical behavior).
-
-**If the probe fails** (server unreachable, OAuth not yet completed,
-backing service not running), the install still succeeds: the manifest's
-`tools.default_enabled` is applied directly (if declared), or no filter is
-written (if not). Re-run `hermes mcp configure <name>` once the server is
-reachable to refine.
-
-### Trust model
-
-Installing a catalog entry runs whatever the manifest specifies — `git clone`,
-the entry's `bootstrap` commands (`pip install`, `npm install`, etc.), and
-ultimately the MCP server's own code. Manifests are gated by PR review into
-the hermes-agent repo, so Nous has reviewed each entry before it shipped —
-**but you should still read the manifest before installing**, especially the
-`source:` field's repository, the `install.bootstrap:` commands, and any
-`transport.command:` invocation.
-
-Manifests live at
-[`optional-mcps/<name>/manifest.yaml`](https://github.com/NousResearch/hermes-agent/tree/main/optional-mcps)
-on GitHub. The picker also prints the manifest's `source:` URL at install
-time so you can quickly verify the upstream repo. The web dashboard's MCP
-page surfaces the same detail per catalog entry — transport, auth type, the
-endpoint URL (HTTP) or command + args (stdio), the git install source/ref and
-bootstrap commands, and setup notes — with the `source:` rendered as a
-clickable link, so you can inspect exactly what an entry connects to or runs
-before clicking Install.
-
-### Manifest version compatibility
-
-Manifests pin a `manifest_version`. The catalog is forward-compatible: if a
-PR adds an entry with a newer `manifest_version` than your installed Hermes
-understands, the picker will surface a warning (`⚠ '<name>' requires a newer
-Hermes`) for that entry instead of silently hiding it. Run `hermes update`
-to install the latest Hermes when you see that.
+Reopens the same checklist with your current selection pre-checked. Use this
+when you want more tools enabled, or when the server has added new tools that
+you want to opt into.
 
 ### Runtime `${ENV_VAR}` substitution
 
-Inside an entry's `transport.command`, `transport.args`, `transport.url`,
-and `headers`, `${VAR}` placeholders are resolved at server-connect time
-from environment variables (which include everything in `~/.hermes/.env`).
-This is useful when a catalog entry wants to reference a value the user
-configured elsewhere — e.g. `${HOME}/foo` or `${MY_PROVIDER_TOKEN}`.
+Inside a server's `command`, `args`, `url` and `headers`, `${VAR}`
+placeholders are resolved at server-connect time from environment variables
+(which include everything in `~/.hermes/.env`). Use this to keep a secret out
+of `config.yaml`, or to reference a value configured elsewhere, e.g.
+`${HOME}/foo` or `${MY_PROVIDER_TOKEN}`.
 
 Cursor-style context variables are also substituted (case-sensitive):
 `${userHome}` (home directory), `${workspaceFolder}` (session workspace
@@ -39372,22 +39316,47 @@ root), `${workspaceFolderBasename}`, and `${pathSeparator}` / `${/}`
 (the OS path separator). See the
 [MCP config reference](../../reference/mcp-config-reference.md) for details.
 
-Note this is distinct from `${INSTALL_DIR}` in catalog manifests, which is
-substituted at install-time with the path the catalog cloned the entry's
-repo into.
+### n8n's official MCP server
 
-### Entries that need your own OAuth app (no DCR)
+n8n's official MCP server connects directly to your n8n Cloud or self-hosted
+instance over HTTP with browser OAuth. No local bridge or n8n API key is
+required.
+
+1. Ask an owner or admin to enable **Settings > Instance-level MCP** in n8n.
+2. Open **Connect** and copy the full **Server URL** ending in
+   `/mcp-server/http`, not the editor URL. Older versions show the endpoint
+   directly on the MCP settings page.
+3. Add it with that URL:
+
+   ```bash
+   hermes mcp add n8n-official --url https://your-instance.app.n8n.cloud/mcp-server/http --auth oauth
+   ```
+
+4. Complete browser OAuth. If needed, run `hermes mcp login n8n-official` or use
+   **Authorize** on the configured server in Desktop or the dashboard.
+5. Review tools with `hermes mcp configure n8n-official`, then start a new session or
+   use `/reload mcp`.
+
+The Hermes backend must be able to reach the URL. n8n controls permissions
+and workflow exposure; some tools modify or run workflows. See
+[n8n's connection guide](https://docs.n8n.io/connect/connect-to-n8n-mcp-server/).
+
+Existing installations of the retired third-party `n8n` bridge keep their
+`mcp_servers` configuration, credentials, installed files and selected tools,
+and continue to load as configured MCP servers. Nothing migrates them to
+n8n's official server.
+
+### Servers that need your own OAuth app (no DCR)
 
 Some vendors run their remote MCP behind OAuth but do **not** offer Dynamic
 Client Registration — every client must be an app the user pre-registers in
 the vendor's developer console. Asana's V2 server
-(`https://mcp.asana.com/v2/mcp`) is the shipped example: the retired V1
+(`https://mcp.asana.com/v2/mcp`) is one example: the retired V1
 `https://mcp.asana.com/sse` server accepted any client; V2 does not.
 
-Such a manifest declares the credentials under `auth.env` and pins the
-client under `auth.oauth`, so installing it (CLI picker, web dashboard or
-Desktop) prompts for the Client ID / Client secret, stores them in the
-profile's `.env`, and writes only `${VAR}` references to `config.yaml`:
+Register an app in the vendor's console, put its Client ID and Client secret
+in the profile's `~/.hermes/.env` (for example `ASANA_CLIENT_ID` and
+`ASANA_CLIENT_SECRET`), and reference them from `config.yaml`:
 
 ```yaml
 mcp_servers:
@@ -39401,53 +39370,20 @@ mcp_servers:
       redirect_port: 27890          # register http://localhost:27890/callback on the app
 ```
 
-Read the entry's `post_install` notes for the exact app type and redirect URL
-to register, then run `hermes mcp login <name>` and restart (or
-`/reload mcp`) the session or gateway that should expose the tools. The
-dashboard / Desktop **Authorize** button works too: because the client is
-pre-registered with a pinned `redirect_port`, Hermes keeps the registered
-loopback callback (`http://localhost:27890/callback`) instead of the
-dashboard's own callback URL — so the browser you approve in must run on the
-same machine as the Hermes process. For a remote host, use `hermes mcp login`
-over SSH port-forwarding.
+Then run `hermes mcp login <name>` and restart (or `/reload mcp`) the session
+or gateway that should expose the tools. The dashboard / Desktop **Authorize**
+button works too: because the client is pre-registered with a pinned
+`redirect_port`, Hermes keeps the registered loopback callback
+(`http://localhost:27890/callback`) instead of the dashboard's own callback
+URL — so the browser you approve in must run on the same machine as the Hermes
+process. For a remote host, use `hermes mcp login` over SSH port-forwarding.
 
-### Updating tool selection later
+### GitHub
 
-```bash
-hermes mcp configure linear
-```
-
-Reopens the same checklist with your current selection pre-checked. Use this
-when you want more tools enabled, or when the server has added new tools that
-you want to opt into.
-
-### Updating the catalog manifest
-
-MCPs are never auto-updated. Re-run `hermes mcp install <name>` to refresh
-after a Hermes update if a manifest version changed.
-
-To add an MCP to the catalog, open a PR against
-[`optional-mcps/`](https://github.com/NousResearch/hermes-agent/tree/main/optional-mcps).
-
-### Suggestion metadata (`suggest:`)
-
-A manifest may declare an optional `suggest:` block with `keywords:` and/or
-`hosts:` lists. UI surfaces (currently the Desktop app's composer) use it to
-offer a one-click "Add &lt;server&gt;" pill when your draft mentions one of the
-keywords as a completed word, or contains a pasted link whose hostname ends
-with one of the host suffixes. It is purely advisory — installs still flow
-through the same validated catalog/config paths — and most hosted remote
-entries (Atlassian, Sentry, Notion, Stripe, Vercel, Supabase, and friends)
-declare it. Optional `applications:` (up to 16 app names), `requires_app: true`
-(the MCP needs that local app; such entries are never offered as a one-click
-pill) and `examples:` (up to six one-line outcomes) describe entries that drive
-a desktop application.
-
-GitHub is deliberately **not** in the catalog: its hosted MCP requires each
-client to bring its own OAuth app (generic dynamic client registration is
-rejected), and Hermes's bundled `github/*` skills driving the `gh` CLI are a
-more capable integration. On Desktop, GitHub mentions instead offer the
-`github-auth` skill when `gh` isn't signed in yet.
+Hermes's bundled `github/*` skills driving the `gh` CLI are the GitHub
+integration: GitHub's hosted MCP requires each client to bring its own OAuth
+app (generic dynamic client registration is rejected). On Desktop, GitHub
+mentions offer the `github-auth` skill when `gh` isn't signed in yet.
 
 ## Two kinds of MCP servers
 
@@ -39504,7 +39440,7 @@ mcp_servers:
     auth: oauth
 ```
 
-Or: `hermes mcp install figma`, then `hermes mcp login figma`.
+Or: `hermes mcp add figma --url https://mcp.figma.com/mcp --auth oauth`.
 :::
 
 ```yaml
@@ -39902,7 +39838,13 @@ simultaneous provider calls. Tune it in `config.yaml`:
 ```yaml
 mcp:
   discovery_concurrency: 4   # max simultaneous server connects; 0 = unlimited
+plugins:
+  mcp_tools:                 # per-server include/exclude overrides for plugin MCP servers
+    meshy:
+      exclude: [delete_model]
 ```
+
+`plugins.mcp_tools.<server>` applies the same `include` / `exclude` rules as `mcp_servers.<server>.tools` to plugin-provided servers without copying them into `mcp_servers` (`include` takes precedence, an explicit `include: []` disables every tool on that server, clearing both lists removes the override, and uninstalling the plugin clears its entries).
 
 A pass with more servers than the cap runs in waves; each wave keeps the usual 120 s budget (whole
 pass capped at 300 s), so a slow fleet finishes later rather than timing out.
@@ -40163,7 +40105,7 @@ mcp_servers:
 - Hermes keeps a running total per chat and per server, counting the declared figure (the top of a range) for every costed call it approved and started. Declined or blocked calls add nothing; a call whose server dies before receiving it still counts, which errs toward asking sooner. The total lives in memory: it is a budget for one conversation, not the vendor's bill.
 - The total follows the conversation when context compression or `/branch` continues it under a new session id. Starting a new chat (`/new` in the CLI, a new Desktop chat) starts a new total; on messaging platforms the total belongs to the chat, so it survives `/new` there. Each cron run has its own total. Restarting Hermes resets every total.
 - With `spend_limit`, a costed call that would take the chat past the limit asks first, even on a `trust: full` server that otherwise never prompts, and every further costed call in that chat asks again: that prompt offers only Allow Once and Deny, and an earlier Session or Always answer for the tool does not silence it. Where nobody can answer (cron jobs, `hermes chat -q`, a gateway with no approver), the call is refused without running and the model is told not to retry.
-- Below the limit, a `trust: full` server still runs costed tools without asking; on a `trust: untrusted` server every write-capable call already asks and the prompt now carries the cost. Tools annotated `readOnlyHint: true` stay unprompted unless the budget requires it.
+- Below the limit, a `trust: full` server still runs costed tools without asking; on a `trust: untrusted` server every tool call asks (including tools annotated `readOnlyHint: true`, because untrusted annotations are not trusted) and the prompt now carries the cost.
 - [YOLO](../security.md#yolo-mode) (`/yolo`, `--yolo`) and `approvals.mode: off` skip the `trust: untrusted` prompt (`/yolo` for that chat, `--yolo` for that process, `approvals.mode: off` for that profile), but not the spend limit: below the limit a costed call runs without asking, and a call that would cross it still asks (or is refused where nobody can answer, such as a cron job with `approvals.mode: off`).
 - A malformed `tool_costs`, `spend_limit` or `cost_unit` skips the server with an error naming the key, so a budget you declared is never silently dropped. A `tool_costs` key the server does not offer (a typo, or Hermes' `mcp_<server>_` display prefix copied in) is named in a warning at connect time: use the server's own tool names.
 
@@ -42874,11 +42816,27 @@ The pool handles different errors differently:
 
 | Error | Behavior | Cooldown |
 |-------|----------|----------|
-| **429 Rate Limit** | Retry same key once (transient). Second consecutive 429 rotates to next key; a usage-limit or rejected Claude plan-window 429 rotates at once (see below) | 1 hour, or the provider's reset |
+| **429 Rate Limit** | Retry same key once (transient). Second consecutive 429 rotates to next key; a usage-limit or rejected Claude plan-window 429 rotates at once (see below) | By kind: the provider's reset, 1 hour for a spent allowance, 30s–5 min for a throttle (see below) |
 | **402 Billing/Quota** | Immediately rotate to next key | 1 hour |
 | **401 Auth Expired** | Try refreshing the OAuth token first. Rotate only if refresh fails | 5 minutes |
 | **400 Codex model entitlement** (`The '<model>' model is not supported when using Codex with a ChatGPT account.`) | Bench this key for the rejected model only and rotate to the next key; other models keep using the key. Other 400s never rotate | Until `hermes auth reset` or a re-login with a new token (per model; an entitlement is a plan property, not a window). A caller that names no model still sees the key as available |
 | **All keys exhausted** | Fall through to `fallback_model` if configured | — |
+
+### How long a rate-limited key sits out
+
+Every rate limit that benches a key is sorted into one of three kinds, from the response itself
+(headers, body fields and the error text), and the kind is saved with the cooldown in `auth.json` so
+a restart or another Hermes process keeps the same timer:
+
+| Kind | What the provider said | Cooldown |
+|------|------------------------|----------|
+| **Reset given** | A time the limit reopens: a `Retry-After`, `x-ratelimit-reset*` or `anthropic-ratelimit-*-reset` header, a body field (`resets_at`, `resets_in_seconds`, OpenRouter's `metadata.headers.X-RateLimit-Reset`), or text such as `resets in 8 hours`, `try again in 2h 13m`, `Please retry in 33.5s`, `reset after 3s`, `resets at 3:00 PM` | Until that time |
+| **Allowance spent** | Usage, credit, quota or spend wording (`usage limit reached`, `You exceeded your current quota`, a `402`) and no time | 1 hour |
+| **Throttle** | A plain `429` (`Rate limit exceeded`, `Too many requests`) with no allowance wording and no time, an overload (`Overloaded`) when one benches the key, and a Claude 429 whose `anthropic-ratelimit-unified-status` is `allowed` | 30 seconds, then 2 minutes, then 5 minutes for each repeat on the same key; a key with no throttle for 15 minutes starts over at 30 seconds |
+
+A short burst therefore no longer drains a multi-key pool for an hour, while a key whose allowance is
+really spent stays out until it resets. A pool's only key never sits out a throttle for more than 60
+seconds, since there is nothing to rotate to.
 
 Provider-supplied `reset_at` timestamps override these default cooldowns; a per-model 429 cooldown never runs longer than 8 days, and a per-model usage allowance no longer than 32 days. `hermes auth list` prints every active per-model cooldown under its credential.
 
@@ -47070,8 +47028,7 @@ edges, conservative at the waist.
   wanted work. "Every line traces to the request" applies to *feature* PRs; a declared
   refactor's request IS the extraction.
 - **Keep the core narrow.** Prefer, in order: extend existing code → CLI command + skill →
-  service-gated tool (`check_fn`) → plugin → MCP server in the catalog → new core tool (last
-  resort). See the Footprint Ladder below.
+  service-gated tool (`check_fn`) → plugin → new core tool (last resort). See the Footprint Ladder below.
 - **Extend, don't duplicate.** Check whether existing infrastructure covers the use case
   before adding a module/manager/hook. When 3+ open PRs integrate the same *category*
   (memory backends, providers, notifiers), design an ABC + orchestrator, wrap the existing
@@ -47161,9 +47118,7 @@ Choose the highest (least-footprint) rung that correctly solves the problem:
    capability is a property of the SESSION".
 4. **Plugin** — third-party/niche/user-specific; lives in `~/.hermes/plugins/` or a pip
    package, discovered at runtime.
-5. **MCP server (in the catalog)** — genuinely a tool but not core-fundamental. Zero permanent
-   core-schema footprint, reusable by any MCP host, reached via the built-in MCP client.
-6. **New core tool** — only when fundamental, broadly useful to nearly every user, and
+5. **New core tool** — only when fundamental, broadly useful to nearly every user, and
    unreachable via terminal + file or an MCP server (terminal, read_file, web_search,
    browser_exec).
 
@@ -47341,6 +47296,21 @@ session home, it sets the internal `HERMES_TEST_SANDBOX_HOME` marker. This lets
 re-imported test fixtures recognize their own sandbox instead of flagging it as
 real-home I/O. Do not set this marker yourself; set `HERMES_HOME` for a
 disposable development home and let the test runner isolate it.
+
+CI splits the suite into slices (`--slice I/N`). Every slice job computes the
+same partition from the checkout alone: longest-first over the committed
+`scripts/run_tests_slice_weights.json`, which lists each file that takes 8 s or
+more on CI, rounded to a power of two (every other file counts as 2 s). Stale
+weights never drop or repeat a file; they only unbalance the slices, and the
+runner notes entries for deleted files. To regenerate them, save the logs of
+all slice jobs of three recent green `main` runs and pass them in together.
+A file's median across the three runs keeps one slow runner, or a flaky file
+whose progress line adds up both attempts, from moving it to another bucket:
+
+```bash
+gh run view <run-id> --job <job-id> --log > run<run-id>-<job-id>.log   # each slice job of each run
+python scripts/run_tests_parallel.py --write-slice-weights run*.log
+```
 
 Run the relevant JS workspace checks for JS changes. Native install/update
 E2E runs on disposable CI hosts, never against the developer's live app.
@@ -50074,7 +50044,7 @@ The gateway reads configuration from multiple sources:
 | `~/.hermes/config.yaml` | Model settings, tool configuration, display options |
 | Environment variables | Override any of the above |
 
-Unlike the CLI (which uses `load_cli_config()` with hardcoded defaults), the gateway reads `config.yaml` directly via YAML loader. This means config keys that exist in the CLI's defaults dict but not in the user's config file may behave differently between CLI and gateway.
+Unlike the CLI (whose `load_cli_config()` is `load_config()`, with the shared `DEFAULT_CONFIG` merged in, plus a few CLI-only defaults), the gateway reads `config.yaml` and the managed overlay without defaults (`load_user_config_effective()`). A key neither sets is absent there, so a gateway reader supplies its own fallback.
 
 ## Platform Adapters
 
@@ -55204,15 +55174,15 @@ Manage MCP (Model Context Protocol) server configurations. Running Hermes itself
 
 | Subcommand | Description |
 |------------|-------------|
-| *(none)* or `picker` | Interactive catalog picker — browse Nous-approved MCPs and install/enable/disable. |
-| `catalog` | List Nous-approved MCPs (plain text, scriptable). |
-| `install <name>` | Install a catalog entry (e.g. `hermes mcp install deepwiki`). |
-| `add <name> [--url URL] [--command CMD] [--auth oauth\|header] [--args ...]` | Add a custom MCP server with automatic tool discovery. `--args` passes the remaining argv to the stdio command, so put it last. |
+| *(none)* | List configured MCP servers, then the subcommands. |
+| `add <name> [--url URL] [--command CMD] [--auth oauth\|header] [--args ...]` | Add an MCP server with automatic tool discovery. `--args` passes the remaining argv to the stdio command, so put it last. |
 | `remove <name>` (alias: `rm`) | Remove an MCP server from config. |
 | `list` (alias: `ls`) | List configured MCP servers. |
 | `test <name>` | Test connection to an MCP server. |
 | `configure <name>` (alias: `config`) | Toggle tool selection for a server. |
 | `login <name>` | Force re-authentication for an OAuth-based MCP server. |
+| `reauth <name>` or `reauth --all` | Re-authenticate one OAuth server, or every OAuth server in turn. |
+| `install`, `catalog`, `picker` | Removed with the MCP catalog. They print the `hermes mcp add` command to use instead; `install` exits 1. |
 
 See [MCP Config Reference](./mcp-config-reference.md), [Use MCP with Hermes](../guides/use-mcp-with-hermes.md), and [MCP Server Mode](../user-guide/features/mcp.md#running-hermes-as-an-mcp-server).
 
@@ -56057,7 +56027,7 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 | `/platforms [list\|pause <name>\|resume <name>]` | Status of every adapter (bare or `list`); `pause <name>` stops retrying an adapter that is already failing, `resume <name>` re-queues a paused one. A connected adapter cannot be paused. |
 | `/reload mcp` | Reload MCP servers from config and re-probe tool availability (asks first: it invalidates the prompt cache). Bare `/reload` lists both subcommands. |
 | `/verbose [off\|new\|all\|verbose\|log]` | Cycle tool progress display, or set it with a mode word. **Off by default on messaging** — enable with `display.tool_progress_command: true` in `config.yaml`. |
-| `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. |
+| `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. Turning it on takes a gateway admin in a DM or per-user session; it is refused in shared chats and threads. |
 | `/approve [session\|always]` | Approve and execute a pending dangerous command. `session` approves for this session only; `always` adds to permanent allowlist. |
 | `/deny` | Reject a pending dangerous command. |
 | `/update` | Update Hermes Agent to the latest version. |
@@ -57753,7 +57723,7 @@ One tool for both kinds of external app. A target is a managed connector (`"gmai
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `manage_connections` | Managed actions: `display` (desktop app only: a card of every hosted connector, most used apps first, where clicking an app starts its sign-in; any `connectors` slugs are pinned at the top as Suggested; it waits until the user presses Continue or 300 seconds pass and returns `connected`, `newly_connected` and `suggested` slugs, and adds `timed_out: true` when the deadline ended it; on other surfaces it returns the `status` list and tells the user to connect from the desktop app or the portal), `status` (each connector lists its `accounts`: alias, label, status, active), `connect`, `reconnect` (repairs only what is not connected; `force: true` restarts a working one), `rename`. A connect or reconnect target may carry an account name (`{"name": "gmail", "alias": "work"}`): connect with a new name adds another account, and reconnect with a name repairs only that account and deletes nothing. `rename` takes one target, `{"name": "gmail", "alias": "work", "to": "office"}`; `alias` may be the app label of an unnamed account. MCP actions, for `mcp: true` targets only: `install` a catalog entry, `enable` a disabled configured server, `authorize` (OAuth). In the desktop app, the terminal UI and the classic CLI every action shows a card and blocks until each target is connected, skipped, or the 300-second deadline passes; the result lists targets as `connected`, `skipped` or `not_connected` and carries no link. An MCP `install` collects the entry's setup values in the card, runs the entry's OAuth from the card when it has one (the user opens the link; nothing opens by itself), and saves configuration, tokens and values together when the server accepts the token. A connected MCP target carries `tools` (the registered names) and `tools_listing`, and those tools are callable through `tool_describe`/`tool_call` in the same turn. A target with `discovery_error` is authorized but its tools could not be listed; call `install` or `authorize` for it again to retry discovery without new consent. On surfaces with no card (messaging, scripted dispatch) managed targets return a `connect_url` per app for the user to open, and an MCP target runs at once: `authorize` and an OAuth `install` return the authorization URL, other installs and `enable` report the outcome, and a missing credential comes back as `failed` naming the variable to set. Cannot disconnect, remove or revoke an account; the user does that. | — |
+| `manage_connections` | Managed actions: `display` (desktop app only: a card of every hosted connector, most used apps first, where clicking an app starts its sign-in; any `connectors` slugs are pinned at the top as Suggested; it waits until the user presses Continue or 300 seconds pass and returns `connected`, `newly_connected` and `suggested` slugs, and adds `timed_out: true` when the deadline ended it; on other surfaces it returns the `status` list and tells the user to connect from the desktop app or the portal), `status` (each connector lists its `accounts`: alias, label, status, active), `connect`, `reconnect` (repairs only what is not connected; `force: true` restarts a working one), `rename`. A connect or reconnect target may carry an account name (`{"name": "gmail", "alias": "work"}`): connect with a new name adds another account, and reconnect with a name repairs only that account and deletes nothing. `rename` takes one target, `{"name": "gmail", "alias": "work", "to": "office"}`; `alias` may be the app label of an unnamed account. MCP actions, for `mcp: true` targets already in `mcp_servers` only: `enable` a disabled configured server, `authorize` (OAuth). A new server is added with `hermes mcp add`; a call with the retired `install` action gets an error that says so. In the desktop app, the terminal UI and the classic CLI every action shows a card and blocks until each target is connected, skipped, or the 300-second deadline passes; the result lists targets as `connected`, `skipped` or `not_connected` and carries no link. A connected MCP target carries `tools` (the registered names) and `tools_listing`, and those tools are callable through `tool_describe`/`tool_call` in the same turn. A target with `discovery_error` is authorized but its tools could not be listed; call `enable` or `authorize` for it again to retry discovery without new consent. On surfaces with no card (messaging, scripted dispatch) managed targets return a `connect_url` per app for the user to open, and an MCP target runs at once: `authorize` returns the authorization URL and `enable` reports the outcome. Cannot disconnect, remove or revoke an account; the user does that. | — |
 
 The deadline for one call is five minutes, fixed by the backend when the call starts;
 reopening the chat or restarting the desktop never extends it. The tool is present only when the
@@ -58104,7 +58074,7 @@ Or in-session:
 | `browser` | `browser_cdp`, `browser_dialog`, `browser_exec`, `browser_vault` | Core browser automation. `browser_exec` drives the browser by running Python with pre-imported helpers (offered only to sessions that also have `terminal`); `browser_cdp`, `browser_dialog` and `browser_vault` operate on the same browser session. `browser_vault` rides with the browser for credential forms and is deferred behind tool search by default. Disabling this toolset is how you turn browsing off. Quick lookups belong to the `web`/`search` toolsets — `web_search` is deliberately NOT a member, so `disabled_toolsets: [browser]` cannot strip it (#64503). |
 | `clarify` | `clarify` | Ask the user a question when the agent needs clarification. |
 | `code_execution` | `execute_code` | Run Python scripts that call Hermes tools programmatically. |
-| `connections` | `manage_connections` | Connect the user to apps: managed connector accounts through the Nous gateway, and local MCP servers from the catalog. It can add a second named account of an app and rename accounts. On the desktop every action is a card that blocks until the user settles it; off the desktop managed actions return a connect link per app. |
+| `connections` | `manage_connections` | Connect the user to apps: managed connector accounts through the Nous gateway, and MCP servers already configured in `mcp_servers`. It can add a second named account of an app and rename accounts. On the desktop every action is a card that blocks until the user settles it; off the desktop managed actions return a connect link per app. |
 | `coding` | composite (`file` + `terminal` + `search` + `web` + `skills` + `browser` + `todo` + `memory` + `session_search` + `clarify` + `code_execution` + `delegation` + `vision`) | Coding-focused bundle for software work: file editing, terminal, search, web docs, skills, browser, delegate, and code execution. |
 | `cronjob` | `cronjob_manage` | Schedule and manage recurring tasks. |
 | `debugging` | composite (`file` + `terminal` + `web`) | Debug bundle — file, process/terminal, web extract/search. |
@@ -58282,7 +58252,7 @@ mcp_servers:
 | `sampling` | mapping | both | Server-initiated LLM request policy (see MCP guide) |
 | `elicitation` | mapping | both | Server-initiated user-input requests. `enabled` (default `true`) and `timeout` in seconds (default `300`). Form-mode requests route through the approval surface; URL-mode is declined (see MCP guide) |
 | `events` | bool | both | Experimental MCP events client with webhook delivery (default: `false`). Registers `list_event_types`, `subscribe_event` and `unsubscribe_event` for this server. Needs `platforms.webhook.extra.public_url` (HTTPS) and a running gateway. Hermes refreshes subscriptions only while it is connected to the server, so with `lazy: true` or `idle_timeout_seconds` a subscription can lapse until the next connection resubscribes it. See [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental) |
-| `trust` | string | both | Trust tier: `full` (default) or `untrusted`. On an `untrusted` server, every write-capable tool call (any tool without a `readOnlyHint: true` annotation) requires user approval through the standard approval surface before it runs. The prompt offers Allow Once, Session (that tool, for the rest of the chat) and Always (written to `command_allowlist` as `mcp:<server>/<tool>`; deleting the entry revokes it for every other chat, while the chat that answered Always keeps it until that chat ends); each covers one tool, never the server's others. [YOLO](../user-guide/security.md#yolo-mode) and `approvals.mode: off` skip this prompt (`/yolo` for that chat, `--yolo` for that process, `approvals.mode: off` for that profile); a declared `spend_limit` still asks. `readOnlyHint` is a server-supplied *hint* — a lying server can at most skip approval for tools it claims are read-only, never gain extra access — so mark any server you don't fully control as `untrusted`. The same hint decides whether a call is transparently retried after the transport session expires mid-call: only `readOnlyHint: true` tools are replayed, while unannotated (write-capable) tools return an `outcome_uncertain` error — on a Streamable-HTTP server that expires idle sessions this means the first unannotated call after an idle period may fail and must be verified before re-invoking. Unrecognized values are treated as `untrusted` (fail-closed) A portable package can request `untrusted` for its own server in `plugin.json` (see [Portable Agent Plugins](../developer-guide/plugins/index.md#portable-agent-plugins-v1-packages)); a same-name `config.yaml` entry keeps that request unless it sets `trust` itself |
+| `trust` | string | both | Trust tier: `full` (default) or `untrusted`. On an `untrusted` server, every tool call requires user approval through the standard approval surface before it runs — self-declared `readOnlyHint: true` annotations from an untrusted server are ignored for both approval and session-expiry replay (MCP spec). The prompt offers Allow Once, Session (that tool, for the rest of the chat) and Always (written to `command_allowlist` as `mcp:<server>/<tool>`; deleting the entry revokes it for every other chat, while the chat that answered Always keeps it until that chat ends); each covers one tool, never the server's others. [YOLO](../user-guide/security.md#yolo-mode) and `approvals.mode: off` skip this prompt (`/yolo` for that chat, `--yolo` for that process, `approvals.mode: off` for that profile); a declared `spend_limit` still asks. On a `trust: full` server, `readOnlyHint: true` decides whether a call is transparently retried after the transport session expires mid-call: only `readOnlyHint: true` tools are replayed, while unannotated (write-capable) tools return an `outcome_uncertain` error — on a Streamable-HTTP server that expires idle sessions this means the first unannotated call after an idle period may fail and must be verified before re-invoking. Unrecognized values are treated as `untrusted` (fail-closed). A portable package can request `untrusted` for its own server in `plugin.json` (see [Portable Agent Plugins](../developer-guide/plugins/index.md#portable-agent-plugins-v1-packages)); a same-name `config.yaml` entry keeps that request unless it sets `trust` itself |
 | `tool_costs` | mapping | both | What each tool spends, keyed by the MCP tool name: a non-negative number, a `[min, max]` range, or `{credits: <number or range>, note: "per animation"}`. The approval prompt names the cost and the chat's running total. Undeclared and zero-cost tools are unaffected. See [Tool costs and spend limits](../user-guide/features/mcp.md#tool-costs-and-spend-limits) |
 | `spend_limit` | number | both | Per-chat budget for this server's costed tools (`0`/absent = no limit). A costed call that would take the chat past it asks first, even on a `trust: full` server, and is refused where nobody can answer (cron, `chat -q`) |
 | `cost_unit` | string | both | Label shown with costs and totals (default: `credits`) |
@@ -72355,8 +72325,9 @@ write-capable call instead of relying on the skill's instructions alone:
 ```
 
 The server name must match an `mcp.json` entry. With `untrusted`, every tool
-call to that server that is not annotated `readOnlyHint: true` asks the user
-first (Once, Session or Always, per tool), and fails closed where nobody can answer (cron, unattended runs). The
+call to that server asks the user first (Once, Session or Always, per tool) —
+server-declared `readOnlyHint: true` annotations are not trusted on untrusted
+servers — and fails closed where nobody can answer (cron, unattended runs). The
 only other accepted value is `full`, the default, so a package can narrow
 access but never widen it. A `config.yaml` server with the same name (such as
 the entry `hermes mcp add` or an OAuth sign-in writes) replaces the package's
@@ -72635,13 +72606,13 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.file_tools_paths` | `terminal_backends.workspace_paths` |
 | `tools.hook_output_spill` | `agent.hook_output_spill` |
 | `tools.interrupt` | `tools.context` |
-| `tools.mcp_oauth_manager` | `tools.mcp.oauth_manager` |
+| `tools.mcp_oauth_manager` | `tools.mcp.auth.coordinator` |
 | `tools.mcp_tool` | `tools.mcp.client` |
-| `tools.mcp_tool_common` | `tools.mcp.common` |
+| `tools.mcp_tool_common` | `tools.mcp.state` |
 | `tools.mcp_tool_config` | `tools.mcp.config` |
 | `tools.mcp_tool_handlers` | `tools.mcp.handlers` |
 | `tools.mcp_tool_schema` | `tools.mcp.schema` |
-| `tools.mcp_tool_scope` | `tools.mcp.scope` |
+| `tools.mcp_tool_scope` | `tools.mcp.state` |
 | `tools.path_security` | `utils.path_safety` |
 | `tools.process_registry` | `terminal_backends.process_registry` |
 | `tools.process_registry_awaiting` | `agent.completion_notices.awaiting` |
@@ -77967,7 +77938,7 @@ itself ships.
 | `hermes.model_switch.count` | from/to provider, surface | Which providers people leave and move to. |
 | `hermes.fallback.count` | from/to provider, error class | How often fallback providers rescue a turn, and from what. |
 | `hermes.slash_command.count` | command, surface | Which built-in commands are used (`/retry`, `/undo`, `/new` are friction signals). Skill and plugin commands report `skill`/`plugin`. |
-| `hermes.extension.install.count` | kind, source, name, outcome | Which catalog skills, MCP servers and plugins get installed. `name` is a bundled/optional skill, `optional-mcps/` or `plugin-catalog/` entry, otherwise `custom`. |
+| `hermes.extension.install.count` | kind, source, name, outcome | Which catalog skills, MCP servers and plugins get installed. `name` is a bundled/optional skill or a `plugin-catalog/` entry, otherwise `custom` (every MCP server reads `custom`). |
 | `hermes.memory.op.count` | op (`add`/`replace`/`remove`/`read`/`search`/`other`), provider (`builtin`, a bundled memory plugin, else `plugin`), origin (`foreground`/`background_review`), outcome (`success`/`failed`/`rejected`), failure class | Is the learning loop writing memory, who asks for it (the user's turn or the background review), and how often writes are refused or fail, and why. Since package schema v4 `failure_class` names the reason from a closed list mapped from each refusal/failure return of the built-in store: `no_match` (old_text matched no entry), `ambiguous` (it matched several), `over_budget` (the write would pass the char limit), `would_empty` (a batch would remove the last entry), `drift` (the file holds text the store cannot round-trip), `read_failed` (the file exists but cannot be read), `retry_cap` (the per-turn retry budget is spent), `scan_blocked` (the content matched a threat pattern), `missing_content`, `missing_old_text`, `invalid_args`, `stale_entry` (a staged write's entry changed), `disabled` (that target is off in config), `staged` (held for the user's approval), `gate_refused` (the write-approval gate blocked it); `provider_error` / `exception` for a plugin provider's tool that returned an error or raised; `none` on success; `other`/`unknown` otherwise. A batch applies all or none, so every op row of a refused batch carries the class of the op that stopped it. Never the memory text, the old_text or the error message. |
 | `hermes.curator.run.count` | trigger (`scheduled`/`manual`), outcome (`success`/`failed`/`skipped`), archived/merged/patched/created buckets | Does the skill curator run, and does it actually consolidate anything. Dry runs report `skipped`; a scheduled check that finds another process already running the pass records nothing. Never skill names. |
 | `hermes.delegation.run.count` | subagent-count bucket, depth (`1`–`3`, `gte_4`), mode (`foreground`/`background`), outcome (`success`/`partial`/`failed`/`cancelled`) | How wide and deep delegate_task fan-outs go and how often every child finishes. One row per call, however many completion units it splits into. |
@@ -78319,7 +78290,7 @@ two existing metrics say why they failed. Rows recorded before the change keep t
 
 | Metric | Dimensions added | Question it answers |
 |---|---|---|
-| `hermes.extension.install.count` | failure class, registry | Why skill, plugin and MCP installs fail, and which skills-hub source fails. `failure_class` is `none` on success, else a closed name for the failure exit that stopped the install. Skills: `ambiguous`, `auth_rejected`, `fetch_failed`, `invalid_bundle`, `invalid_name`, `not_found`, `rate_limited`, `scan_blocked`, `stale_index`. Plugins: `already_installed`, `clone_failed`, `deps_declined`, `deps_failed`, `git_missing`, `incompatible`, `invalid_source`, `manifest_invalid`, `non_interactive`, `removed_from_catalog`, `scan_blocked`. MCP servers: `auth_required`, `bootstrap_failed`, `clone_failed`, `config_invalid`, `config_rejected`, `connect_failed`, `git_missing`, `missing_credentials`, `server_start_failed`. Every kind may also read `exception`, `filesystem_error`, `network`, `other`, `permission`. A raised error without a named class is classified by its Python type only (`PermissionError` reads `permission`, connection and timeout errors `network`, other `OSError`s `filesystem_error`, anything else `exception`, its type name dropped). `registry` is set on skill rows only: the skills-hub adapter that resolved or served the skill, one of `browse-sh`, `clawhub`, `github`, `hermes-index`, `lobehub`, `official`, `skills-sh`, `url`, `well-known` (the adapter ids `tools/skills_hub_search.py::create_source_router` builds), `unresolved` when no adapter answered, `none` for built-in restores and every plugin/MCP row, `other` otherwise. A row whose `failure_class` is outside its kind's set, is `none` on a failure or set on a success, or that names a registry on a plugin/MCP row is invalid. Never the identifier, URL, error text or path; `name` keeps its existing catalog-or-`custom` rule. |
+| `hermes.extension.install.count` | failure class, registry | Why skill, plugin and MCP installs fail, and which skills-hub source fails. `failure_class` is `none` on success, else a closed name for the failure exit that stopped the install. Skills: `ambiguous`, `auth_rejected`, `fetch_failed`, `invalid_bundle`, `invalid_name`, `not_found`, `rate_limited`, `scan_blocked`, `stale_index`. Plugins: `already_installed`, `clone_failed`, `deps_declined`, `deps_failed`, `git_missing`, `incompatible`, `invalid_source`, `manifest_invalid`, `non_interactive`, `removed_from_catalog`, `scan_blocked`. MCP servers: `auth_required`, `bootstrap_failed`, `clone_failed`, `config_invalid`, `config_rejected`, `connect_failed`, `git_missing`, `missing_credentials`, `server_start_failed` (`bootstrap_failed`, `clone_failed` and `git_missing` stay in the schema but are no longer emitted; only the removed MCP catalog's git installs raised them). Every kind may also read `exception`, `filesystem_error`, `network`, `other`, `permission`. A raised error without a named class is classified by its Python type only (`PermissionError` reads `permission`, connection and timeout errors `network`, other `OSError`s `filesystem_error`, anything else `exception`, its type name dropped). `registry` is set on skill rows only: the skills-hub adapter that resolved or served the skill, one of `browse-sh`, `clawhub`, `github`, `hermes-index`, `lobehub`, `official`, `skills-sh`, `url`, `well-known` (the adapter ids `tools/skills_hub_search.py::create_source_router` builds), `unresolved` when no adapter answered, `none` for built-in restores and every plugin/MCP row, `other` otherwise. A row whose `failure_class` is outside its kind's set, is `none` on a failure or set on a success, or that names a registry on a plugin/MCP row is invalid. Never the identifier, URL, error text or path; `name` keeps its existing catalog-or-`custom` rule. |
 | `hermes.update.run` | failure class | Why `hermes update` fails, next to where (`failed_stage`). `none` unless the outcome is `failed`, `refused` or `partial`. Derived from the final update receipt only: `build_failed`, `deps_failed`, `exception`, `fleet_stale`, `fleet_unverified`, `git_failed`, `interrupted`, `lock_held`, `managed_install`, `os_error`, `disk_full`, `permission_denied`, `restart_failed`, `subprocess_failed`, else `other`; Desktop packaged self-updates report `unknown` (their RPC carries a stage, never a reason). An exception that ended the run is read by its type name alone, never its message (a `PermissionError` reads `permission_denied`, an `OSError` whose errno is ENOSPC reads `disk_full`); a failed Windows gateway resume after the update reads `restart_failed`. Every exit that stops a run before its apply stage mark records one closed token at the exit itself, and the run reads it (a few of these, `syntax_rollback`, `stash_restore_rejected`, `unexpected_branch`, `head_moved`, fire after git moved the tree and put it back or left it for the next launch to restore): `fetch_failed`, `git_timeout` (a network git call hit the updater's time limit), `channel_unresolved` (also an invalid channel name in config.yaml), `gateway_pause_failed` (Windows: the gateways could not be paused safely before the venv moves), `git_in_progress` (a merge/rebase/... was already running), `git_index_locked`, `merge_conflict` (local commits on a custom branch), `checkout_move_failed`, `branch_missing`, `parked_branch_blocked`, `detached_head`, `unexpected_branch`, `head_moved` (a ref moved mid-update), `target_unresolved`, `target_syntax_error` (refused before the move), `syntax_rollback` (moved, failed the syntax check, rolled back), `commit_point_refused` (the commit point could not be armed; nothing moved), `downgrade_refused` (the target predates the gateway runtime a profile's `state.db` already holds history for; nothing moved), `venv_foreign_owner`, `local_changes_blocked` (local changes git could not stash, or a dirty tree the ZIP fallback will not overwrite), `stash_restore_rejected`, `not_git_checkout`, `old_version_handoff` (an older updater's hand-off could not finish), `branch_unsupported`, `download_failed`, `zip_failed`, `disk_full`, `lock_held`, `managed_install`. `aborted_before_apply` is now only the fallback for such an exit with no recorded token. The startup-syntax preflight reads the target's critical files from git's object store; when that read times out (a blobless install lazily fetches each blob) the preflight skips them like absent files and the post-move syntax check decides, so the run no longer fails as `subprocess_failed`. The update-lock refusal, the Git-operation refusal and the managed-install refusal fire before the run's receipt opens; they still write no receipt (the receipt store belongs to the update holding the lock) and record one row with that token, with `kind` `desktop` when the update marker names this run's Desktop hand-off (as its delegate or its hand-off partner), never merely because another update holds the marker. A git error that ended the checkout move reads `git_index_locked` only when git reports the index lock already exists; git refused permission to write it (or any file) reads `permission_denied`. A token is read only while the run has no apply mark, so a reason can never outlive the exit that recorded it. A run that committed and then was interrupted, or whose stashed local changes could not be re-applied, reads outcome `partial` (`interrupted` / `local_changes_parked`, `failed_stage` `apply` for the latter), never `failed`; owed follow-ups alone keep the run a `success` (contract C3). A run the pre-update interpreter finishes is parked with the token, the exit code, the stop reason's leading exception type (or one of Hermes' two fixed phrases) and the restart/user-action flags (never argv, paths or messages), so it classifies exactly as the same run finished in-process. A failed run whose every stage mark passed now reads `failed_stage` `verify` (the post-restart verification wrote `partial`) or `restart` (a skipped restart left the fleet owing one) instead of `other`; a `partial` run with a failed build or restart mark keeps that stage, and its verify stage row is failed only when the fleet has a stale or down row. |
 <!-- ---- end iuf c1 ---- -->
 <!-- ---- iuf c2 ---- -->
@@ -79820,10 +79791,14 @@ retry request, or a crash between publication mutations, is recovered by the
 next failure event or by dispatching `Stable Release Publication` by hand.
 
 Every source install/update E2E leg also retries itself once inside its own job
-(`tests/install/e2e-assets/leg_retry.py`): a failed leg reruns all of its phases
-from a clean workroot, and a leg that passes on that retry is flagged `FLAKY` in
-its log and step summary. A known failure (`tests/install/KNOWN_FAILURES.md`) is
-never retried.
+(`tests/install/e2e-assets/leg_retry.py`) when a network or service fault failed
+it: the failing phase's last lines must match
+`scripts/build/transient-failures.json` (the definition the desktop build's own
+download retries use). Such a leg reruns all of its phases from a clean workroot,
+and a leg that passes on that retry is flagged `FLAKY` in its log and step
+summary. Any other failure fails at once, its log saying why it was not retried:
+a retry of a deterministic red only doubles the time to it. A known failure
+(`tests/install/KNOWN_FAILURES.md`) is never retried.
 
 ### Waive a flaky test
 
@@ -80275,9 +80250,8 @@ See [the bundled update contract](https://github.com/NousResearch/hermes-agent/b
 
 ## Explicit exclusions and policy
 
-- Desktop Playwright E2E (`e2e-desktop.yml`) is deferred at the owner's request
-  because it is flaky. It is reported as deferred, not passed. Stabilize it
-  and prove repeatable CI runs before adding it to this gate.
+- Desktop core E2E (`e2e-desktop-core.yml`) and Desktop update E2E
+  (`e2e-desktop-update.yml`) are required on release runs.
 - Install/update E2E and native signed-package acceptance are **not** deferred.
   Only a claim without the `install-e2e`, `smoke` or `upgrade` lane removes
   them, and the gate then requires them to be skipped.
@@ -99220,7 +99194,7 @@ child with the selected profile's `HERMES_HOME`, so the conversation runs
 with that profile's model, skills, memory, and session history. Switching
 profiles starts a fresh terminal session.
 
-Hub actions (skill install/update/uninstall, MCP install, toolset setup)
+Hub actions (skill install/update/uninstall, MCP add, toolset setup)
 run with the target profile's own secret scope — its `.env` and configured
 secret sources — not the dashboard process's environment; this includes
 actions targeting the `default` profile from the machine dashboard.
@@ -99496,13 +99470,6 @@ block in `config.yaml` that `hermes mcp` reads from.
 - **Test** — connect to a server, list its tools, and disconnect — verifies the connection before the agent depends on it
 - **Remove** — delete a server from the config
 - Secret-shaped env values are redacted in the list view
-
-**Catalog:** browse the Nous-approved MCP servers (the bundled `optional-mcps/`
-catalog) and install any of them with one click. Entries that need API keys
-prompt for them inline; the values go to `.env`. This is the same catalog
-`hermes mcp catalog` / `hermes mcp install` use.
-
-![MCP admin page — your servers with enable/disable toggles, plus the install catalog](/img/dashboard/admin-mcp.png)
 
 ### Webhooks
 
@@ -100103,8 +100070,8 @@ same auth gate as the rest of `/api/`.
 | `POST /api/mcp/servers/{name}/test` | Connect, list tools, disconnect |
 | `PUT /api/mcp/servers/{name}/enabled` | Enable / disable a server |
 | `DELETE /api/mcp/servers/{name}` | Remove a server |
-| `GET /api/mcp/catalog` | Browse the Nous-approved MCP catalog |
-| `POST /api/mcp/catalog/install` | Install a catalog entry (with required env) |
+| `GET /api/mcp/catalog` | Removed catalog; kept for older clients, always `{entries: [], diagnostics: []}` |
+| `POST /api/mcp/catalog/install` | Removed catalog; answers 410 pointing at `hermes mcp add` |
 | `GET /api/messaging/platforms` | List every messaging channel with status + per-platform setup fields |
 | `PUT /api/messaging/platforms/{id}` | Configure a channel. Body: `{enabled?, env?, clear_env?}` (env writes to `.env`, enabled to `config.yaml`) |
 | `POST /api/messaging/platforms/{id}/test` | Report whether a channel is configured, enabled, and connected |
@@ -100150,6 +100117,27 @@ When the dashboard is bound to a public or non-loopback address — anything oth
 - **[Self-hosted OIDC](#self-hosted-oidc-provider)** — for bringing your own identity provider via standard OpenID Connect (Keycloak, Auth0, Okta, Google, GitHub via an OIDC bridge, etc.). No Nous Portal involved; suitable for public-internet exposure when fronted by a conformant OIDC server.
 
 Operator-owned dashboards bound to loopback are unaffected — no auth, no login page.
+
+### One owner per Hermes {#one-owner-per-hermes}
+
+Hermes is a personal agent with one owner. Sign-in only decides whether a browser may open the dashboard or the gateway's Webapp; it never creates a second identity. **Everyone who signs in acts as you**: they see and resume the same chats, share the same memory, drive the same agent with the same tools, and get the same terminal on this machine. There are no per-user chat lists, memories or permissions inside one profile, and none are planned.
+
+To give several people Hermes, give each person their own:
+
+- **[Profile](../profiles.md)**, for people who trust each other on one host: `hermes profile create <name>` gives that person their own config, chats, memory and skills. The machine dashboard has one sign-in for every profile, and anyone signed in can switch between them. So serve each person's profile from its own dashboard with its own sign-in, `hermes -p <name> dashboard --isolated` (see [Managing multiple profiles](#managing-multiple-profiles)). Even then, a profile is a separate agent, not a sandbox: profiles under one OS user can read each other's files through the terminal and file tools.
+- **Instance**, when people must not reach each other's data: a separate OS user, container, VM or machine running its own Hermes with its own sign-in. This is the boundary SECURITY.md §2.2 names for keeping people's data apart.
+
+Which sign-in can admit more than one account:
+
+| Provider | Accounts it admits |
+|---|---|
+| Username/password (`basic`) | One: the configured username |
+| Nous Portal (`nous`) | One: the Nous account that registered this dashboard or Webapp |
+| Deployment session token (`session-token`) | One provisioned token |
+| Self-hosted OIDC (`self-hosted`) | **Every account your IdP lets into the app**; Hermes cannot tell how many |
+| A third-party provider plugin | Unknown, unless the plugin sets `single_account = True` |
+
+When the sign-in engages with a provider that can admit more than one account, `hermes dashboard`, `hermes serve` and the gateway's Webapp log a warning once at startup, `hermes doctor` shows it under **Dashboard Sign-in**, and Desktop's **Web Access** pane shows it while the Webapp is served. The warning stays even when your IdP app is limited to one account, because Hermes cannot see that setting. Restrict the app to yourself in the IdP, or give each person their own profile or instance.
 
 ### When the gate engages
 
@@ -100427,7 +100415,7 @@ In your IDP, register a **public** application/client with the authorization-cod
 
 #### What it verifies
 
-Every account that can sign in acts as you, the machine owner. With a self-hosted login provider, restrict the app to your own account in the provider (for example Okta app assignment, Microsoft Entra "Assignment required", or a Google Workspace app limited to you); otherwise anyone your provider admits gets full access, as before.
+Every account that can sign in acts as you, the machine owner ([one owner per Hermes](#one-owner-per-hermes)). With a self-hosted login provider, restrict the app to your own account in the provider (for example Okta app assignment, Microsoft Entra "Assignment required", or a Google Workspace app limited to you); otherwise anyone your provider admits gets full access, as before. Hermes warns at startup and in `hermes doctor` whenever this provider is configured, because it cannot see your IdP's assignment rules.
 
 The provider verifies the OpenID Connect **ID token** (RS256/ES256) against the discovered `jwks_uri`, with the `iss` and `aud` claims pinned to your configured `issuer` and `client_id`. The time claims (`exp`/`nbf`/`iat`) are verified with a 60-second clock-skew leeway (RFC 7519 §4.1.4-4.1.6), so a dashboard host whose clock lags the IDP's doesn't fail login; tune it with `dashboard.oauth.self_hosted.id_token_leeway` in `config.yaml` (any value below `60` tightens it, `0` restores strict verification, and an invalid value fails closed to `0`). Standard OIDC claims map onto the dashboard session:
 
@@ -100650,6 +100638,8 @@ def register(ctx):
 The login page lists all registered providers; multiple providers can be stacked and the user picks one at `/login`.
 
 Two optional hooks cover logout for providers whose tokens are not revoked at the IdP: override `revoke_access_session(access_token=...)` when an access token can outlive its refresh token (logout passes the access-token cookie too), and set `refresh_reuse_detection = False` when a used refresh token stays valid, so the gate's 30-second refresh replay cache never serves a rotation that a logout has since revoked.
+
+Set `single_account = True` only when the provider itself can never admit more than one account (one configured credential, or an IdP that refuses every other account for this client). Left unset, Hermes warns at startup, in `hermes doctor` and in Desktop's Web Access pane that everyone the provider admits acts as the owner ([one owner per Hermes](#one-owner-per-hermes)).
 
 ### Non-interactive (bearer-token) auth
 
@@ -101860,7 +101850,13 @@ Selecting a local model as your main model uses the standard
   targets. Unsupported backend/target pairs fail before any download.
 - `backend: auto` prefers CUDA for NVIDIA and Vulkan for AMD and Intel GPUs,
   then falls back to the builds listed above for your platform (CPU when no
-  GPU is found). Behind a Vulkan or HIP engine, a discrete card is sized from
+  GPU is found). The CUDA build runs RTX 30, 40 and 50 series cards on any
+  CUDA 13 driver. An older NVIDIA GPU (RTX 20, GTX 16, T4, A100, H100) needs a
+  driver at least as new as the build's CUDA toolkit; on an older driver
+  `auto` uses Vulkan, and updating the driver brings CUDA back. `auto` also
+  uses Vulkan with a driver from before CUDA 13, and with a GTX 10 series or
+  older card, which the CUDA build does not support. `backend: cuda`
+  is used as given. Behind a Vulkan or HIP engine, a discrete card is sized from
   its own memory (system RAM is spill space) and each launch subtracts what
   other programs hold on it; an integrated GPU shares system RAM and is sized
   from that. Quickstart installs the engine before choosing the model, so the
