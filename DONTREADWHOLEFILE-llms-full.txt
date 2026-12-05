@@ -26774,9 +26774,11 @@ and it works on headless servers with no desktop browser at all.
 
 1. `browser.executable_path`, when set.
 2. The Chromium (Chrome for Testing) installed by Hermes's package manager — the
-   installers and `hermes update` install it by default. The macOS desktop app
-   does not ship it: the first browser use downloads it (about 195 MB) into
-   `~/.hermes/tools`.
+   source installers and `hermes update` install it by default. The desktop app
+   bundles (macOS, Windows, and Linux) do not ship it: the first browser use
+   downloads it (about 200 MB, gated by `security.allow_lazy_installs`) into
+   Hermes's writable tools store (`~/.hermes/tools` on macOS/Linux,
+   `%LOCALAPPDATA%\hermes\tools` on Windows).
 3. `/etc/hermes/chromium-executable-path` in the official Docker image.
 4. A system `chromium` / `chromium-browser` on `PATH` (Android/Termux, and
    platforms the package manager has no Chromium build for).
@@ -79088,10 +79090,12 @@ Native payloads contain `hermes-agent`, `tools`, `venv`, `pm-runtime`, `bin`,
 desktop bundles also carry the Webapp at `hermes-agent/apps/desktop/dist-webapp/`,
 which `hermes webapp` serves as shipped and never rebuilds.
 The TUI asset directory contains `entry.js` and module-mode package metadata.
-The `tools` store ships a user install's pinned PM tools, except Chromium on
-macOS: the browser tool installs it into the writable store on first use. It is left out
-because Squirrel.Mac before Electron 44.7 cannot download an update ZIP of 1 GiB
-or more, and v0.22.0 ships Electron 40.
+The `tools` store ships a user install's pinned PM tools, except Chromium:
+desktop bundles on macOS, Windows, and Linux leave Chromium out so the browser
+tool installs it into the writable store on first use. Omitting it trims every
+desktop payload by ~200 MiB per architecture (~420 MiB on the Windows universal
+`.msixbundle`) and keeps the macOS update ZIP below Squirrel.Mac's pre-Electron
+44.7 1 GiB limit (v0.22.0 ships Electron 40).
 
 Docker keeps its existing TUI product at `/opt/hermes/ui-tui` and web output
 at `/opt/hermes/hermes_cli/web_dist`. The assembler also plants its shared TUI
@@ -99356,6 +99360,24 @@ curl -s http://VM_IP:9119/api/status | jq '.auth_required, .auth_providers'
 
 If `/api/status` shows the gate is on with the `"basic"` provider and Desktop *still* fails to connect after signing in, the issue is past basic setup — grab a fresh `desktop.log` (Settings → Gateways → Open logs) plus the dashboard's logs from the same retry window and look for the `/api/ws` close code (4403 = chat WS rejected by the request guard, e.g. Host/peer mismatch; 4401 = the WS ticket didn't authenticate).
 
+#### Letting the gateway run dashboard chats (`dashboard.sessions`)
+
+By default (`dashboard.sessions: legacy`, or unset) a standalone `hermes serve` / `hermes dashboard` runs each `/api/ws` chat turn in its own process, beside the gateway that owns the same profile. Set it in `config.yaml` to hand those turns to the gateway instead:
+
+```yaml
+dashboard:
+  sessions: gateway   # legacy (default) | gateway; read once when serve starts
+```
+
+With `gateway`, each `/api/ws` socket is piped to that profile's gateway, which admits and runs every turn, so a turn keeps going when serve restarts or stops. Serve starts the gateway when it starts and whenever a chat connects and none runs, and keeps it up while serve runs. A gateway you stop yourself stays stopped until a chat connects again; one serve started exits on its own once idle after serve stops. Hosted Bot rooms ride the same piped socket, so serve does not run its own hosted-room service beside the gateway.
+
+- **Cron Run now:** the dashboard's Run now is handed to the gateway too, which runs the job with its live messaging connections. When no gateway answers, it returns `503` naming the relay's reason (the one `session_relay` shows on `GET /api/status`) and runs nothing.
+- **`?profile=`:** a client's `/api/ws?profile=<name>` is honored, so its new chats land in that profile. With `legacy` the in-process path ignores it and they land in serve's own profile, so a client that already sends it will see its new chats move once you switch.
+- **Unreachable gateway:** the socket closes with code `4513` and a named reason, also shown as `session_relay` on `GET /api/status`. `4514` means the gateway's socket ended without a close frame.
+- **Hosts where serve may not start a gateway** (an elevated Windows service session, a NixOS / Home Manager install whose gateway is its own unit): while no gateway runs, chats stay in serve's process as with `legacy`, and `session_relay.state` reads `local`.
+- **Older clients:** the old request shapes (a prompt with no submission id, `session.activate`, lazy resumes, old `session.create` options) are rewritten for the gateway, and approval and clarify prompts reach a client that sent one of those old shapes as the request cards it expects. A Desktop app older than v0.23.0 that only watches a session someone else started may not see those prompts; update it.
+- The local backend an older Desktop shell starts for itself always keeps the in-process path.
+
 ### Config
 
 A form-based editor for `config.yaml`. All 150+ configuration fields are auto-discovered from `DEFAULT_CONFIG` and organized into tabbed categories:
@@ -109906,11 +109928,13 @@ Windows package removal instead of deleting that root to repair an app.
 
 ## Browser tool
 
-The browser tool (`browser_exec`) is part of Hermes's Python environment.
-For local browsing, Hermes launches the pinned Chromium that PM installs
-(`hermes pm install chromium` if it is missing); set `browser.executable_path`
-to use another Chromium-family binary. Cloud browsers are selected in
-`hermes tools`. A self-contained MSIX includes the browser tools in its payload.
+The browser tool (`browser_exec`) is part of Hermes's Python environment, and
+the self-contained MSIX ships its driver (`browser-harness`) in its payload.
+For local browsing, Hermes launches the pinned Chromium that PM installs on
+first browser use into `%LOCALAPPDATA%\hermes\tools` (gated by
+`security.allow_lazy_installs`, or pre-install with `hermes pm install chromium`);
+set `browser.executable_path` to use another Chromium-family binary. Cloud
+browsers are selected in `hermes tools`.
 
 On Windows ARM64, the pinned Chromium is the x64 build and runs under
 Windows' x64 emulation. This differs from the native ARM64 Python runtime.
