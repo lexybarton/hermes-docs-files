@@ -4672,6 +4672,8 @@ VERCEL_OIDC_TOKEN="$(vc project token)" hermes chat
 
 OIDC tokens are short-lived and should not be used as the documented deployment path.
 
+**Multiple profiles:** when one Hermes process serves several profiles (a multi-profile gateway), each profile's sandboxes run on that profile's own `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_TEAM_ID`, so every such profile must set all three in its own secret scope: its `.env`, or the secret source it is configured with. A profile without them gets no Vercel sandbox; it never falls back to another profile's credentials, and `VERCEL_OIDC_TOKEN` works only for a single-profile Hermes. `hermes doctor` and `hermes status --full` report what that gateway's backend will do for the profile: they read its own secret scope as the gateway does (blank values count as unset; for the default profile, the environment you run them in stands in for the gateway's own, so credentials set only in the gateway's service environment show as missing), skip a profile the gateway does not serve (`gateway.standalone: true`, parked, or run elsewhere by a plugin), and warn instead of failing when the default profile's `config.yaml` cannot be read.
+
 **Image:** `terminal.vercel_image` picks the container image for fresh sandboxes: a [Vercel managed image](https://vercel.com/docs/sandbox/concepts/images) such as `vercel/sandbox/universal:latest` (the default: Ubuntu, Node.js 24, Python 3.14), `vercel/sandbox/node:26` or `vercel/sandbox/python:3.14`, or a repository from your project's Vercel Container Registry (a bare name resolves to `latest`; a tag or digest pins it). The older `terminal.vercel_runtime` presets (`node24`, `node22`, `python3.13`) are [deprecated by Vercel](https://vercel.com/docs/sandbox/concepts/runtimes); a pinned runtime still works and overrides the image, but the two cannot be combined. Snapshot restores carry their own filesystem and send neither.
 
 **Persistence:** When `container_persistent: true`, Hermes snapshots the sandbox filesystem during cleanup and restores a later sandbox for the same task from that snapshot. Snapshot contents can include Hermes-synced credentials, skills, and cache files that were copied into the sandbox. This preserves filesystem state only; it does not preserve live sandbox identity, PID space, shell state, or running background processes.
@@ -4679,6 +4681,8 @@ OIDC tokens are short-lived and should not be used as the documented deployment 
 **Background commands:** `terminal(background=true)` uses Hermes' generic non-local background process flow. You can spawn, poll, wait, view logs, and kill processes through the normal process tool while the sandbox is alive. Hermes does not provide native Vercel detached-process recovery after cleanup or restart.
 
 **Disk sizing:** Vercel Sandbox does not currently support Hermes' `container_disk` resource knob. Leave `container_disk` unset or at the shared default `51200`; non-default values fail diagnostics and backend creation instead of being silently ignored.
+
+**CPU and memory:** Vercel fixes memory at 2048 MB per vCPU, so `container_cpu` sizes the sandbox, rounded down to a count Vercel offers (1 or an even number, at most 32; at least 1), and `container_memory` applies only when `container_cpu` is `0`.
 
 ### Singularity/Apptainer Backend
 
@@ -11412,6 +11416,7 @@ Details:
 - User-defined deny rules apply to all terminal backends, including isolated containers, before any backend-specific approval shortcut.
 - A pre-confirmed internal command (`terminal(force=True)`) skips the approval layer (the prompt, smart approval, the allowlist, and the `cron_mode` / `single_query_mode` / `unattended_mode` deny) but not the floor: deny rules, the hardline blocklist and the `sudo -S` guard still apply, and a command too long or complex for the hardline scan to read to the end is refused, as it is under YOLO and `approvals.mode: off`. In an isolated container only the deny rules apply, as for any other command there.
 - A denied command returns a BLOCKED error to the agent telling it not to retry or rephrase. Nothing runs.
+- A `config.yaml` that cannot be read or parsed keeps its rules through the last-known-good copy. When there is none (typically a file that has never loaded on this machine) and the file might declare a `deny` key, or cannot be read at all, **every** terminal command is blocked until the file is fixed (`hermes config check`): rules that could not be read are not treated as an empty list. A file that isn't UTF-8 text (for example UTF-16, which Windows PowerShell 5.1's `>` writes) counts as unreadable. A broken file that never mentions `deny` keeps working as before.
 
 Like the rest of the approval config, changes take effect immediately (the config cache is mtime-keyed) — no session restart needed.
 
@@ -12987,6 +12992,8 @@ With `container_persistent: true`, Hermes uses Vercel snapshots to preserve file
 Background terminal commands use Hermes' generic non-local process flow: spawn, poll, wait, log, and kill work through the normal process tool while the sandbox is alive, but Hermes does not provide native Vercel detached-process recovery after cleanup or restart.
 
 Leave `container_disk` unset or at the shared default `51200`; custom disk sizing is unsupported for Vercel Sandbox and will fail diagnostics/backend creation.
+
+`container_cpu` sizes a Vercel sandbox (2048 MB of memory per vCPU), so `container_memory` applies only when `container_cpu` is `0`. When one Hermes process serves several profiles (a multi-profile gateway), each profile needs its own `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_TEAM_ID`, and `VERCEL_OIDC_TOKEN` is not used. See [Vercel Sandbox Backend](../configuration.md#vercel-sandbox-backend).
 
 ### Container Resources
 
@@ -16421,7 +16428,7 @@ Binary files are detected via MIME type and null-byte scanning. Known text exten
 
 Context references are primarily a **CLI feature**. They work in the interactive CLI where `@` triggers tab completion and references are expanded before the message is sent to the agent.
 
-In **messaging platforms** (Telegram, Discord, etc.), the `@` syntax is not expanded by the gateway — messages are passed through as-is. The agent itself can still reference files via the `read_file`, `search_files`, and `web_extract` tools.
+In **messaging platforms** (Telegram, Discord, etc.) there is no tab completion, but the gateway expands references in the message you send, resolved against the gateway's working directory (`terminal.cwd`). Only your own message, including text files you attach to it, is read for references. Text that surrounds your message in the turn stays literal: quoted replies, recent channel history, sender names, image descriptions, voice transcripts and attachment notes. So does text a platform adds to your message that you did not write: Slack link previews, the display names of people and user groups you mention on Slack, shared contacts (Telegram, WhatsApp), the name and address of a shared place (Telegram, WhatsApp, LINE) and LINE sticker keywords. A text file attached to someone else's message that you reply to, to a message you forward on Discord or Slack, or another member's file you share on Slack, is handed to the agent as a saved file rather than pasted into your message. Some platforms still put other people's text into your message itself, and references in it are read: forwarded messages (Discord, Slack, Telegram and WhatsApp; on Telegram and WhatsApp a forwarded text file's content is included), Slack message links you paste, and the earlier mail quoted in an email reply. The agent itself can still reference files via the `read_file`, `search_files`, and `web_extract` tools.
 
 ## Interaction with Context Compression
 
@@ -18003,7 +18010,7 @@ Hooks, tools and injected turns of every chat and every local session (CLI, TUI,
 - `os.getcwd()` is the gateway's own directory, shared by every session; Hermes never changes it. Use `ctx.session_cwd()` for the working directory of the session the hook or tool runs for: the workspace a CLI/TUI/Desktop session was started in, or the agent's terminal cwd for a chat (`""` when there is none). Pass it as `cwd=` to subprocesses. It reads the session from the running turn, so it works in code that runs for a session: turn hooks, tool handlers and approval hooks. Ingress hooks such as `pre_gateway_dispatch` run before the message is admitted to any session; there it returns the agent's terminal cwd, or `""` when none is configured.
 - `ctx.session_surface()` names the calling session's client: `"cli"`, `"tui"`, `"desktop"`, `"acp"`, or the messaging platform (`"telegram"`, …); `""` outside a session.
 - `hermes_cli.plugin_session.session_client()` returns the client that created the calling local session, as it named itself on `session.create` (`{"name": "my-client", "version": "1.2.0"}`; `version` only when sent), or `None`: outside a session, for a messaging chat, and for a client that sent no name (the TUI, Desktop, the classic CLI and ACP send none today). Under `plugins.isolation: host` the plugin's process has no session context, so read `info["client"]` in a system prompt section instead. The name is a label the client chose, not an authentication: never grant anything, or skip a check, because of it.
-- `hermes_cli.plugin_session.turn_client()` (also `ctx.turn_client()`) returns the client that submitted the turn running now, as its connection announced itself (`{"name": "hermes-desktop", "version": "2.1.0", "kind": "desktop"}`; `version` and `kind` only when sent), or `None`: outside a turn, in a delegated child, for a client that announced nothing, and for a messaging, cron or other automation turn. `hermes_cli.plugin_session.session_viewers()` (also `ctx.session_viewers()`) lists the clients attached to the calling session right now, one dict per connection: `name` and `kind` (`None` when it announced nothing), `idle_seconds` since the user's last input there (`None` when none was seen), `basis` (`"system"`: the device's idle clock, `"page"`: input inside the Hermes window, `"input"`: only what the gateway saw itself) and `can_alert` (whether that client can get the user's attention itself; `None` while no report of that client counts for this session, and a report that leaves it out says `True`). It is `[]` when the calling code is bound to no session, in a delegated child, in a managed worker, and when the session is not live. `hermes_cli.plugin_session.turn_origin()` (also `ctx.turn_origin()`) names the Hermes producer of the turn running now, only where Hermes knows it: `"process_notification"` for a turn a background process's completion, watch match or liveness tick started, `"delegation_result"` for an async delegation's result re-entering its parent session, and `"kanban_wake"` for a turn a Kanban card's terminal event woke in its subscriber's session. It is `None` for every other turn, whoever started it: typed in a client (whether or not its connection announced itself), sent on a messaging chat, an API request, a Bot Chat delivery or `hermes peer dm`, a restart resuming an interrupted turn, a goal continuation, cron, `/loop` ticks and other automation wakes, a message a plugin injected, and a steer or interrupt text that runs as the next turn. It is `None` too outside a turn, in a delegated child, in a detached fork (a plugin fork, a side question or a background review: `fork_origin()` is not empty), in a managed worker and in a plugin's own slash command. Once a person's input joins the running turn (an accepted steer or redirect: Steer or `/steer` in a client, a steered or redirected chat message), it is `None` for the rest of that turn, since the reply now answers that person too; a steer that is refused changes nothing. More values may be added later, so compare against the ones you handle rather than testing for `None`. `turn_client()` is `None` both for a client that announced nothing and for a process or delegation wake; `turn_origin()` tells those two apart. Under `plugins.isolation: host` the two forms answer differently: the module-level `plugin_session.turn_client()` / `turn_origin()` / `session_viewers()` run in the plugin's own process, which has no gateway and no turn, so they always return `None` / `None` / `[]` there, while `ctx.turn_client()` / `ctx.turn_origin()` / `ctx.session_viewers()` call back into the gateway with the calling hook's context and answer as they would in-process. Use the `ctx` form in a plugin that may run hosted; the module-level form answers only inside the gateway process. Both read the calling context, so they answer for the right session in turn hooks such as `post_llm_call` and `on_session_end`. In the plugin's own slash command no turn is running: `turn_client()` is `None` there, and `session_viewers()` answers for the session the command was typed in. A notification plugin uses them to skip a phone alert while the user is active at the client that sent the turn. Detect them with `getattr(plugin_session, "turn_client", None)` (and `"turn_origin"`, which is newer). Like `session_client()`, these are labels and reports the clients chose: never grant anything on them.
+- `hermes_cli.plugin_session.turn_client()` (also `ctx.turn_client()`) returns the client that submitted the turn running now, as its connection announced itself (`{"name": "hermes-desktop", "version": "2.1.0", "kind": "desktop"}`; `version` and `kind` only when sent), or `None`: outside a turn, in a delegated child, for a client that announced nothing, and for a messaging, cron or other automation turn. `hermes_cli.plugin_session.session_viewers()` (also `ctx.session_viewers()`) lists the clients attached to the calling session right now, one dict per connection: `name` and `kind` (`None` when it announced nothing), `idle_seconds` since the user's last input there (`None` when none was seen), `basis` (`"system"`: the device's idle clock, `"page"`: input inside the Hermes window, `"input"`: only what the gateway saw itself) and `can_alert` (whether that client can get the user's attention itself; `None` while no report of that client counts for this session, and a report that leaves it out says `True`). It is `[]` when the calling code is bound to no session, in a delegated child, in a managed worker, and when the session is not live. `hermes_cli.plugin_session.active_clients()` (also `ctx.active_clients()`) lists every live client connection across the gateway process with the same dict shape (`name`, `kind`, `idle_seconds`, `basis`, `can_alert`), reading connection-level presence across all served profiles rather than only viewers attached to the calling session (deduplicated per transport; `[]` in a delegated child, in a managed worker, and outside a gateway process). `hermes_cli.plugin_session.turn_origin()` (also `ctx.turn_origin()`) names the Hermes producer of the turn running now, only where Hermes knows it: `"process_notification"` for a turn a background process's completion, watch match or liveness tick started, `"delegation_result"` for an async delegation's result re-entering its parent session, and `"kanban_wake"` for a turn a Kanban card's terminal event woke in its subscriber's session. It is `None` for every other turn, whoever started it: typed in a client (whether or not its connection announced itself), sent on a messaging chat, an API request, a Bot Chat delivery or `hermes peer dm`, a restart resuming an interrupted turn, a goal continuation, cron, `/loop` ticks and other automation wakes, a message a plugin injected, and a steer or interrupt text that runs as the next turn. It is `None` too outside a turn, in a delegated child, in a detached fork (a plugin fork, a side question or a background review: `fork_origin()` is not empty), in a managed worker and in a plugin's own slash command. Once a person's input joins the running turn (an accepted steer or redirect: Steer or `/steer` in a client, a steered or redirected chat message), it is `None` for the rest of that turn, since the reply now answers that person too; a steer that is refused changes nothing. More values may be added later, so compare against the ones you handle rather than testing for `None`. `turn_client()` is `None` both for a client that announced nothing and for a process or delegation wake; `turn_origin()` tells those two apart. Under `plugins.isolation: host` the two forms answer differently: the module-level `plugin_session.turn_client()` / `turn_origin()` / `session_viewers()` / `active_clients()` run in the plugin's own process, which has no gateway and no turn, so they always return `None` / `None` / `[]` / `[]` there, while `ctx.turn_client()` / `ctx.turn_origin()` / `ctx.session_viewers()` / `ctx.active_clients()` call back into the gateway with the calling hook's context and answer as they would in-process. Use the `ctx` form in a plugin that may run hosted; the module-level form answers only inside the gateway process. Both read the calling context, so they answer for the right session in turn hooks such as `post_llm_call` and `on_session_end`. In the plugin's own slash command no turn is running: `turn_client()` is `None` there, and `session_viewers()` answers for the session the command was typed in. A notification plugin uses them to skip a phone alert while the user is active at a computer. Detect them with `getattr(plugin_session, "turn_client", None)` (and `"turn_origin"` / `"active_clients"`, which are newer). Like `session_client()`, these are labels and reports the clients chose: never grant anything on them.
 - `hermes_cli.plugin_session.webhook_delivery_platforms()` (also `ctx.webhook_delivery_platforms()`) says where a turn a [webhook route](../messaging/webhooks.md) started already delivers its reply: the route's `deliver` target names, lower-cased, each once, in the route's order, such as `("push",)`, `("telegram",)` or `("github_comment",)`. A route that only logs (`deliver: log`) reads `()`. It is `None` for every turn no webhook route started, outside a turn, in a delegated child, in a detached fork (`fork_origin()` is not empty) and in a managed worker. A plugin rewrite of the event in `pre_gateway_dispatch` keeps it. It returns only target names, never secrets, chat ids, thread ids or the route's other delivery settings, so a platform plugin never has to read the webhook subscription file or another agent's config to learn it. A notification plugin uses it to skip its own alert when the webhook turn already delivers to its platform: `if "push" in (ctx.webhook_delivery_platforms() or ()): return`. As with `turn_origin()`, under `plugins.isolation: host` the module-level form always returns `None` in the plugin's own process; `ctx.webhook_delivery_platforms()` asks the gateway in the calling hook's context and answers as it would in-process.
 - `hermes_cli.plugin_session.session_source()` (also `ctx.session_source()`) returns the label the calling session was created with, its `source`: `"cli"`, `"tui"`, `"gui"` or `"acp"` for a chat opened in that client, `"tool"` for a run a third-party integration launched (`hermes chat --source tool`), `"oneshot"` for a finite `chat -q` / `-z` run. Any other non-empty value is a label Hermes gives a session it starts itself. It is a launch label, not proof that a person is waiting. `""` says only that no launch policy is bound, not who started the session: it is what you get outside a session, for a person's messaging chat turn (use `session_surface()` for the platform there) and for a cron run (use `ctx.current_cron_execution()` to recognize one). A delegated child reads its parent session's label. It reads only the running turn, never the process environment.
 - `hermes_cli.plugin_session.in_delegated_child()` (also `ctx.in_delegated_child()`) is `True` while the calling code runs for a `delegate_task` child, `False` otherwise. Pass `include_subprocesses=True` to also get `True` in a process a delegated child started, such as a terminal command it ran.
@@ -39640,6 +39647,8 @@ mcp_servers:
 ```
 
 Then run `hermes mcp login googledrive` — with the pre-registered client, Hermes skips registration and runs the normal browser authorization flow.
+
+A configured `client_id`/`client_secret` is tied to the authorization server it first signs in with. If the MCP server later points at a different authorization server, Hermes never sends that secret there: it registers a new client with the new server, or fails the sign-in if that server offers no registration. When the server points back at the original authorization server, `hermes mcp login <server>` uses your configured client again. `hermes mcp remove` clears the tie, so a server re-added under the same name starts fresh.
 
 **Servers that only ask for auth at call time.** Some servers serve `initialize` and `tools/list` anonymously and return `401` only on `tools/call` — a shape the MCP authorization spec allows. Such a server connects fine with a bare `url:` entry, and the first tool call comes back as a `needs_reauth` error telling the model the server requires sign-in. Run `hermes mcp login <server>`: for a `url`-only entry (no `auth`, no `headers`) it runs the OAuth flow and, once a token lands, writes `auth: oauth` to the entry for you. A server configured with static `headers` is still refused there — its `401` means the configured token is wrong, not that OAuth is missing — and so is a plugin server whose token its app publishes at connect time (restart or reconnect the app instead). Only the call whose own request the server refused gets the sign-in error: a concurrent call, even of the same tool, keeps its own error, and a `401` the OAuth flow already recovered by resending the request does not turn a later failure of that request into an auth retry. Known gap: the browser flow starts on the server's `401`, so a server that never challenges `initialize` can still end with "no OAuth token was obtained".
 
@@ -66423,7 +66432,11 @@ that report and the input it sees itself (prompts, answers to its requests, inte
 memory only, and counts a connection only while it is attached to the session. Each report is the
 connection's whole statement: the owner drops that connection's records of every session the report
 does not list, input it saw itself included, so a client that moved to another session (or to a page
-with none) withdraws by reporting what it shows now, and `sessions: []` withdraws everything. Input
+with none) withdraws by reporting what it shows now, and `sessions: []` withdraws every per-session
+record. For connection-level presence across the whole gateway (`active_clients()`), a non-empty
+report or an empty `sessions: []` report with explicit `can_alert: true` keeps connection-level
+activity active, whereas `sessions: []` with `can_alert` omitted or `false` (or `away: true`) clears
+it; detaching from a session drops only that session's report. Input
 the owner sees after a report counts again. A report names sessions by id only; on a socket that
 serves several agents it counts for the one agent whose session of that id the connection is
 attached to, and for none while it is attached to same-id sessions in more than one. Notification plugins read it to
@@ -66433,8 +66446,9 @@ nothing.
 Each turn a connection submits is stamped with its label (`surface_v1.client` on the admission,
 never a `prompt.submit` field; a retry from another or no label is the same request). Plugins read
 the turn's label with `hermes_cli.plugin_session.turn_client()`, the Hermes producer of a turn no
-connection submitted (a process notification or a delegation result) with `turn_origin()`, and the
-attached connections with their idle data with `session_viewers()`.
+connection submitted (a process notification or a delegation result) with `turn_origin()`, the
+attached connections for the calling session with `session_viewers()`, and all live client
+connections across the gateway with `active_clients()`.
 
 Attach another authenticated viewer with `session.resume({session_id})`, and submit
 through `prompt.submit({session_id, submission_id, text})`. The accepted receipt is durable
@@ -76418,6 +76432,7 @@ with a name allows that one name only.
 | `hermes_cli.plugin_session` | `turn_client` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `turn_origin` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `session_viewers` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
+| `hermes_cli.plugin_session` | `active_clients` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `webhook_delivery_platforms` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `session_source` | user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks |
 | `hermes_cli.plugin_session` | `in_delegated_child` | user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks |
@@ -78357,7 +78372,7 @@ session/agent names, paths and setting values never leave.
 
 | Metric | Dimensions | Question it answers |
 |---|---|---|
-| `hermes.desktop.feature_use` | area (panes, command palette, model/session pickers, voice, the Agents view, skins, projects, appearance mode `appearance_mode_auto`/`appearance_mode_light`/`appearance_mode_dark`, background art `appearance_art_default`/`appearance_art_custom`/`appearance_art_none`, interface mode `interface_mode_simple`/`interface_mode_advanced`, each settings page, full pages, `other`) | Which Desktop areas and appearance states are used at all, counted at most once per area per UTC day per agent (latched in the agent's local database, so a second window or a backend restart never re-counts). State areas are sampled while the app is in use: the color mode in either shell; interface mode in either shell; background art only in the Portal shell with its own skin (a custom skin replaces the artwork, so it reports no art state). |
+| `hermes.desktop.feature_use` | area (panes, command palette, model/session pickers, voice, the Agents view, skins, projects, appearance mode `appearance_mode_auto`/`appearance_mode_light`/`appearance_mode_dark`, background art `appearance_art_default`/`appearance_art_custom`/`appearance_art_none`, interface mode `interface_mode_simple`/`interface_mode_advanced`, Chats sidebar messaging adoption `sidebar_messaging_eligible`/`sidebar_messaging_hidden`/`sidebar_messaging_tooltip_shown`, each settings page, full pages, `other`) | Which Desktop areas and appearance states are used at all, counted at most once per area per UTC day per agent (latched in the agent's local database, so a second window or a backend restart never re-counts). State areas are sampled while the app is in use: the color mode in either shell; interface mode in either shell; background art only in the Portal shell with its own skin (a custom skin replaces the artwork, so it reports no art state). Messaging sidebar states are recorded only when messaging is enabled or messaging history exists. |
 | `hermes.desktop.action_use` | action (the app's built-in command/keybinding ids plus a few named buttons; plugin commands and numbered slot shortcuts are `other`, collapsed in the app before anything is kept), via (`click`/`shortcut`/`palette`/`menu`/`state`), count bucket | Which buttons and commands people press, and how: aggregated in the app per agent and reported once per finished day (no per-press rows). The row lands in the period of the day it describes, not the day it was sent; each day is recorded once per agent however many windows or backend restarts report it, and a day older than 8 days is dropped. |
 | `hermes.desktop.mode_use` | mode (`sessions`/`bots`), active-minutes bucket, messages-sent bucket, agent-count bucket | How Desktop time splits between the Agents view and regular Sessions. One row per mode used that day, in that day's period (same once-per-agent-per-day latch as `action_use`); active time sums gaps between interactions of up to 5 minutes. |
 | `hermes.desktop.friction` | kind (`notice_dismissed`, `error_toast`, `renderer_crash`, `backend_disconnect`, `slow_frame`), detail (notice id, error category, crash reason, drop reason, frame-duration bucket) | What gets in the way. Error toasts carry only their code-defined category; renderer crashes are recorded by the app shell only when the crashed window's own agent collects, and reported by a window of that agent after it comes back; slow frames are long frames while the window is visible, capped per day. |
@@ -78465,6 +78480,109 @@ app runs again; use event period rather than upload date and allow for lag.
 Consent withdrawal stops observation and must not count as sidebar rejection.
 No agent names, machine addresses, session content, or new identity fields are added.
 
+##### Chats sidebar messaging source & filter adoption (HADESK-611)
+
+Measures adoption of the Chats sidebar messaging platform icons, tooltips, and
+**Source → Hide messaging chats** filter across consenting Desktop and Webapp
+installs.
+
+- **Identity unit (label explicitly — anonymous installations, not people):**
+  Every metric here keys on the existing consenting agent `install_id`, NOT an
+  account or person identifier. One person running multiple agents can count
+  multiple times, and Desktop + Webapp sharing the same backend agent share that
+  agent's `install_id`. Report these counts explicitly as **anonymous consenting
+  installations (agents)** and report them separately from any account-backed
+  person count on other surfaces rather than calling them people.
+- **Eligible denominator (`sidebar_messaging_eligible`):** distinct consenting
+  `install_id`s that viewed the Chats sidebar while messaging was enabled or
+  messaging chat history existed (including after disconnecting a platform).
+  Ineligible installations (no messaging enabled and no messaging history) emit
+  nothing and are excluded from the denominator.
+- **Hidden-filter active adoption (`sidebar_messaging_hidden`):** distinct
+  eligible `install_id`s that viewed the Chats sidebar with **Hide messaging
+  chats** effectively active, including a previously saved choice loaded from
+  preferences. Repeated views in a UTC day count once per `install_id`.
+- **Platform tooltip reach (`sidebar_messaging_tooltip_shown`):** distinct
+  eligible `install_id`s where a messaging platform tooltip actually opened on
+  hover or keyboard focus (latched once per UTC day per `install_id`; pointer
+  motion never emits duplicate events).
+- **Explicit filter changes (`ia.messaging_filter.hidden`,
+  `ia.messaging_filter.shown`, `ia.messaging_filter.tooltip_shown`):**
+  recorded in `hermes.desktop.action_use` only on actual user transitions
+  (checkbox toggle, or **Reset to defaults** when it changes `true → false`;
+  never on hydration or rerender). Zero PII: no message content, chat titles,
+  chat/channel IDs, or messaging-account identifiers ever leave the client.
+- **Report rules:** restrict to releases supporting these ids; group by event
+  period UTC week (not upload date) and allow for finished-day action report
+  lag. Consent withdrawal stops observation and is never counted as toggling
+  the filter off.
+
+Weekly report query over exported `hermes.shared_metrics.v4` rows (table
+`shared_metrics_rows` with columns `install_id`, `period_start`, `name`,
+`dimensions`, `hermes_version`):
+
+```sql
+WITH weekly_feature AS (
+  SELECT
+    DATE_TRUNC('week', CAST(period_start AS TIMESTAMP)) AS utc_week,
+    install_id,
+    dimensions ->> 'area' AS area
+  FROM shared_metrics_rows
+  WHERE name = 'hermes.desktop.feature_use'
+    AND (dimensions ->> 'area') IN (
+      'sidebar_messaging_eligible',
+      'sidebar_messaging_hidden',
+      'sidebar_messaging_tooltip_shown'
+    )
+),
+weekly_actions AS (
+  SELECT
+    DATE_TRUNC('week', CAST(period_start AS TIMESTAMP)) AS utc_week,
+    install_id,
+    dimensions ->> 'action' AS action
+  FROM shared_metrics_rows
+  WHERE name = 'hermes.desktop.action_use'
+    AND (dimensions ->> 'action') IN (
+      'ia.messaging_filter.hidden',
+      'ia.messaging_filter.shown'
+    )
+),
+eligible AS (
+  SELECT DISTINCT utc_week, install_id
+  FROM weekly_feature
+  WHERE area = 'sidebar_messaging_eligible'
+)
+SELECT
+  e.utc_week,
+  -- Anonymous consenting agent install_ids (NOT deduplicated people).
+  COUNT(DISTINCT e.install_id) AS eligible_installs,
+  COUNT(DISTINCT CASE WHEN f.area = 'sidebar_messaging_hidden' THEN e.install_id END)
+    AS hidden_state_installs,
+  ROUND(
+    100.0 * COUNT(DISTINCT CASE WHEN f.area = 'sidebar_messaging_hidden' THEN e.install_id END)
+      / NULLIF(COUNT(DISTINCT e.install_id), 0),
+    2
+  ) AS hidden_state_pct_of_eligible_installs,
+  COUNT(DISTINCT CASE WHEN f.area = 'sidebar_messaging_tooltip_shown' THEN e.install_id END)
+    AS tooltip_reach_installs,
+  ROUND(
+    100.0 * COUNT(DISTINCT CASE WHEN f.area = 'sidebar_messaging_tooltip_shown' THEN e.install_id END)
+      / NULLIF(COUNT(DISTINCT e.install_id), 0),
+    2
+  ) AS tooltip_reach_pct_of_eligible_installs,
+  COUNT(DISTINCT CASE WHEN a.action = 'ia.messaging_filter.hidden' THEN e.install_id END)
+    AS explicit_hide_installs,
+  COUNT(DISTINCT CASE WHEN a.action = 'ia.messaging_filter.shown' THEN e.install_id END)
+    AS explicit_show_installs
+FROM eligible e
+LEFT JOIN weekly_feature f
+  ON f.utc_week = e.utc_week AND f.install_id = e.install_id
+LEFT JOIN weekly_actions a
+  ON a.utc_week = e.utc_week AND a.install_id = e.install_id
+GROUP BY e.utc_week
+ORDER BY e.utc_week DESC;
+```
+
 ##### IA redesign interaction counters
 
 With **Redesigned interface** enabled, `hermes.desktop.action_use` also accepts
@@ -78497,6 +78615,7 @@ Async pin outcomes are discarded after consent, scope or interface changes.
 | `ia.sign_up.*` | Sign up started from the first-time splash (`splash`), the notifications tray (`tray`), a message held until sign up or the composer's link (`chat`), the chat sidebar's Create an Account card (`sidebar`), or the screen a sign up that failed to sign the visitor in comes back to (`recovery`). Recorded only where sign up is required and only behind the consent gate. |
 | `ia.theme_pick.*` | A color-mode or background pick in "Make it yours" and Settings › Appearance, or a color-mode row in the command palette: `mode_auto` / `mode_light` / `mode_dark`; a background choice `art_default` (turn the rotating default back on), `art_custom` (pick a built-in artwork), or `art_none` (No background); or one of the eight colours `color_blue`, `color_violet`, `color_pink`, `color_red`, `color_orange`, `color_yellow`, `color_green`, `color_cyan`. Re-picking the mode already on screen emits nothing. |
 | `ia.interface_mode.*` | An explicit Simple (`simple`) or Advanced (`advanced`) switch from Settings, the layout picker, the command palette or the shortcut/keybinding. Only an actual mode change is counted; boot hydration and an agent-applied layout are not user picks. |
+| `ia.messaging_filter.*` | Chats sidebar messaging-source filter and platform-icon tooltip (HADESK-611): explicit `hidden` / `shown` transitions from the **Source → Hide messaging chats** checkbox or **Reset to defaults** (only when the value actually changes; never on hydration or rerender), and `tooltip_shown` when a platform-icon tooltip actually opens on hover or keyboard focus (never on pointer move). |
 | `ia.check_in.*` | The check-in on a newcomer's new chat after two chats in which a task finished ("How's Hermes going so far?"): the answer `going_well` or `could_be_better`, `dismissed`, `reopened` from the notifications tray, or the suggestion taken (`try_video`, `try_weekly`, `open_tour`). Closed codes only; no free text is asked for or sent. |
 | `ia.developer_view.*` | The developer-view offer in a chat whose answer held a long code block: `offered`, `previewed` (its preview row hovered or focused), `accepted` (turned on), or `declined` (Not now). |
 | `ia.alias_search.*` | A command-palette query that is exactly one of the classic words (`sessions`, `profiles`, `artifacts`, `cron` including "cron jobs", `gateways`), once per palette opening. The code names the word's family; the query itself is never recorded. |
@@ -80375,6 +80494,34 @@ Stable runs those two MSIX smokes in its `win32-bundle` call, beside assembly,
 not in the per-arch calls: assembly starts as soon as both arches are built
 instead of waiting for the slower arch's smoke, and the bundle call (so
 `candidate-manifest`) still fails when either smoke fails.
+
+## CDN cache purge
+
+The public download origin is CDN77 in front of the R2 bucket, so an object a
+release overwrites (feeds, channel heads and aliases, downloads pages, APT
+indexes) stays stale at the edge until it is purged. `purge-cdn` in
+`stable-release.yml` runs last on stable and canary runs, after `complete`, the
+publish jobs and the Linux feed and evidence jobs. It runs
+`python -m scripts.releases.cdn77 purge --since <run created_at>`, which lists
+`releases/` in R2 and purges the URL path of every object modified since the
+run was created, except objects `r2.cache_control_for` marks immutable or
+private. R2's own `LastModified` decides what changed, so the purge needs no
+per-job bookkeeping, covers copies and sequencer writes, and a rerun of failed
+jobs still purges what an earlier attempt wrote (`created_at` belongs to the
+run, not the attempt). A run that published nothing purges nothing. The
+reconciler (`stable-release-publication.yml`) runs the same purge after its
+own sequencer pass.
+
+Configuration: secret `CDN77_API_TOKEN` (in the `release-signing` environment)
+and repository variable `CDN77_CDN_ID` (the CDN Resource id). With either unset
+the command logs a warning and exits 0. The job and the reconciler step are
+`continue-on-error`: the sequencer reads a Stable Release run's conclusion, and
+the bytes in R2 are already correct, so a CDN77 outage must not turn a
+published release red. The purge step is `continue-on-error` as well, because
+the waived-release check and the canary red tracker read each job's conclusion:
+a failed purge shows as a failed step inside a green job.
+Purges are batched at CDN77's 2000 paths per request (20 requests per 5
+minutes per account).
 
 ## Tag namespaces and receipts
 
