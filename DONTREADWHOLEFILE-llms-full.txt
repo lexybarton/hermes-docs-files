@@ -1773,7 +1773,8 @@ When `container.enable = true` and `addToSystemPackages = true`, **every** `herm
 - The routing is transparent: `hermes chat`, `hermes sessions list`, `hermes --version`, etc. all exec into the container under the hood
 - All CLI flags are forwarded as-is
 - If the container isn't running, the CLI retries briefly (5s with a spinner for interactive use, 10s silently for scripts) then fails with a clear error — no silent fallback
-- For developers working on the hermes codebase, set `HERMES_DEV=1` to bypass container routing and run the local checkout directly
+- For developers working on the hermes codebase, set `HERMES_DEV=1` in the shell that runs `hermes` (a `HERMES_DEV` line in `$HERMES_HOME/.env` is ignored for routing) to bypass container routing and run the local checkout directly
+- The host CLI only routes through `docker` or `podman`, found on the `PATH` it was started with; a `.container-mode` file naming anything else stops the command with an error
 
 Set `container.hostUsers` to create a `~/.hermes` symlink to the service state directory, so the host CLI and the container share sessions, config, and memories:
 
@@ -7402,6 +7403,17 @@ webapp:
 
 Sign-in turns on whenever `host` is non-loopback or `public_url` is set. Behind the gate, `hermes webapp` opens the Webapp's address directly (one-use launch links are only for unauthenticated loopback binds). Local native clients (CLI, TUI, and Desktop app) connect over the gateway's local socket and do not go through browser sign-in.
 
+### Native clients' listener port
+
+With the Webapp off (or when its listener cannot start), the gateway serves the CLI, TUI and Desktop on a private listener on `127.0.0.1` with an ephemeral port. To reach it through an SSH `PermitOpen` rule or an OS sandbox that allows only known loopback ports (macOS `sandbox-exec`, a network namespace with a port allowlist), pin that port:
+
+```yaml
+gateway:
+  api_port: 8098     # absent, null, 0, "0" or "" = ephemeral (default); 1-65535 pins the private listener
+```
+
+The pinned port has to be free: a port another process holds fails the start, like any other bind. Use a port other than `webapp.port`, which is unaffected. A value that is not a port (non-numeric text, an unexpanded `${VAR}`, `false`, a fraction, a number outside 1-65535) stops the gateway's start with an error naming `gateway.api_port` (exit status 78, which the generated service units do not restart). The value is checked before `--replace` stops a running gateway. Restart the gateway after changing it.
+
 These settings are always read from the config of the gateway serving the agent: the default agent's `config.yaml` for multiplexed agents, or a standalone agent's own `config.yaml`.
 
 ## Dashboard
@@ -7898,7 +7910,7 @@ curl -X POST -H "Content-Type: application/json" -H "X-Hermes-Session-Token: $TO
   http://localhost:PORT/api/model/set
 ```
 
-The session token is injected into the dashboard HTML at startup and rotates on every server restart. Grab it from the browser devtools (`window.__HERMES_SESSION_TOKEN__`) if you're scripting against a running dashboard.
+The session token rotates on every server restart unless you provision it: start the dashboard with `HERMES_DASHBOARD_SESSION_TOKEN=<token>` (or `file:<path>`) to script against it with a known token. No dashboard page carries it.
 
 ---
 
@@ -9298,7 +9310,7 @@ Creates a fresh agent with bundled skills seeded. It gets the current agent's AP
 
 If a cloned agent has no model selection of its own, creation inherits the current agent's model without querying the provider's model catalog. The selected provider and model stay pinned to the source selection; URL and credential references still use the new agent's environment. The source's model-level key, key pointer and context-length settings are not copied. Explicit model selections continue to be validated.
 
-- `--isolated-auth` copies the logins (`auth.json`) once instead of sharing them. An agent created from a named agent always gets a copy of that agent's logins; its subscription (single-use OAuth) logins can't be copied, so for those providers the new agent reads the default agent's and `profile create` says so.
+- `--isolated-auth` copies the logins (`auth.json`) once instead of sharing them. An agent created from a named agent always gets a copy of that agent's logins; its subscription (single-use OAuth) logins can't be copied, so for those providers the new agent reads the default agent's and `profile create` says which. The exception is a provider for which the copy's saved logins (`auth.json`) kept another credential (a stored API key, or for Nous an agent key): the new agent uses that instead.
 - `--no-credentials` copies no keys, logins or model; run `mybot setup` afterwards.
 
 When a gateway is running for the current agent, `profile create` asks it to make the agent, so the CLI, the dashboard and the Desktop app all create through the same running process. With `HERMES_TUI_GATEWAY_URL` set, the agent is made on that gateway's machine; if it can't be reached the command fails and nothing is created locally. With no gateway running, the agent is made in the terminal's own process, as before.
@@ -9339,7 +9351,7 @@ hermes profile create backup --clone-all
 Copies **everything** — config, API keys, personality, all memories, skills, plugins. A complete working snapshot. Per-agent history is excluded (session history, `state.db`, `backups/`, `state-snapshots/`, `checkpoints/`) — these belong to the source agent and can reach tens of GB. When cloning from the default agent, the local-model runtime trees (`models/`, `runtimes/`, `node/` — downloaded weights and managed binaries, re-fetched on demand) are skipped too, as `hermes backup` already does, along with the host's own `portal-recovery/` and `lost+found/` at the root of `~/.hermes` (Hermes Cloud's recovery snapshots and the volume's `lost+found/`, often unreadable by the agent). Same-named folders inside a skill or a named agent are still copied. **Cron jobs are not cloned** either: they are scheduled work bound to the source agent and its delivery channel, and a clone that inherited them would run every job twice (two gateways, same job ids). The new agent starts with an empty `cron/`. For a full backup including history and cron jobs, use `hermes profile export` or `hermes backup` instead.
 
 **Note — OAuth logins are shared, not copied**
-Anthropic (Claude Pro/Max), OpenAI Codex, and xAI OAuth logins use **single-use refresh tokens** — a copy of one is not a second credential, it is the same credential with two owners, and the first agent to refresh it revokes it for every other copy. `--clone-all` (and a logins copy made by `--isolated-auth` or from a named agent) therefore drops those OAuth rows from the copy. The new agent keeps reading the login from the root `~/.hermes/auth.json`, and a token refresh performed inside any agent is written back to root, so all agents stay signed in. Static API keys are copied as usual. To give an agent its own separate OAuth login, run `hermes -p <name> auth add <provider>` inside it. That login is saved in the agent's own `auth.json`, also when root has no login for the provider yet, and from then on the agent uses it instead of the root login; root's `auth.json` is not changed. If the login cannot be saved, the command fails with an error instead of printing `Added`.
+Anthropic (Claude Pro/Max), OpenAI Codex, xAI OAuth, and Nous Portal logins use **single-use refresh tokens** — a copy of one is not a second credential, it is the same credential with two owners, and the first agent to refresh it revokes it for every other copy. `--clone-all` (and a logins copy made by `--isolated-auth` or from a named agent) therefore drops those OAuth rows from the copy. The new agent keeps reading the login from the root `~/.hermes/auth.json` unless the copy's saved logins (`auth.json`) kept another credential for that provider (a stored API key, or for Nous an agent key), which it uses instead. A key in the agent's `.env` does not shadow the root login. A token refresh performed inside any agent is written back to root, so all agents stay signed in. Static API keys are copied as usual. To give an agent its own separate OAuth login, run `hermes -p <name> auth add <provider>` inside it. That login is saved in the agent's own `auth.json`, also when root has no login for the provider yet, and from then on the agent uses it instead of the root login; root's `auth.json` is not changed. If the login cannot be saved, the command fails with an error instead of printing `Added`.
 
 ### Clone from a specific agent
 
@@ -11264,6 +11276,8 @@ If you hit the blocklist, the tool call returns an explanatory error to the agen
 
 The floor also fails closed on a command whose shell quoting cannot be parsed (`grep 'unterminated`): the error says `malformed executable payload`. Quoting is judged on the command exactly as written, so shell-valid escapes inside a quoted pattern (`grep -o "[^\"]*" file`) are not malformed, and an escaped quote before a separator (`echo "a\"b"; reboot`) does not hide the command that follows it.
 
+Where the dangerous-command checks are active (not in the isolated container backends under **Container bypass** below, where only deny rules apply), a command that may expand a variable as a prompt string (any `${name@P}`, quoted, commented or not) or that contains the text `PS4` anywhere (it is expanded as a prompt string for each `set -x` trace line, and a name glued to an option such as `printf -vPS4` still sets it) is handled like a command too complex to scan fully; both are also looked for after `$'…'` escapes are decoded (`bash -c $'${a@\x50}'`). Only a person may approve such a command, once (smart approval does not decide it), and YOLO, `approvals.mode: off` and unattended approve modes refuse it. With Bash's `promptvars` option (on by default), prompt expansion runs command substitutions held in such a value, which the scan reads as plain data. Because quoting cannot be judged reliably here, a literal `@P}` or `PS4` in a quoted argument (a `grep` pattern, an `echo` text) gets the same prompt. The other `${name@…}` transforms (`@Q`, `@E`, `@A`, `@U` and so on) do not perform prompt expansion and are unaffected.
+
 ### User-Defined Deny Rules (`approvals.deny`)
 
 The hardline blocklist is fixed and code-shipped. `approvals.deny` is its user-editable counterpart: a list of glob patterns that block matching terminal commands unconditionally — **before** `--yolo`, `/yolo`, and `approvals.mode: off` are consulted. Use it to run yolo-with-exceptions: "let the agent do everything, except these specific things, ever."
@@ -11349,7 +11363,7 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 | `osascript` or `osacompile` whose script closes, quits, saves, deletes, moves, writes, sends keystrokes/clicks or runs `do shell script` / Terminal's `do script` (any JXA `-l JavaScript` program counts; `¬` continuations and comments are read through), or whose script comes from a file, pipe, `$VAR`/`$(...)` expansion or a carrier (`sh -c`, `eval`, `ssh`, `xargs`, ...) | AppleScript can discard the operator's unsaved work in any app. Always a manual, one-time prompt, even in `smart` mode. Detection is a command-line heuristic, not a boundary. Read-only literal scripts (`get name of first application process whose frontmost is true`, `activate`, `display notification`) are not flagged |
 
 **Info**
-**Container bypass**: When running in `docker`, `modal`, `daytona`, or `vercel_sandbox` backends (or a container plugin backend such as `singularity` or `sprites`), dangerous command checks are **skipped** because the container itself is the security boundary. Destructive commands inside a container can't harm the host.
+**Container bypass**: When running in `docker`, `modal`, `daytona`, or `vercel_sandbox` backends (or a container plugin backend such as `singularity` or `sprites`), dangerous command checks are **skipped** because the container itself is the security boundary. Destructive commands inside a container can't harm the host. On Docker Desktop and OrbStack a networked container can still reach services on the host's loopback address; set `terminal.docker_network: false` to cut it off.
 
 ### Remote repository writes with nobody present
 
@@ -11874,6 +11888,8 @@ When loaded, Hermes checks if these files exist in the active agent's `HERMES_HO
 - **Modal**: Mounted at sandbox creation + synced before each command (handles mid-session OAuth setup)
 - **Local**: No action needed (files already accessible)
 
+A skill's declaration is checked against a deny-list: Hermes refuses its own state (`config.yaml`, `state.db` and its sidecars, `SOUL.md`, `sessions/`, `memories/`, `logs/`, `skills/`, `cron/`, also under `profiles/<name>/`) and the master credential stores, by the declared name and by the file it resolves to, and reports a refused entry as a missing credential file. Other files under `HERMES_HOME` are not refused, so install only skills you trust. The `terminal.credential_files` list below is operator config and is not limited this way.
+
 You can also list credential files manually in `config.yaml`:
 
 ```yaml
@@ -11915,7 +11931,7 @@ With the switch off Hermes never reads or refreshes those files: the `claude_cod
 - Credential files are mounted **read-only** into Docker containers
 - Skills Guard scans skill content for suspicious env access patterns before installation
 - Missing/unset vars are never registered (you can't leak what doesn't exist)
-- Hermes infrastructure secrets (provider API keys, gateway tokens) should never be added to `env_passthrough` — they have dedicated mechanisms. Such a name is refused when declared, and a declared name that a platform adapter claims later (a plugin adapter registering after the skill loaded) stops being forwarded from then on
+- Hermes infrastructure secrets (provider API keys, gateway tokens) should never be added to `env_passthrough` — they have dedicated mechanisms. Such a name is refused when declared, and a declared name that a platform adapter claims later (a plugin adapter registering after the skill loaded) stops being forwarded from then on. Hermes' own credentials (bot tokens, the Slack signing secret, dashboard sign-in credentials such as `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH`, 1Password service-account, Connect and `op signin` session settings) are not inherited by commands the model runs (terminal, `execute_code`, MCP servers) or by credentialed CLIs, and are refused here too; Hermes' own 1Password lookups and a restart of a profile's own gateway keep the ones they use
 
 ## MCP Credential Handling
 
@@ -17527,7 +17543,8 @@ What changes in `host` mode:
   flight returns a tool error and Hermes restarts the host and reloads its plugins (bounded retries).
 - **A few surfaces need in-process code** and fail that plugin with a clear reason instead of loading:
   gateway platform adapters (`register_platform`), approval transports, Telegram/platform handlers,
-  model-provider profiles that build their own SDK client (`create_client`), terminal backends (the
+  model-provider profiles that build their own SDK client (`create_client`; only that profile is refused,
+  the plugin's other profiles keep running in the host), terminal backends (the
   backend's commands fail with this reason; the `singularity` plugin is one), streaming and websocket
   dashboard endpoints, and plugins that monkeypatch Hermes modules. Run those with `isolation: in_process`.
 - **No cookies.** A hosted plugin's API answers are served from the gateway's own address, so Hermes
@@ -26687,11 +26704,12 @@ and it works on headless servers with no desktop browser at all.
 
 1. `browser.executable_path`, when set.
 2. The Chromium (Chrome for Testing) installed by Hermes's package manager — the
-   source installers and `hermes update` install it by default. The desktop app
-   bundles (macOS, Windows, and Linux) do not ship it: the first browser use
-   downloads it (about 200 MB, gated by `security.allow_lazy_installs`) into
-   Hermes's writable tools store (`~/.hermes/tools` on macOS/Linux,
-   `%LOCALAPPDATA%\hermes\tools` on Windows).
+   source installers and `hermes update` install it by default. The Windows
+   desktop app ships it in its payload, signed with the app's certificate so
+   Smart App Control allows it. The macOS and Linux desktop app bundles do not
+   ship it: the first browser use downloads it (about 200 MB, gated by
+   `security.allow_lazy_installs`) into Hermes's writable tools store
+   (`~/.hermes/tools`).
 3. `/etc/hermes/chromium-executable-path` in the official Docker image.
 4. A system `chromium` / `chromium-browser` on `PATH` (Android/Termux, and
    platforms the package manager has no Chromium build for).
@@ -35847,10 +35865,12 @@ MATTERMOST_ALLOWED_USERS=3uo8dkh1p7g1mfk49ear5fzs5c
 # Optional: channels where bot responds without @mention (comma-separated channel IDs)
 # MATTERMOST_FREE_RESPONSE_CHANNELS=channel_id_1,channel_id_2
 
-# Optional: peer bot user IDs. Posts from Mattermost bot accounts (props.from_bot) are
-# recognised on their own; list personal-access-token bots here. These senders use the bot
-# loop guard; set MATTERMOST_ALLOW_BOTS=all (or mentions) only when bot-to-bot messages are
-# intentional. The config.yaml spelling is `mattermost: bot_users: [...]`.
+# Optional: peer bot user IDs (e.g. service accounts using personal access tokens).
+# The adapter verifies bot-marked posts against Mattermost's users API, including for allowlisted
+# senders. It also checks unmarked posts when bot admission could admit the sender. If the API
+# can't see a bot (HTTP 403), list its user ID explicitly to apply the bot loop guard.
+# Set MATTERMOST_ALLOW_BOTS=all (or mentions) only when bot-to-bot messages are intentional.
+# The config.yaml spelling for explicit peer IDs is `mattermost: bot_users: [...]`.
 # MATTERMOST_BOT_USERS=peer_bot_user_id_1,peer_bot_user_id_2
 ```
 
@@ -37020,6 +37040,8 @@ This is the same trust model that applies to everything the agent reads: web pag
 - **Scope the toolset.** Disable `terminal`, `file`, and outbound-action tools on webhook-triggered sessions if the route only needs to read and summarize. Fewer capabilities means a smaller blast radius if a payload field carries injected instructions.
 - **Keep approvals on** for any destructive or outbound operation, so an injected instruction cannot act unattended.
 - **Template narrowly.** Prefer a specific `prompt` with named fields (`{pull_request.title}`) over `{__raw__}` or an empty template that dumps the whole payload, so only the fields you intend reach the prompt.
+
+A rendered prompt is always conversation text: one that starts with `/` (an issue comment such as `/marker-text`) reaches the agent as text and never runs a gateway slash command.
 
 ---
 
@@ -72553,7 +72575,11 @@ Doctor uses a temporary `HERMES_HOME`, restores plugin registration state after
 the check, and blocks direct Python socket connections to catch accidental
 network access while registration runs. This is not a sandbox: plugin code still
 executes in-process with the current user's permissions and can spawn subprocesses,
-so only run Doctor on code you trust enough to import.
+so only run Doctor on code you trust enough to import. Under
+`plugins.isolation: host` Doctor runs no third-party plugin code (bundled plugins
+are still checked) and reports that the check needs `in_process`; run it from a
+separate development profile that uses `in_process` rather than changing the
+current profile's setting.
 
 ## Step 2: Write the manifest
 
@@ -72597,8 +72623,17 @@ capabilities:          # privileged host surfaces you request (consent flow)
 
 If your plugin needs a privileged host surface — overriding a built-in tool,
 picking the model for `ctx.llm` calls, etc. — declare it in `capabilities:`.
-At install/enable time the user sees the list and consents once; if a later
-version adds a capability, the update flow asks again for just the addition.
+At install/enable time the user sees the list and consents once. Desktop lists the
+known capabilities with their registry risk descriptions in the Install confirmation.
+Install grants every listed capability. Cancel installs nothing. The backend binds that
+review to the exact source commit and declaration hash before publication, and records
+consent through the same writer as the CLI before activation. Unknown capability ids
+are ignored with a warning, just as on the CLI.
+
+The CLI keeps its default-No interactive prompt and grants nothing new in a
+non-interactive session. Catalog verification, enabling and dependency consent do not
+grant capabilities. If a later version adds a capability, the existing update flow asks
+again for just the addition.
 Undeclared or unconsented capabilities are simply off (fail closed), so
 **probe before using them and degrade gracefully**:
 
@@ -79087,12 +79122,22 @@ Native payloads contain `hermes-agent`, `tools`, `venv`, `pm-runtime`, `bin`,
 desktop bundles also carry the Webapp at `hermes-agent/apps/desktop/dist-webapp/`,
 which `hermes webapp` serves as shipped and never rebuilds.
 The TUI asset directory contains `entry.js` and module-mode package metadata.
-The `tools` store ships a user install's pinned PM tools, except Chromium:
-desktop bundles on macOS, Windows, and Linux leave Chromium out so the browser
-tool installs it into the writable store on first use. Omitting it trims every
-desktop payload by ~200 MiB per architecture (~420 MiB on the Windows universal
-`.msixbundle`) and keeps the macOS update ZIP below Squirrel.Mac's pre-Electron
-44.7 1 GiB limit (v0.22.0 ships Electron 40).
+The `tools` store ships a user install's pinned PM tools, except:
+
+- **Local AI engines (`llamacpp-*`):** desktop bundles on macOS, Windows, and
+  Linux leave out all five optional llama.cpp engine packages (`cpu`, `cuda`,
+  `hip`, `metal`, `vulkan`) so installers do not pack unused GPU backends
+  (~1.04 GiB on Windows x64, ~498 MiB on Windows ARM64, ~996 MiB on Linux x64,
+  ~799 MiB on Linux ARM64). Local Models downloads only the host's matching
+  engine into the writable store on demand, matching CLI/source installs.
+- **Chromium on macOS and Linux:** those desktop bundles leave it out so the
+  browser tool installs it into the writable store on first use (~200 MiB per
+  architecture, keeping the macOS update ZIP below Squirrel.Mac's pre-Electron
+  44.7 1 GiB limit). Windows bundles keep Chromium: Smart App Control blocks an
+  unsigned executable unless Microsoft's cloud already trusts its exact hash,
+  which a new Chrome for Testing pin may not have yet. In the payload, the
+  bundle's signing pass (`batch-sign-binaries.mjs`) signs every `.exe` and
+  `.dll` with the app's certificate.
 
 Docker keeps its existing TUI product at `/opt/hermes/ui-tui` and web output
 at `/opt/hermes/hermes_cli/web_dist`. The assembler also plants its shared TUI
@@ -99434,6 +99479,8 @@ hermes dashboard
 
 This starts a local web server and opens `http://127.0.0.1:9119` in your browser. The dashboard runs entirely on your machine — no data leaves localhost.
 
+On a loopback address the dashboard's pages never carry its session token, so another account on the machine (or a sandbox that can reach this port) cannot read it from `http://127.0.0.1:9119`. `hermes dashboard` instead prints a one-use link (valid for 60 seconds) and opens it in your browser; on macOS, the BSDs and WSL it opens the link through a page only you can read, or you open the printed link yourself. The link is printed only to a terminal: when the output goes to a log or a pipe (a service manager), the dashboard prints only a reminder to run `hermes dashboard` in a terminal. The link signs that browser tab in, and reloading the tab keeps working. A tab opened by typing the address, or a tab left open across a dashboard restart, asks you to run `hermes dashboard` again: with a dashboard already running, that command prints a new link for it (valid for 30 seconds). Scripts that read the token from the page must provision it instead with `HERMES_DASHBOARD_SESSION_TOKEN`, and `hermes serve` no longer serves a token page at `/`.
+
 ### Options
 
 | Flag | Default | Description |
@@ -100511,7 +100558,7 @@ pnpm install
 pnpm run dev
 ```
 
-The Vite dev server at `http://localhost:5173` proxies `/api` requests, WebSockets included, to the FastAPI backend at `http://127.0.0.1:9119` (set `HERMES_DASHBOARD_URL` to use another backend). It reads the session token from the backend server-side. It forwards WebSocket upgrades with their `Host` and `Origin` unchanged, so the page's Origin names the host and port it dialled and the backend admits it as same-origin without trusting port `5173`. This holds when `HERMES_DASHBOARD_URL` points at a port forward to the backend (for example `http://127.0.0.1:8000` through `ssh -L 8000:localhost:9119`). Vite's own CORS is turned off, so other local pages cannot read the token from the dev server either.
+The Vite dev server at `http://localhost:5173` proxies `/api` requests, WebSockets included, to the FastAPI backend at `http://127.0.0.1:9119` (set `HERMES_DASHBOARD_URL` to use another backend). It serves no session token in any page. Start the backend and `pnpm run dev` with the same `HERMES_DASHBOARD_SESSION_TOKEN`; the dev server prints a one-use sign-in link (valid for 60 seconds) to its terminal, which signs one tab in through its sessionStorage. It forwards WebSocket upgrades with their `Host` and `Origin` unchanged, so the page's Origin names the host and port it dialled and the backend admits it as same-origin without trusting port `5173`. This holds when `HERMES_DASHBOARD_URL` points at a port forward to the backend (for example `http://127.0.0.1:8000` through `ssh -L 8000:localhost:9119`). Vite's own CORS is turned off, so other local pages cannot read the dev server's responses either.
 
 The frontend is built with React 19, TypeScript, Tailwind CSS v4, and shadcn/ui-style components. Production builds output to `hermes_cli/web_dist/` which the FastAPI server serves as a static SPA.
 
@@ -101665,13 +101712,17 @@ The picker offers two credential choices:
 1. **xAI Grok OAuth (SuperGrok / Premium+)** — opens the browser to `accounts.x.ai` if you're not already logged in
 2. **xAI API key** — prompts for `XAI_API_KEY`
 
-Either choice satisfies the gating. You can pick whichever credentials you already have; the tool works identically with both. If both end up configured, OAuth is preferred at call time.
+Either choice satisfies the gating and saves `x_search.provider` (`xai-oauth` or `xai`). If `x_search.provider` is unset and both credentials exist, `XAI_API_KEY` is preferred at call time; selecting a source pins whichever credential you want preferred.
 
 ## Configuration
 
 ```yaml
 # ~/.hermes/config.yaml
 x_search:
+  # Optional credential source preference: "xai-oauth" (SuperGrok/Premium+ OAuth),
+  # "xai" (XAI_API_KEY), or null (auto: prefers XAI_API_KEY when both exist).
+  # provider: xai
+
   # xAI model used for the Responses call.
   # grok-4.5 is the recommended default; any Grok model
   # with x_search tool access works.
@@ -101927,9 +101978,13 @@ after a model is downloaded.
 
 Local Models is on by default in the desktop app on macOS, Windows, and Linux
 (x64 and arm64), on every release channel. On other platforms, launch the app
-with `--local` to show it. A runtime can already be bundled; its absence
-triggers the managed-tool install path, not an arbitrary latest llama.cpp
-download.
+with `--local` to show it. Desktop bundles leave llama.cpp out of the base
+installer (matching source installs) so users do not download unused GPU
+backends up front; installing from **Settings → Providers → Local Models** or
+Quickstart fetches only the pinned build for your hardware into PM's writable
+tools store, not an arbitrary latest llama.cpp download. On Windows 11 with
+Smart App Control enforced, upstream unsigned llama.cpp downloads can be
+blocked until signed Windows runtime archives are hosted.
 
 Use **Pause** and **Resume** on engine installs, engine updates, catalog models,
 Hugging Face downloads, and quickstart. Paused jobs remain visible when you
@@ -102147,7 +102202,8 @@ rather than locking the whole config. The two are independent and can coexist.
 
 ## Where it lives
 
-Managed scope is read from a system-level directory, default `/etc/hermes`:
+Managed scope is read from a system-level directory, default `/etc/hermes` on
+Linux and macOS (native Windows has no default; see below):
 
 ```text
 /etc/hermes/
@@ -102190,6 +102246,23 @@ on macOS.
 export HERMES_MANAGED_DIR=/opt/org/hermes-policy
 ```
 
+On native Windows, Hermes does not probe a default directory. There `/etc/hermes`
+is rooted but has no drive, so it would resolve to `\etc\hermes` on the current
+drive (for example `C:\etc\hermes`), a folder that a standard account can
+ordinarily create under the usual root-folder permissions. Set
+`HERMES_MANAGED_DIR` to an absolute path in the environment of the
+administrator-controlled launcher or service that starts Hermes, pointing at a
+folder where only administrators can create, change or replace the folder, its
+files and its parent folders. Check that folder's permissions instead of relying
+on inherited defaults: on a typical install, folders created under
+`C:\ProgramData` inherit an entry that lets standard users add files.
+A deployment that relied on `C:\etc\hermes` being read implicitly should move its
+files to such a folder, or restrict the existing folder's permissions first, and
+then set the variable; an explicit `HERMES_MANAGED_DIR` is read as before,
+whichever folder it names. A machine-wide environment variable alone does not
+pin the value for interactive sessions, because a per-user variable of the same
+name takes precedence when Windows builds that user's environment.
+
 **Warning**
 A user who can set `HERMES_MANAGED_DIR` can repoint managed scope at a directory
 they control, defeating it. In a real deployment this variable should be fixed
@@ -102203,7 +102276,7 @@ For the keys a managed layer specifies, the order is (highest wins):
 
 | Tier | config.yaml | .env |
 |---|---|---|
-| 1 | `/etc/hermes/config.yaml` (managed) | `/etc/hermes/.env` (managed) |
+| 1 | `<managed directory>/config.yaml` (managed) | `<managed directory>/.env` (managed) |
 | 2 | `~/.hermes/config.yaml` (user) | `~/.hermes/.env` (user) |
 | 3 | built-in defaults | pre-existing shell environment |
 
@@ -102375,7 +102448,7 @@ With the platform enabled, Hermes serves:
 - **SSE streaming** for `SendStreamingMessage`, with spec-correct JSON-RPC-enveloped frames.
 - **Push notifications** (webhooks) for long-running tasks, HMAC-SHA256 signed.
 
-Inbound tasks are injected into a **live gateway session** — the same agent, memory, and tools that serve your other channels — and the final reply is returned to the caller as the task result. Conversations are keyed by the A2A `contextId`, so a peer can hold a multi-turn exchange.
+Inbound tasks are injected into a **live gateway session** — the same agent, memory, and tools that serve your other channels — and the final reply is returned to the caller as the task result. Conversations are keyed by the A2A `contextId`, so a peer can hold a multi-turn exchange. A caller-supplied `contextId` may contain only ASCII letters, digits, `-` and `_` (UUIDs and the ids this server hands out qualify); any other is rejected.
 
 Interoperability is verified against the official Python `a2a-sdk` (card resolution, `SendMessage`, streaming).
 
@@ -102412,8 +102485,9 @@ to bypass the ownership check.
 
 Secure by default; every widening step is explicit:
 
-- **No token ⇒ localhost only.** The server binds `127.0.0.1`. Remote exposure requires a bearer token **and** an explicit `A2A_HOST`. Without a token it also refuses browser-originated POSTs (an `Origin` header, a cross-site `Sec-Fetch-Site`, or a non-JSON `Content-Type`), so a web page open on the same machine cannot send it tasks. Local agents and SDKs that POST JSON are unaffected.
-- **Per-peer tokens** — `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each peer its own credential; the authenticated name drives rate limiting, trust, and audit.
+- **No token ⇒ localhost only.** The server binds `127.0.0.1`. Remote exposure requires a bearer token **and** an explicit `A2A_HOST`. Without a token it also refuses browser-originated POSTs (an `Origin` header, a cross-site `Sec-Fetch-Site`, or a non-JSON `Content-Type`), so a web page open on the same machine cannot send it tasks. Local agents and SDKs that POST JSON are unaffected, as long as on Linux they run as the gateway's OS user or root (see the next item); otherwise configure a token.
+- **No token ⇒ your OS user only (Linux).** Every account on the machine can reach `127.0.0.1`, so without a token the server on Linux accepts only connections owned by the OS user running the gateway (or root), and refuses one whose owner it cannot look up. A local reverse proxy that runs under its own account (distribution `nginx`, `caddy`) is refused too: configure `A2A_BEARER_TOKEN` or `A2A_PEER_TOKENS`. macOS and Windows offer no unprivileged way to see who owns a local connection, so there the server still accepts every local caller; on a machine other people log into, configure a token.
+- **Per-peer tokens** — `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each peer its own credential; the authenticated name drives rate limiting, trust, and audit, and owns its tasks and conversations: another peer gets "task not found" from `GetTask`/`CancelTask`/`SubscribeToTask`, sees none of them in `ListTasks`, and a message naming that peer's `contextId` is rejected. Callers on the shared `A2A_BEARER_TOKEN` (or localhost-only mode) share one pool. Conversations logged before ownership was recorded, or while no named peers were configured, have no owner: once named tokens are configured, the first caller to send to one claims it, a shared-token caller included.
 - **Prompt-injection filtering** — inbound text is filtered and framed as untrusted peer input. Remote peers cannot invoke operator slash commands.
 - **Outbound redaction** — credential-shaped strings (API keys, JWTs, tokens) are scrubbed from replies.
 - **Audit log** — every exchange appends to `~/.hermes/a2a_audit.jsonl`.
@@ -102462,6 +102536,7 @@ curl -X POST http://your-host:9900/ \
 - **`401 Unauthorized`** — token mismatch; check `A2A_PEER_TOKENS`/`A2A_BEARER_TOKEN` on the server and the peer's `auth:` block. Every `A2A_PEER_TOKENS` entry must be `name:token`: a bare token is ignored, and a value with no `name:token` pair refuses every caller unless `A2A_BEARER_TOKEN` is also set (the gateway log has an ERROR saying which).
 - **Server won't bind non-localhost** — by design: set a bearer token first, then `A2A_HOST=0.0.0.0`.
 - **`403` "Host must be a loopback name…" with no token** — without a token the server answers only requests addressed to a loopback name (`localhost`, `127.x.x.x`, `[::1]`) or the `A2A_PUBLIC_URL` host, so a web page on another hostname that resolves to your machine cannot read the card or the served-agent list. Call it by one of those names, set `A2A_PUBLIC_URL` to the name a local proxy forwards, or configure a token.
+- **`403` "caller runs as another OS user" with no token** — on Linux the connection came from an account other than the gateway's (another user, or a reverse proxy running as its own user), or its owner could not be determined (for example `/proc/net/tcp` is unreadable in a sandbox). Configure `A2A_BEARER_TOKEN` or `A2A_PEER_TOKENS` and have the caller send it.
 - **`403` "Content-Type must be application/json" with no token** — the POST had a missing or non-JSON `Content-Type` (plain `curl -d` sends a form type); add `-H 'Content-Type: application/json'`.
 - **`403` "browser-originated" or "cross-site request refused" with no token** — the request carried an `Origin` header or a cross-site `Sec-Fetch-Site`, which only browsers send. Call it from a local script or SDK, or configure a token.
 - **Replies time out on long tasks** — raise `A2A_REPLY_TIMEOUT` (the orphan sweep follows it, so a late reply is stored, not discarded), or have the caller register a push-notification config and poll `GetTask`.
@@ -104714,6 +104789,7 @@ Restart the gateway after changing it; an open relay socket is not torn down.
 | `GATEWAY_RELAY_SECRET` | env | Per-gateway secret authenticating the WebSocket upgrade (written by `enroll`). |
 | `GATEWAY_RELAY_DELIVERY_KEY` | env | Per-tenant delivery key (written by `enroll`; retained for forward-compat). |
 | `GATEWAY_RELAY_WAKE_URL` / `gateway.relay_wake_url` | env / `config.yaml` | Optional wake-poke target for idle/suspended gateways. |
+| `GATEWAY_RELAY_DISPLAY_NAME` / `gateway.relay_display_name` | env / `config.yaml` | Name the connector shows for this gateway. Defaults to the skin's agent name. |
 | `GATEWAY_RELAY_PLATFORMS` | env | Comma-separated list of platforms this gateway fronts over one connection (e.g. `discord,telegram`). Usually stamped by the deployment/orchestrator. |
 | `GATEWAY_RELAY_BOT_IDS` | env | JSON map of per-platform bot identities, e.g. `{"discord": {"botId": "…"}}`. Paired with `GATEWAY_RELAY_PLATFORMS`. |
 | `gateway.idp.token_url` | `config.yaml` | When set, enrollment/provisioning authenticates against your own IdP instead of Nous Portal: OAuth2 client-credentials when `gateway.idp.client_id`/`client_secret` are also set; otherwise an ambient token endpoint (plain GET returning the token, raw or `{"access_token": …}`). |
@@ -109089,7 +109165,7 @@ Resolve credentials by running your own helper command at startup — any secret
 ## How it works
 
 1. You configure a helper command in `config.yaml` (never in `.env` — the command is configuration, `.env` holds values).
-2. At startup, after `.env` loads, Hermes runs the helper ONCE via `/bin/sh -c` and parses its stdout as a dotenv blob.
+2. At startup, after `.env` loads, Hermes runs the helper ONCE via `/bin/sh -c` and reads its stdout with the same tokenizer as `.env`: `export` prefixes, `KEY = value`, quoted and multi-line values, and `#` comments read as they do there. `${VAR}` references are not expanded. An unquoted value is cut at ` #` (an inline comment), so quote a value that contains one. Quoted values decode backslash escapes (`\\`, and in double quotes also `\n`, `\"` and the like).
 3. The parsed keys flow through the standard precedence ladder: `.env`/shell win unless `override_existing: true`; mapped sources beat this bulk source on contested vars; first claim wins.
 
 ```yaml
@@ -109156,7 +109232,7 @@ Hermes never authenticates on your behalf and never downloads `op`: it shells ou
 `op` supports two non-interactive-friendly modes; Hermes works with either:
 
 - **Service accounts** (recommended for servers/CI): create a service account in 1Password, grant it read access to the relevant vault, and export its token as `OP_SERVICE_ACCOUNT_TOKEN` in `~/.hermes/.env`. The token is the credential — treat it like any other bearer token.
-- **Desktop / interactive sessions** (laptops): run `op signin` (or enable CLI integration in the 1Password app). Hermes passes your `OP_SESSION_*` variables through to the `op` child process. The 1Password cache key includes those session variables, so signing into a different account never serves a value cached under the previous identity.
+- **Desktop / interactive sessions** (laptops): run `op signin` (or enable CLI integration in the 1Password app). Hermes passes your `OP_SESSION_*` variables through to the `op` child process; commands the model runs (terminal, `execute_code`, MCP servers) do not inherit them. The 1Password cache key includes those session variables, so signing into a different account never serves a value cached under the previous identity.
 
 ## Bootstrap token
 
@@ -110019,6 +110095,14 @@ Idempotent. No-op on non-Windows.
 
 **Opt out:** `HERMES_DISABLE_WINDOWS_UTF8=1` in the environment falls back to the legacy cp1252 stdio path. Useful for bisecting an encoding bug; unlikely to be the right setting in normal operation.
 
+## No implicit current-folder search for bare program names
+
+Windows looks for a bare program name (`git`, `rg`, `node`, `powershell`) in the **parent process's current directory before `PATH`** — both `CreateProcess` and `cmd.exe` do. Hermes's working directory is the repository it is working in, so a `git.exe` committed to that repo's root would run as you on the next `git status`.
+
+Hermes's entry points (the CLI, gateway, TUI and desktop backend) import `hermes_bootstrap` first, which defines `NoDefaultCurrentDirectoryInExePath` in the process environment; the standalone update check sets the same variable (the OS checks only that the variable exists, not its value). That removes only the **implicit** current-directory lookup: an explicit path (`.\tools\foo.exe`) and a relative entry you put on `PATH` yourself (`.`) still work. On Python 3.11, in processes started through those entry points, `shutil.which()` skips the implicit entry for a bare program name looked up as an executable, as Python 3.12+ does when the variable is set; the standalone update check sets only the variable.
+
+Child processes inherit the variable, including MCP stdio servers. bash (Hermes's terminal tool) never searched the current folder for its own lookups, so nothing changes there. Inside `cmd.exe` children, including npm/npx lifecycle scripts, a program in the current folder must be called as `.\foo`, not `foo`, if its folder is not already on `PATH`; the tools npm puts in `node_modules\.bin` are on `PATH` and keep working.
+
 ## The editor (`Ctrl-X Ctrl-E`, `/edit`)
 
 Pre-#21561, pressing `Ctrl-X Ctrl-E` or typing `/edit` silently did nothing on Windows. prompt_toolkit has a hardcoded POSIX-absolute fallback list (`/usr/bin/nano`, `/usr/bin/pico`, `/usr/bin/vi`, …) that never resolves on Windows — even with full Git for Windows installed.
@@ -110150,12 +110234,13 @@ Windows package removal instead of deleting that root to repair an app.
 ## Browser tool
 
 The browser tool (`browser_exec`) is part of Hermes's Python environment, and
-the self-contained MSIX ships its driver (`browser-harness`) in its payload.
-For local browsing, Hermes launches the pinned Chromium that PM installs on
-first browser use into `%LOCALAPPDATA%\hermes\tools` (gated by
-`security.allow_lazy_installs`, or pre-install with `hermes pm install chromium`);
-set `browser.executable_path` to use another Chromium-family binary. Cloud
-browsers are selected in `hermes tools`.
+the self-contained MSIX ships its driver (`browser-harness`) and the pinned
+Chromium in its payload. The MSIX signs that Chromium with the app's
+certificate, so Smart App Control allows it. Without the MSIX, Hermes launches
+the pinned Chromium that PM installs (`hermes pm install chromium`). That build
+is unsigned, and Smart App Control can block it. Set `browser.executable_path`
+to use another Chromium-family binary. Cloud browsers are selected in
+`hermes tools`.
 
 On Windows ARM64, the pinned Chromium is the x64 build and runs under
 Windows' x64 emulation. This differs from the native ARM64 Python runtime.
