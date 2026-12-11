@@ -1776,6 +1776,8 @@ When `container.enable = true` and `addToSystemPackages = true`, **every** `herm
 - For developers working on the hermes codebase, set `HERMES_DEV=1` in the shell that runs `hermes` (a `HERMES_DEV` line in `$HERMES_HOME/.env` is ignored for routing) to bypass container routing and run the local checkout directly
 - The host CLI only routes through `docker` or `podman`, found on the `PATH` it was started with; a `.container-mode` file naming anything else stops the command with an error
 
+The module also writes a root-owned copy of the routing file to `/etc/hermes/container-mode`, a regular `root:root` `0644` file outside anything the container mounts. Its `hermes_home=` line names the service's Hermes home (`<stateDir>/.hermes`). The copy in `$HERMES_HOME/.container-mode` sits in the state directory, which the container can write. For a command whose Hermes home is that home, a profile under its `profiles/`, or a link to it (such as the `container.hostUsers` `~/.hermes`), the host CLI reads only the `/etc` copy: a home copy that is missing or edited does not change where commands go, and neither do `HOME` or `HERMES_DATA_DIR_SUFFIX` lines in that home's `.env`, also when a launch `HERMES_HOME` is spelled with `~` or `$HOME`. A link left at `<stateDir>/.hermes` itself does not bring the home it points to, or that home's profiles, into the `/etc` copy's scope. On the `/etc` route, the CLI forwards an explicit selection as `--profile <id>`. For a named profile selected through `HERMES_HOME` or the active profile setting, it passes `-e HERMES_HOME=/data/.hermes/profiles/<id>` to the container runtime. Profile IDs are validated against `PROFILE_ID_RE`; no host path is forwarded. Any other Hermes home is routed by its own `.container-mode` as before. `HERMES_DEV=1` at launch still bypasses routing. If the `/etc` copy is a link, is not owned by root, is writable by anyone but root, or has no absolute `hermes_home=`, the CLI stops with an error and does not fall back to the home copy or run natively. Don't bind-mount `/etc/hermes` into the container through `container.extraVolumes`.
+
 Set `container.hostUsers` to create a `~/.hermes` symlink to the service state directory, so the host CLI and the container share sessions, config, and memories:
 
 ```nix
@@ -3113,6 +3115,13 @@ exits with code `3`. Your accepted input stays queued. Resume the printed sessio
 interactively, inspect the unknown turn, and use `/discard <admission_id>` to
 acknowledge it before continuing. Do not resend the queued input.
 
+A one-shot run (`hermes chat -q` without a terminal, `-Q`, `hermes -z`) that has to start the gateway
+itself starts a sessions-only one, like the dashboard does: it runs your query but does not connect the
+agent's messaging platforms or run scheduled jobs, and it exits on its own once idle. A gateway that is
+already running is used as it is, an installed gateway service is started as the full gateway, and
+starting the full gateway later (the service, `hermes gateway run`, Hermes Desktop, `hermes webapp`)
+replaces the sessions-only one.
+
 <img className="docs-terminal-figure" src="/docs/img/docs/cli-layout.svg" alt="Stylized preview of the Hermes CLI layout showing the banner, conversation area, and fixed input prompt." />
 <p className="docs-figure-caption">The Hermes CLI banner, conversation stream, and fixed input prompt rendered as a stable docs figure instead of fragile text art.</p>
 
@@ -3145,6 +3154,8 @@ Added multiply; pytest isn't installed here, so I ran the tests directly: 2 pass
 - The welcome banner is the same in both layouts.
 
 Set `display.cli_layout: classic` to keep the boxed reasoning and answer panels and the status bar above the input.
+
+In both layouts the answer's prose wraps between words at the window width, so a word is never cut in half at the edge. Code blocks, indented code, tables and links are printed whole, so copying them with the mouse gives the original line; copying a wrapped paragraph includes its line breaks, and `/copy` copies the answer as written. (With `display.final_response_markdown: render`, and for the classic layout's boxed answer when streaming is off, the markdown renderer wraps the answer itself and may split a long link.) Answers already on screen keep the wrapping they were printed with; if you make the window narrower, the terminal re-cuts those older rows. Set `display.answer_wrap: terminal` to print every answer line whole and let the terminal wrap it instead (whole-line mouse copy, but breaks can land inside a word).
 
 The welcome banner shows your model, terminal backend, working directory, available tools, and installed skills at a glance.
 
@@ -4801,6 +4812,8 @@ Security tradeoff:
 
 Use the opt-in only when you intentionally want the container to work on live host files.
 
+The mount is writable, so Hermes refuses to bind your home directory, a Hermes home (the active profile's, the one Hermes was launched with, and the root holding all profiles), any directory that contains one of them, or profile state inside a Hermes home such as `sessions/`, the kanban board databases or another profile under `profiles/`. Symlinks are resolved first. A few work trees Hermes starts sessions in stay mountable: kanban task workspaces, a profile's `workspace/` and a Docker sandbox's `workspace`. These are trusted by location, so a file you put there is mounted with them. The `hermes-agent` install checkout inside a Hermes home (the default install location) is refused too: the container could otherwise rewrite code the host runs; mount it through `docker_volumes` if you work on Hermes itself in the sandbox. Launching from `~` with this flag on logs a warning and the container keeps its own `/workspace`; start the session in a project directory instead. Directories inside your home, such as `~/projects/my-app`, are mounted as before. Before an existing container is reused, its mounts are checked: one that binds a refused directory, or whose mounts cannot be read, is not reused and is left in place (it may belong to another session sharing the container key), and Hermes tries the next candidate (running ones first, at most five) or starts a fresh container. Only binds this profile requests as a separate `-v <source>:<destination>` pair (from `docker_volumes`, or `-v` in `docker_extra_args`) count as its own request; the same bind written another way in `docker_extra_args` (`--volume`, `--volume=…`, `--mount`) is judged like any other, so use `docker_volumes` for a bind you want reuse to accept. Before removing a skipped container by hand (`docker rm -f <container>`), check which profile or session created it and that nothing is running in it.
+
 A host path in `terminal.cwd` (for example `C:\Users\me\project` on Windows, or a desktop/TUI session's workspace) never becomes the container's working directory: when it is the directory mounted at `/workspace`, file tools and terminal commands use `/workspace`; otherwise the container keeps its own working directory. If a file tool still cannot enter its working directory, the error names the invalid `terminal.cwd` for the active backend rather than the shell's raw `cd:` line.
 
 ### Persistent Shell
@@ -5607,6 +5620,10 @@ Select a task, pick a provider (OAuth flows open a browser; API-key providers pr
 The **Delegation** entry is special: it routes the model used by `delegate_task` subagents and persists to the top-level `delegation.*` section (`delegation.provider` / `delegation.model`) rather than `auxiliary.*`, because subagents are full child agents, not side-LLM calls. Its `auto` means "inherit the parent agent's provider, model, and credentials."
 
 The **Voice chat** entry picks the model that answers spoken voice-mode turns (tools included); typed turns stay on the main model. See [Voice chat model](https://hermesagent.com/docs/user-guide/features/voice-mode#voice-chat-model).
+
+With `auxiliary.voice_chat` unset or empty, voice turns inherit the **live session's model and thinking settings**, including session-scoped `/model` and `/reasoning` choices. With `provider: auto` or `main`, an empty model also follows the live session. If you route voice to a separate model but leave its `reasoning_effort` unset or empty, it still inherits the live session's thinking settings, not a freshly loaded disk default.
+
+Set `auxiliary.voice_chat.reasoning_effort: low` or `none` only as an explicit latency/cost opt-in. On Anthropic, changing thinking settings between typed and voice turns can split the message cache and require the conversation prefix to be written again. Existing saved `reasoning_effort: none` values remain explicit overrides; they are **not migrated** to inheritance. Remove the saved value or set it to `""` to inherit.
 
 If you do not want Hermes to auto-generate titles after the first exchange, set
 `auxiliary.title_generation.enabled: false`. Manual titles still work through
@@ -7563,7 +7580,7 @@ Every auxiliary task defaults to `auto` — meaning Hermes tries your main model
 | **Approval** | For `approval_mode: smart` — a fast/cheap model (haiku, flash, gpt-5-mini) decides whether to auto-approve low-risk commands. Expensive models here are waste. |
 | **Review** | The `/review` reviewer subagent. `auto` uses the main model; pin a different (often stronger) model for reviews. See [Review model](https://hermesagent.com/docs/user-guide/features/delegation#review-model). |
 | **MCP** | MCP tool routing. Usually fine at `auto`. |
-| **Voice Chat** | Spoken voice-chat replies. Point it at a faster model than your main one; reasoning is off on voice turns by default, and GPT-Live voice chat ignores this slot. See [Voice chat model](https://hermesagent.com/docs/user-guide/features/voice-mode#voice-chat-model). |
+| **Voice Chat** | Spoken voice-chat replies. Unset model and effort follow the live session; optionally select a faster model or explicit effort. GPT-Live voice chat ignores this slot. See [Voice chat model](https://hermesagent.com/docs/user-guide/features/voice-mode#voice-chat-model). |
 | **Triage Specifier** | Routes the Kanban triage specifier (`hermes kanban specify`) that expands a rough one-liner into a concrete spec. A cheap, capable model works well. |
 | **Kanban Decomposer** | Routes Kanban task decomposition — splits a triage task into a graph of child tasks for specialist agents. |
 | **Profile Describer** | Routes agent-description generation (`hermes profile describe --auto` / the dashboard auto-generate button). Short, cheap call. |
@@ -10772,6 +10789,12 @@ docker exec -e HERMES_DOCKER_EXEC_AS_ROOT=1 hermes <cmd>
 
 The shim accepts `1` / `true` / `yes` (case-insensitive). Anything else — including typos like `=0` — falls through to the drop, so silent opt-outs aren't possible. If `s6-setuidgid` isn't available (custom builds that stripped s6-overlay), the shim refuses to run as root and exits 126 instead, surfacing the broken privilege model loudly rather than regressing to the historical footgun where `docker exec hermes login` would write `auth.json` as `root:root` and break the supervised gateway's auth on every chat platform message.
 
+### `PATH` for root and for the `hermes` user
+
+Root contexts resolve commands from root-owned directories only. The image `PATH` (`/opt/hermes/bin`, `/opt/hermes/.venv/bin`, then the system dirs) is what PID 1, the cont-init and service scripts, and root `docker exec` see, and the root-run scripts additionally pin their own `PATH` to the system directories. The `hermes` user's `~/.local/bin` (`/opt/data/.local/bin`: profile aliases from `hermes profile create`, `pip --user`, `uv tool`) sits on the writable data volume, so only processes that already run as `hermes` get it, in its usual place right after `/opt/hermes/.venv/bin` (ahead of the system dirs, so tools installed there still win for the `hermes` user): the container's CMD after the privilege drop, the dashboard, supervised gateways, `docker exec <c> hermes …` (via the shim), and non-root login shells.
+
+A direct, non-login `docker exec` therefore does not find tools installed there by bare name, whether it runs as root or with `--user hermes`: the image `PATH` it gets does not list `~/.local/bin`. Use a login shell as the `hermes` user (`docker exec -it -u hermes hermes bash -l`, then `work chat`, or `docker exec -u hermes hermes bash -lc 'work chat'`), the profile flag (`docker exec hermes hermes -p work chat`), or the tool's absolute path under `/opt/data/.local/bin` as the `hermes` user (`docker exec -u hermes hermes /opt/data/.local/bin/<tool>`).
+
 ### Per-agent gateway supervision
 
 Each agent created with `hermes profile create <name>` automatically gets an s6-supervised gateway service registered at `/run/hermes-service/gateway-<name>/`, with state-persistent auto-restart across container restarts. See [Multi-agent support](#multi-profile-support) above for the user-facing workflow and the lifecycle commands.
@@ -12936,10 +12959,17 @@ spending a model call on every unchanged check. New output, the process exiting,
 action on that process resets the count.
 
 This applies where a completion can reach the agent: the interactive CLI (including interactive
-`hermes chat -q`), the TUI and desktop app, and messaging chats. Non-interactive `hermes chat -q`,
-one-shot `hermes -z`, cron jobs, Kanban workers, stateless API requests and delegated subagents keep the
-previous behaviour because they cannot receive a later completion, as does any agent with
-`display.background_process_notifications: off` (completions never start an agent turn there). Checking
+`hermes chat -q`), the TUI and desktop app, messaging chats, and one-shot runs (non-interactive
+`hermes chat -q`, `hermes -z`). A one-shot run delivers the completion itself: when the model gives its
+final answer while a `notify_on_complete` process it started is still running, the turn waits for that
+process (bounded by `terminal.oneshot_completion_wait_seconds` and `--run-budget`), hands the model the
+exit code and output, and continues, so the result is never lost when the run exits. That allowance is
+one deadline for the turn, not a fresh wait each time the model ends its answer again, and a one-shot
+run sends no `heartbeat_seconds` updates. Cron jobs, Kanban
+workers, stateless API requests and delegated subagents keep the previous behaviour because they cannot
+receive a later completion, as does any agent with
+`display.background_process_notifications: off` (completions never start an agent turn there); there a
+second unchanged `poll` gets a note pointing at a blocking `wait` instead. Checking
 a process whose completion goes to someone else (another session's process, or a subagent's process
 that was not handed off) also stays plain polling. Admin-managed settings and `${VAR}` values count.
 To keep plain polling everywhere, set:
@@ -21033,6 +21063,12 @@ matters.
   board (sends `project_id: ""`) without touching the project directory,
   and `No binding` in Settings does the same on save. The selector only
   appears when at least one Project exists.
+  In the desktop app the selector lists **every agent's** Projects,
+  grouped under each agent (Projects belong to one agent; boards are
+  shared by all of them). The board records the owning agent
+  (`project_profile`), so a task added while any agent is active still
+  resolves the Project, and its repo, in that agent. Boards bound before
+  the owner was recorded keep resolving in the agent that adds the task.
 - **Archive** — only shown on non-`default` boards. Confirms, then moves
   the board dir to `boards/_archived/`.
 
@@ -26180,10 +26216,10 @@ auxiliary:
   voice_chat:
     provider: openrouter          # "auto" = the session's model (default)
     model: google/gemini-3-flash-preview   # empty with a provider = that provider's fast model
-    reasoning_effort: none        # default: reasoning off on voice turns (see below)
+    reasoning_effort: ""          # default: inherit the live session's thinking
 ```
 
-Reasoning is off on voice turns by default, also when the slot is left on `auto` and the session's model answers. A model that cannot switch reasoning off (gpt-6-astra, mandatory-thinking Claude, routes whose catalog marks it mandatory) gets its lowest accepted level instead, and a route that rejects the disable at runtime is remembered for the next voice turn. Set any level, or `""` to use the session's effort.
+An unset or empty voice effort inherits the live session's thinking, even when a separate voice model is selected. Set `low` or `none` only to opt into a different effort: changing thinking settings can split Anthropic's message cache between voice and typed turns. An explicitly disabled route that cannot switch reasoning off gets its lowest accepted level instead, and a route that rejects the disable at runtime is remembered for the next voice turn. Existing saved `none` values remain explicit; remove the value or set `""` to inherit.
 
 It applies to every chained voice turn: CLI and TUI voice mode, the Desktop voice conversation, and voice notes on messaging platforms. The voice turn has the full toolset; only the model answering it changes. The next typed message goes back to the session's model, and so do memory and skill reviews after the turn. Usage is recorded under the `voice_chat` task, so the session keeps the model you picked as its own.
 
@@ -28900,6 +28936,46 @@ hermes gateway stop         # Stop the default service
 hermes gateway status       # Check default service status
 hermes gateway status --system         # Linux only: inspect the system service explicitly
 ```
+
+When the system service runs as another account than the one running the command (for example
+`sudo hermes gateway status --system` for a service that runs as you), status skips the checks
+that read that account's profile configs (duplicate credentials, other profiles' gateways,
+standalone profiles); run `hermes gateway status` as that account for them. Installing such a
+unit, or `uninstall --decline`, does not record `gateway.service_install_choice` in that
+account's config either.
+
+The command also skips these writes into that account's tree, with a note for each:
+`stop` writes no planned-stop marker: the `ExecStop=` hook of units installed by current Hermes
+writes it as the service's account (`hermes gateway install --system --force`, run with that unit's
+`HERMES_HOME` as the note prints it, adds the hook to an older unit). `restart --all` writes no restart marker, so that gateway comes back without its online
+notice to home channels; there is no manual equivalent. A stale `gateway.pid` there is left for the
+gateway to replace when it starts; when systemd names the account, the note shows the
+`sudo -u <user> -- rm -- <file>` command to remove it sooner. A `--system` install does not
+publish the launcher into a checkout that account can change: one where any directory or link the
+path to `<checkout>/.hermes/bin` passes through (followed as the kernel follows it, `..` included)
+is the account's, or is a directory it can write. Sticky-bit protection applies to existing entries
+during traversal, not to the directory where the launcher files or missing directories would be
+created. The note names
+the command that publishes it as that account,
+`sudo -u <user> -- <python> -I <checkout>/hermes_cli/_launchers.py <checkout>/.hermes/bin`, and the
+install stops when no launcher is there yet. A checkout only root controls is published into the
+real directories that were checked, and stays root's. A directory it creates there is made
+`0700` and then opened to `0755` through its own descriptor, whatever the umask; an existing one the
+service account cannot enter stops the install with the `chmod` for the account's class. This is a check, not a confinement: it and the
+publication are separate steps, so a change made between them is not seen. If stopping such a unit fails or times out, `stop`,
+`stop --all` and `restart --all` exit with an error and leave the gateway to systemd; there is no
+safe manual stop from the command. Whose home it is comes from `systemctl show` (`User=`, with
+drop-ins; empty means root), asked once per unit per command. When systemd gives no complete answer, or the unit uses
+`DynamicUser=`, all of this, including the config checks above, applies to any service home other
+than your own. A home whose link points elsewhere than when it was first checked is no longer
+confirmed to be yours, and stays so for the rest of the command.
+
+An installed system unit without `User=` is compared and refreshed as root's only when its
+`[Service]` section holds nothing but keys Hermes writes, with `PrivateUsers=` and `DynamicUser=`
+absent or set to `0`, `no`, `false` or `off` (any case). Another key (`ProtectSystem=`, ...), any other
+`PrivateUsers=` or `DynamicUser=` value, or a `User=` line Hermes cannot read leaves the
+unit untouched: `install --system` exits 1. Use the printed repair instructions: the forced reinstall
+needs the intended account and, for a non-default unit, the same service home.
 
 ### Stack dump on demand (`SIGUSR2`)
 
@@ -32835,16 +32911,42 @@ with `!approve` / `!deny` — the form that works inside threads.
 
 ### Slash replies are ephemeral
 
-Replies to a native slash command (e.g. `/status`, `/help`) are delivered
-**ephemerally** — "Only visible to you" — so command output never spams the
-channel. The "Running /cmd…" placeholder is replaced with the real reply; long
-replies are chunked into follow-up ephemeral messages. Slack caps the reply
-flow at 5 posts, so extremely long output is closed with an explicit
-truncation notice rather than silently dropped. If the primary ephemeral path
-fails, Hermes retries via a second ephemeral API path — a slash reply is never
-posted publicly to the channel as a fallback. (Commands typed as regular
-messages — `!cmd` in threads, `@Hermes /cmd` — reply as normal visible
-messages instead.)
+Live text replies to a native slash command (e.g. `/status`, `/help`) are
+delivered **ephemerally** — "Only visible to you" — so command output never
+spams the channel. The "Running /cmd…" placeholder is replaced with the real
+reply; long replies are chunked into follow-up ephemeral messages. Slack allows
+5 posts per command's response URL: a reply that does not fit in the posts left
+is closed with an explicit truncation notice rather than silently dropped, and
+replies after those posts go through `chat.postEphemeral`. If the response URL
+fails, Hermes sends the reply through `chat.postEphemeral` — a slash reply is
+never posted publicly to the channel as a fallback. In a channel this covers
+the replies Hermes delivers while the command runs, such as `/plan`'s
+acknowledgement and its answer, also when the answer is slow or other commands
+overlap, and a command that arrives while the gateway starts up and waits in
+memory until it is ready. Each command that waits in the session queue behind
+other turns uses its own private lane while the gateway runs, for the text its
+turn sends and for its answer, also when the queue runs it before the command's
+own handler resumes. A queued command the queue picks up before its lane data
+is recorded, in the brief moment right after it is queued, answers in the
+channel instead. A `/steer` that
+runs as its own queued turn answers privately to its sender; text steered into
+a turn that is already running is answered in that turn's lane, or in the
+channel when it runs after that turn as a turn of its own. When a gateway
+restart interrupts a channel slash command, also one the session queue is
+running in its private lane, the gateway's restart recovery does not resume it
+or redeliver its reply; run it again. A message that runs right after such a
+command in the same turn is not recovered after an unclean restart either;
+resend it. If the gateway cannot clear an earlier turn's restart record, a
+channel slash command that starts its own turn is not started and you are
+asked to resend it.
+Not covered, and they may post in the channel: a command still waiting in the
+session queue when the gateway restarted, a reply the session queue replays
+after a restart, a command Hermes runs again after the conversation ran out of
+room and could not be compressed, and files, streamed replies and interactive
+prompts the command sends. In a DM, which is already private, only a first
+reply within two minutes replaces the placeholder. (Commands typed as regular
+messages — `!cmd` in threads, `@Hermes /cmd` — reply as normal visible messages
+instead.)
 
 ### Clarify prompts (one-tap buttons)
 
@@ -33995,7 +34097,7 @@ All of this works out of the box in bot (Baileys) mode; no configuration needed.
 
 ### Message Batching (Debounce)
 
-WhatsApp delivers each message individually, so a rapid burst (forwarded batches, paste-splits, multi-line text) would otherwise trigger a separate agent invocation per fragment — wasting tokens and producing several disjointed replies. The adapter buffers successive text messages from the same chat and dispatches them as one combined request after a short quiet period (default **0.3s**, extended to **1s** for very long fragments; capped at 2s / 4s). Tune via `config.yaml`:
+WhatsApp delivers each message individually, so a rapid burst (forwarded batches, paste-splits, multi-line text) would otherwise trigger a separate agent invocation per fragment — wasting tokens and producing several disjointed replies. The adapter buffers successive text messages from the same sender in the same chat and dispatches them as one combined request after a short quiet period (default **0.3s**, extended to **1s** for very long fragments; capped at 2s / 4s). Tune via `config.yaml`:
 
 ```yaml
 # ~/.hermes/config.yaml
@@ -36790,8 +36892,8 @@ hermes webhook subscribe antenna-matches \
 
 | Status | Meaning |
 |--------|---------|
-| `200 OK` | Delivered successfully. Body: `{"status": "delivered", "route": "...", "target": "...", "delivery_id": "..."}` |
-| `200 OK` (status=duplicate) | Duplicate `X-GitHub-Delivery` ID within the idempotency TTL (1 hour). Not re-delivered. |
+| `200 OK` | Delivered successfully. Body: `{"status": "delivered", "route": "...", "target": "...", "delivery_id": "..."}`. `delivery_id` is an opaque identity, not necessarily the provider's id header (see [Idempotency](#idempotency)). |
+| `200 OK` (status=duplicate) | The same delivery (see [Idempotency](#idempotency)) within the idempotency TTL (1 hour). Not re-delivered. |
 | `400 Bad Request` | Malformed JSON body. |
 | `404 Not Found` | Unknown route name, or HMAC signature invalid or missing (same response, so route names can't be probed). |
 | `413 Payload Too Large` | Body exceeded `max_body_bytes`. |
@@ -36803,7 +36905,7 @@ hermes webhook subscribe antenna-matches \
 - `deliver_only: true` requires `deliver` to be a real target. `deliver: log` (or omitting `deliver`) is rejected at startup — the adapter refuses to start if it finds a misconfigured route.
 - The `skills` field is ignored in direct delivery mode (no agent runs, so there's nothing to inject skills into).
 - Template rendering uses the same `{dot.notation}` syntax as agent mode, including the `{__raw__}` token.
-- Idempotency uses the same `X-GitHub-Delivery` / `X-Request-ID` header — retries with the same ID return `status=duplicate` and do NOT re-deliver.
+- Idempotency works as in agent mode (see [Idempotency](#idempotency)) — a retry of the same delivery returns `status=duplicate` and does NOT re-deliver.
 
 ---
 
@@ -36897,7 +36999,7 @@ hermes webhook test github-issues
 hermes webhook test github-issues --payload '{"issue": {"number": 42, "title": "Test"}}'
 ```
 
-`test` signs the way the route's `signature` pin expects: `X-Hub-Signature-256` for `github`, `X-Gitlab-Token` for `gitlab`, `Linear-Signature` for `linear`, and `X-Webhook-Signature-V2` + `X-Webhook-Timestamp` for `generic` or unpinned routes.
+`test` signs the way the route's `signature` pin expects: `X-Hub-Signature-256` for `github`, `X-Gitlab-Token` for `gitlab`, `Linear-Signature` for `linear`, and `X-Webhook-Signature-V2` + `X-Webhook-Timestamp` for `generic` or unpinned routes. Without `--payload`, each run sends a body with a fresh random `id`, so repeated runs and re-tests after editing the route are new deliveries; a `--payload` body is sent as given (see [Idempotency](#idempotency)). Repeating the same `--payload` is the same delivery on a `github`, `gitlab` or `linear` route (and on a `generic` route within the same second), so it returns `duplicate`, or `503` once the route has been edited; change a field in the body, such as an `id`, to send a new delivery.
 
 ### How dynamic subscriptions work
 
@@ -36968,13 +37070,13 @@ The adapter validates incoming webhook signatures using the appropriate method f
 - **GitLab**: `X-Gitlab-Token` header — plain secret string match
 - **Standard Webhooks**: `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers — signed content is `{id}.{timestamp}.{raw_body}` with a `v1,<base64-hmac-sha256>` signature
 - **Generic (V2, recommended)**: `X-Webhook-Signature-V2` + `X-Webhook-Timestamp` headers — HMAC-SHA256 hex digest of `<timestamp>.<body>`. The timestamp (Unix seconds) must be within ±300 seconds of the server clock, which prevents captured requests from being replayed later.
-- **Generic (V1, rejected)**: `X-Webhook-Signature` signs only the body, so a captured request remains valid after the delivery-ID cache expires. V1-only requests receive the same `404` as an unknown route, including on loopback. Switch senders to the timestamp-bound V2 format above; the gateway logs migration instructions once per route.
+- **Generic (V1, rejected)**: `X-Webhook-Signature` signs only the body, so a captured request remains valid once its delivery identity is no longer remembered. V1-only requests receive the same `404` as an unknown route, including on loopback. Switch senders to the timestamp-bound V2 format above; the gateway logs migration instructions once per route.
 
 If a secret is configured but no recognized signature header is present, the request is rejected.
 
 ### Pin the signature scheme
 
-GitHub (`X-Hub-Signature-256`), Linear (`Linear-Signature`) and the rejected V1 header all carry the same value: HMAC-SHA256 of the body under the route secret, with no timestamp. On a route without `signature`, a captured V1 request can therefore still be replayed by moving its MAC into `Linear-Signature` (or `X-Hub-Signature-256` with a `sha256=` prefix) and sending a fresh delivery ID. Set `signature` on every route so it accepts only the scheme its sender uses:
+GitHub and Linear use the same body-only HMAC digest as generic V1. An unpinned route accepts the GitHub and Linear signature formats, but rejects the generic V1 header on its own. A repeated body is recognized as a duplicate while its delivery identity is remembered (see [Idempotency](#idempotency)). Set `signature` on every route so it accepts only the scheme its sender uses:
 
 ```yaml
 routes:
@@ -36988,7 +37090,7 @@ routes:
 
 An unknown value is a configuration error: a static route stops the adapter from starting, a dynamic subscription is skipped, and neither falls back to accepting every scheme.
 
-If a sender used body-only V1 (`X-Webhook-Signature`), **rotate that route's secret** when you move it to V2. Old captures stop validating under every header family only once the secret changes. GitHub and Linear signatures have no timestamp of their own, so a pinned `github`/`linear` route still relies on the 1-hour delivery-ID cache against replays of its own provider's requests.
+If a sender used body-only V1 (`X-Webhook-Signature`), **rotate that route's secret** when you move it to V2. Old captures stop validating under every header family only once the secret changes. GitHub and Linear signatures have no timestamp of their own, so a pinned `github`/`linear` route recognises a resent request from its own provider only while that body's delivery identity is remembered (see [Idempotency](#idempotency)).
 
 ### Secret is required
 
@@ -37016,7 +37118,11 @@ Requests exceeding the limit receive a `429 Too Many Requests` response.
 
 ### Idempotency
 
-Delivery IDs (from `X-GitHub-Delivery`, `svix-id`, `webhook-id`, `X-Request-ID`, or a random per-request ID) are cached for **1 hour**. Duplicate deliveries (e.g. webhook retries) are silently skipped with a `200` response, preventing duplicate agent runs.
+Each delivery is identified by what its signature covers, never by an id header the signature leaves out: the signed message id for Standard Webhooks / Svix (`webhook-id`, `svix-id`), a SHA-256 of `<timestamp>.<body>` for generic V2, and a SHA-256 of the body for GitHub, Linear and GitLab tokens (their id headers such as `X-GitHub-Delivery` are not signed). Identities are cached for **1 hour**, and agent-run routes also keep them in the admission ledger for as long as the session is kept; a repeat (e.g. a provider retry or redelivery) is skipped with a `200` `duplicate` response, preventing duplicate agent runs. On GitHub, Linear and GitLab routes, two events with byte-identical bodies therefore count as one delivery (their bodies normally carry unique ids or timestamps). An `INSECURE_NO_AUTH` route still uses `X-GitHub-Delivery`, `svix-id`, `webhook-id` or `X-Request-ID`, else a random per-request ID.
+
+A GitLab custom webhook template can render the same body for distinct events (for example only the event kind and project name), so on an `X-Gitlab-Token` route those events count as one delivery. Use a GitLab signing token instead (the delivery is then identified by its signed message id), or include a field that differs per event, such as a commit SHA or timestamp, in the template.
+
+A repeat is recognised only while its identity is still remembered: 1 hour in memory, plus the admission ledger on agent-run routes. `deliver_only`, `cron_job` and coalesced routes keep only the in-memory cache, so it is lost on a gateway restart, and a coalesced batch that fails to start its agent run forgets its identities so a resend is processed. A route `script` runs before the duplicate check, so it also runs for a repeated delivery. The `delivery_id` in responses is an opaque identity (for example `sha256:…`) and is not necessarily the id header the provider sent.
 
 ### Body size limits
 
@@ -37078,7 +37184,7 @@ A rendered prompt is always conversation text: one that starts with `/` (an issu
 
 ### Duplicate responses
 
-- The idempotency cache should prevent this — check that the webhook source is sending a delivery ID header (`X-GitHub-Delivery`, `svix-id`, `webhook-id`, or `X-Request-ID`)
+- The idempotency cache should prevent this — a retry is recognised by what its signature covers (see [Idempotency](#idempotency)); a generic V2 sender that re-signs a retry with a new `X-Webhook-Timestamp` sends a new delivery
 - Delivery IDs are cached for 1 hour
 
 ### `gh` CLI errors (GitHub comment delivery)
@@ -41241,7 +41347,7 @@ X-Hermes-Session-Id: transcript-alpha
 X-Hermes-Session-Key: agent:main:webui:dm:user-42
 ```
 
-Rules: max 256 chars, control characters (`\r`, `\n`, `\x00`) are rejected, and the value is echoed back on responses (JSON + SSE). `/v1/capabilities` advertises support via `"session_key_header": "X-Hermes-Session-Key"`. Without the key, Honcho's `per-session` strategy produces a different scope per `session_id` — exactly the behavior Hermes had before.
+Rules: the header is honoured only on requests authenticated with `API_SERVER_KEY` (a RoomLink room grant on `/v1/runs` that sends it gets `403`), max 256 chars, control characters (`\r`, `\n`, `\x00`) are rejected, and the value is echoed back on responses (JSON + SSE). `/v1/capabilities` advertises support via `"session_key_header": "X-Hermes-Session-Key"`. Without the key, Honcho's `per-session` strategy produces a different scope per `session_id` — exactly the behavior Hermes had before.
 
 Automatic recall follows the **transcript**: the memory provider is initialised once per session and kept across requests, so a continued session (`X-Hermes-Session-Id`, `previous_response_id`, or a declared `X-Hermes-Session-Key` conversation) receives the recall the provider prepared after the previous turn, exactly like a Telegram or Discord chat does. A request without any continuation starts a fresh session and, like the first turn of any new CLI session, has nothing queued yet. Idle sessions release their provider after the same idle TTL as the gateway agent cache (`agent.agent_cache.idle_ttl_secs`, default one hour).
 
@@ -53954,7 +54060,7 @@ Runs the `~/.codex/config.toml` migration that `/model --runtime codex_app_serve
 hermes proxy <subcommand>
 ```
 
-Run a local OpenAI-compatible HTTP server that forwards requests to an OAuth-authenticated upstream provider (e.g. Nous Portal, xAI). External apps can point at the proxy with any bearer token; the proxy attaches your real OAuth credentials on the way out. See [Subscription Proxy](https://hermesagent.com/docs/user-guide/features/subscription-proxy) for the full guide.
+Run a local OpenAI-compatible HTTP server that forwards requests to an OAuth-authenticated upstream provider (e.g. Nous Portal, xAI). External apps point at the proxy with the token in `~/.hermes/proxy_token` (`hermes proxy start` also shows it on a terminal); the proxy attaches your real OAuth credentials on the way out. See [Subscription Proxy](https://hermesagent.com/docs/user-guide/features/subscription-proxy) for the full guide.
 
 | Subcommand | Description |
 |------------|-------------|
@@ -54509,6 +54615,8 @@ hermes import <zipfile> [options]
 ```
 
 Restore a previously created Hermes backup into your Hermes home directory. All files in the archive overwrite existing files in your Hermes home; `--force` only skips the confirmation prompt that fires when the target already has a Hermes installation.
+
+A memory provider's files the backup carries from outside the Hermes home (the paths its `backup_paths()` names, such as `~/.honcho`) are restored only under paths that a memory provider installed on this machine declares (a declared path outside your home directory, or the home directory itself, never counts). Any other such file is left alone, listed under the import's warnings, and the import ends incomplete. On a new machine the first import installs the memory provider plugins the backup holds without running them. When it also left such files out, it names the plugin folders it added, leaves the gateway service stopped, and ends incomplete (exit status 1) saying that running the same import again may restore them, with the command to run (`hermes -p <profile> import --force -- <zipfile>`; under a custom `HERMES_HOME` root or on Windows, the instruction and the archive path). That second run loads the plugins as any start does, restores the files they declare and starts the gateway; files they do not declare stay listed under its warnings.
 
 | Option | Description |
 |--------|-------------|
@@ -56597,7 +56705,7 @@ Hermes reads environment variables from the process environment and, for user-ma
 | `AI_GATEWAY_BASE_URL` | Override AI Gateway base URL (default: `https://ai-gateway.vercel.sh/v1`) |
 | `OPENAI_API_KEY` | OpenAI API key (`openai-api` provider), or the key for a custom OpenAI-compatible endpoint when `OPENAI_BASE_URL` is set; bound that way, it is sent only to that URL's exact origin (scheme, host and port), never to another port or to `http://` on the same host. Counts as an OpenRouter key only when it starts with `sk-or-`; put OpenRouter keys in `OPENROUTER_API_KEY` |
 | `OPENAI_BASE_URL` | Base URL for custom endpoint (VLLM, SGLang, etc.) |
-| `HERMES_CODEX_BASE_URL` | Route the `openai-codex` (ChatGPT subscription) provider through a proxy instead of the default Codex backend. Applies everywhere the credential is used: pool resolution, auxiliary/raw clients, and 401/429 credential rotation. `model.base_url` under `model.provider: openai-codex` is the secondary override when this is unset. |
+| `HERMES_CODEX_BASE_URL` | Route the `openai-codex` (ChatGPT subscription) provider through a proxy instead of the default Codex backend. Applies everywhere the credential is used: pool resolution, auxiliary/raw clients, and 401/429 credential rotation. `model.base_url` under `model.provider: openai-codex` is the secondary override when this is unset; a `model.base_url` that is another provider's endpoint (for example the installer's `https://openrouter.ai/api/v1` kept after switching to Codex) is ignored with a warning and the default Codex backend is used. |
 | `LM_API_KEY` | API key for LM Studio (`lmstudio` provider). Often a placeholder for local servers |
 | `LM_BASE_URL` | LM Studio base URL (default: `http://localhost:1234/v1`) |
 | `GH_TOKEN` | GitHub token (also used by the `gh` CLI); honoured wherever Hermes reads `GITHUB_TOKEN` |
@@ -57429,6 +57537,7 @@ Advanced per-platform knobs for throttling the outbound message batcher. Most us
 | `HERMES_BACKGROUND_NOTIFICATIONS` | Background process notification mode in gateway: `concise` (default), `all`, `result`, `error`, `off` |
 | `HERMES_EPHEMERAL_SYSTEM_PROMPT` | Ephemeral system prompt injected at API-call time (never persisted to sessions) |
 | `HERMES_PREFILL_MESSAGES_FILE` | Path to a JSON file of ephemeral prefill messages injected at API-call time. |
+| `HERMES_PROXY_TOKEN` | Pins the caller token [`hermes proxy`](https://hermesagent.com/docs/user-guide/features/subscription-proxy) clients must send as their API key. Unset: the token already published in `proxy_token` is reused, or one is minted. Secret; keep it in the profile's `.env`. |
 | `HERMES_ALLOW_PRIVATE_URLS` | `true`/`false` — allow tools to fetch localhost/private-network URLs. Off by default in gateway mode. |
 | `HERMES_REDACT_SECRETS` | `true`/`false` — control secret redaction in tool output, logs, and chat responses (default: `true`). |
 | `HERMES_WRITE_SAFE_ROOT` | Optional directory prefix that **hard-blocks** `write_file`/`patch` writes outside the listed roots (no approval prompt). Supports multiple directories separated by `os.pathsep` (`:` on Unix, `;` on Windows). See [HERMES_WRITE_SAFE_ROOT](#hermes_write_safe_root) below. |
@@ -62878,6 +62987,8 @@ interface PluginContext {
   socket: (path: string, onMessage: (data: unknown) => void) => () => void
   /** Gateway event stream by type (`'*'` = all). Tracked: removed on unload/reload/disable. */
   onEvent: (type: string, listener: (event: GatewayEvent) => void) => () => void
+  /** Answer your own Python half's `ctx.request_client(...)` (see "Answering your Python half"). */
+  onRequest: (name: string, handler: (request: PluginRequest) => unknown) => () => void
   /** Any other cleanup to run on unload/reload/disable (store subscriptions, injected DOM). */
   onDispose: (fn: () => void) => void
   /** Scoped timers and DOM listeners — cleared with the plugin. Each returns a disposer. */
@@ -63782,6 +63893,22 @@ next navigation.
 frame and its realm; nothing is registered app-side for it (the Webapp routes
 guest shells through one shared listener that holds frames only weakly).
 
+*Web apps that need their own origin — `siteOrigin`.* Some hosted web apps
+(editors, whiteboards) read their own `localStorage`/IndexedDB on boot and crash
+in an opaque origin. `<SandboxedFrame src="https://app.example.com" siteOrigin />`
+lets an **`https:` page on another origin than the app's** keep that origin:
+the frame gets `allow-same-origin` added to its tokens. That pair is only an
+escape when the frame is same-origin with its parent; a cross-origin site still
+reaches nothing of the app's (the isolation every ordinary cross-origin iframe
+has), while popups, top navigation and modals stay shut. The site gets its own
+cookies and storage, partitioned under the app by the browser. `siteOrigin` is
+ignored for `data:`, `http:` and an `src` on the app's own origin. The check is
+made on `src`: a site that later navigates its frame onto the app's origin is
+blanked when that page loads, but scripts on it can run before then, so give
+`siteOrigin` only to a site you trust as much as your plugin. Older hosts
+ignore the prop; check `typeof sdk.frameSandboxFor === 'function'` when your
+embed cannot run without it.
+
 Migration for **rss-reader** (#115972): replace the stubbed `/preview` → 501 →
 `host.openWorkspace('rss-browser')` → empty `RssBrowserFrame` → `ctx.os.openExternal`
 chain with `<SandboxedFrame src={article.url} title={article.title} />` inside
@@ -64085,15 +64212,26 @@ host.state.awaitingResponse // ReadableAtom<boolean>  true until the first assis
 host.state.busy             // ReadableAtom<boolean>  focused chat is working after a send
 host.state.busyBySession    // ReadableAtom<Record<string, boolean>>  runtime id → mid-turn
 host.state.focusedSessionId // ReadableAtom<string | null>  (runtime id of the FOCUSED session — tile-aware; prefer for session.* RPC)
-host.state.focusedSessionProfile // ReadableAtom<string>  (owner profile of the focused chat — prefer over `profile` for per-bot/profile readouts)
+host.state.focusedSessionProfile // ReadableAtom<string>  (owner profile of the focused chat — same value as `profile`)
 host.state.focusedStoredSessionId // ReadableAtom<string | null>  (durable id — navigation / session-list matching)
 host.state.focusedUsage     // ReadableAtom<UsageStats | null>  (live streamed usage of the focused session, no RPC needed)
 host.state.cwd              // ReadableAtom<string>
 host.state.gateway          // ReadableAtom<string>  socket state ('idle' | 'connecting' | 'open' | …)
 host.state.model            // ReadableAtom<string>
-host.state.profile          // ReadableAtom<string>
+host.state.profile          // ReadableAtom<string>  the agent the plugin is used for (see below)
+host.state.gatewayProfile   // ReadableAtom<string>  the agent the window's gateway socket is homed on
 host.state.viewport         // ReadableAtom<{ width, height, narrow }>
 ```
+
+`profile` names the agent the plugin is being used for: the owner of the focused
+chat, or a draft's agent, else the window's own agent. It follows focus live, and
+`ctx.rest` / `ctx.socket` go to that same agent's backend. It is not the socket's
+home. One backend serves every agent, so opening another agent's chat leaves the
+socket where it was. A plugin that fences work to the socket reads
+`gatewayProfile` with `connectionId` and `gateway`. Your plugin's desktop half is
+app-level, so the app runs one copy of it whichever agent is on screen. When an
+agent has a different version installed, the Plugins page says so and offers
+"Use vX in the app".
 
 `viewport.narrow` is true below the 640px sidebar dock point, in both shells. The redesign
 turns its own sidebar and page panels into sheets below 1024px; that is shell chrome, not
@@ -65070,6 +65208,52 @@ imported only when the plugin is in the `plugins.enabled` allow-list in
 `config.yaml` (and not in `plugins.disabled`). Project plugins (`./.hermes/`)
 never auto-import Python. This is a security boundary, not an oversight
 (GHSA-mcfc-hp25-cjv7).
+
+#### Answering your Python half — `ctx.onRequest`
+
+A plugin TOOL sometimes needs its desktop half to act and report back (drive an
+embedded editor, read a pane the plugin draws). The Python half calls
+`ctx.request_client(session_id, name, payload, timeout=60)` (see "Asking your
+desktop half" in [Build a Hermes Plugin](https://hermesagent.com/docs/developer-guide/plugins)); the backend
+asks the windows viewing that chat **one at a time** with a `plugin.request`
+for **your** plugin, and each routes it to the handler you registered:
+
+```javascript
+register(ctx) {
+  if (typeof ctx.onRequest !== 'function') return // older host
+  ctx.onRequest('canvas.run', async request => {
+    // request: { payload, sessionId, windowShowsSession, windowServesProfile, signal, decline }
+    if (!request.windowShowsSession) return request.decline()
+    return await runOnMyCanvas(request.payload, request.signal) // JSON → the Python call's return value
+  })
+}
+```
+
+- Only your own Python half reaches your handlers: the backend stamps the
+  sender's plugin id and the app looks handlers up under the id it loaded you
+  with.
+- The returned (or resolved) value must be JSON-encodable; it is what
+  `request_client` returns. A throw answers the call with
+  `PluginClientRequestError(reason="failed")` carrying the message.
+- One call runs your handler in at most one window: a window that returns
+  `request.decline()` (or has no handler for the name: the desktop half is off
+  there) passes it to the next. A terminal running `hermes chat` always
+  declines. Once every window declined, the Python side gets
+  `reason="unanswered"` at once instead of waiting out its deadline. A window
+  that disconnects AFTER receiving the request may still be running it, so the
+  call is not passed on: it ends `reason="unanswered"`.
+- `windowServesProfile` is true when the chat belongs to the (connection,
+  profile) your `ctx.rest` calls go to; `windowShowsSession` is true only when
+  it does AND this window shows the chat. Decline a request whose
+  `windowServesProfile` is false, so a background profile's chat never acts on
+  the foreground profile's data.
+- `signal` aborts when the Python side stops waiting (the turn was stopped or
+  the deadline passed), or when this window switches to another profile or
+  gateway (`ctx.rest` would then reach the new one); its answer is no longer
+  read, so stop the work and check `signal.aborted` before each `ctx.rest` write.
+- No answer at all (no window attached, every one declined, the turn stopped,
+  the deadline passed) is `reason="unanswered"` on the Python side. The request
+  is never replayed to a window that reconnects.
 
 #### Pushing events to your desktop half
 
@@ -67091,6 +67275,28 @@ session that was mid-turn when the drain timeout fired. Reasons:
 - `"restart_interrupted"` — crash recovery of a marked, unreplied turn (from `recover_interrupted_turns`)
 
 All three reasons are in `_AUTO_RESUME_REASONS` and eligible for startup auto-resume.
+
+A turn whose adapter reports `reply_is_private(event)` gets neither marker, and its final is
+not ledgered. Today that is a Slack native slash command in a channel. Its private lane (the
+command's `response_url`) does not survive the process, while the ledger sweep and auto-resume
+deliver through the public lane. Such a turn is not recovered through these paths after a
+restart; the user runs the command again. The check judges the turn running now: an in-band
+follow-up run in the opener's task, and for the outer final of a queued chain its last turn.
+A follow-up with no event of its own (a late `/steer`, interrupt text) is judged by the event the
+runner resolves for it (`_follow_up_turn_event`), the one its processing hook binds.
+A private turn starts only once no marker stands for its session (`_private_turn_may_start`):
+in-band, the opener's marker is cleared first; a fresh turn clears a stale stored one. If every
+clear write fails, an in-band follow-up goes back to the queue head and the opener keeps its
+token; a fresh turn does not start and replies with the history-unavailable notice. A private
+follow-up also goes back to the queue once a shutdown is under way after a public opener, which
+may already be marked. A normal follow-up run in-band after a private turn gets no marker: until
+its own input is stored the transcript's unanswered tail is the private turn's input, so it is
+not recovered after an unclean restart. From the in-band hand-off on, the shutdown resume mark
+takes the same verdict as the marker. These are the paths covered: the active-turn marker, the
+shutdown resume mark and the delivery ledger. Native session-queue admissions replayed at boot
+do not consult this check. A row the session drain runs is judged by its invocation's owner in
+`_admission_raw` (its event is rebuilt with no `raw_message`); a row recovered after a restart has
+none and is judged public.
 
 ### Auto-Resume on Next Access
 
@@ -74505,6 +74711,41 @@ listens for the event frame of type `plugin.<plugin_id>.pane.changed`:
   `x-canonical-namespaces` in the OpenRPC document): params are an open object with an optional
   `session_id`, and the result is whatever JSON your handler returns.
 
+### Asking your desktop half
+
+The reverse direction: a tool (or any code running for a session) asks the desktop half of the
+same plugin to act and waits for its answer. `ctx.request_client(session_id, name, payload=None, *,
+timeout=60)` sends a `plugin.request` server request to the windows viewing `session_id`, one at a
+time until one answers, so the handler runs in at most one window; the desktop half answers it with `ctx.onRequest(name, handler)`
+([Desktop Plugin SDK](https://hermesagent.com/docs/developer-guide/desktop-plugin-sdk#plugin-requests)).
+
+```python
+from hermes_cli.plugin_rpc import PluginClientRequestError
+
+def canvas_tool(args, *, session_id=None, **_):
+    try:
+        result = ctx.request_client(session_id, "canvas.run", {"script": args["script"]}, timeout=120)
+    except PluginClientRequestError as exc:
+        return json.dumps({"error": str(exc), "reason": exc.reason})
+    return json.dumps(result)
+```
+
+- It returns the JSON value the handler returned, or raises `PluginClientRequestError`:
+  `reason == "unanswered"` when no window answered (none attached, every attached one declined or has
+  the desktop half off, the turn was stopped, or `timeout` passed; once every viewer declined it raises
+  at once) and `reason == "failed"` when the handler threw (the message is its error). There is no
+  fallback value. Under `plugins.isolation: host` the same class and `reason` reach your code.
+- It blocks the calling thread; call it from a tool handler or a worker thread, never from the gateway
+  loop. A stop (Ctrl+C, the Stop button) ends the wait at once. `timeout` is in seconds, at most 600.
+- `name` is a bare dotted name like `register_rpc`'s, `payload` any JSON value. Your plugin id is
+  stamped on the request, so it reaches only your own desktop half.
+- The session is looked up like `emit_to_session`'s (the conversation id or its agent's current id), on
+  a gateway that owns sessions; with no window to ask (a `hermes chat` terminal declines, cron, a
+  `dashboard.turn_isolation` compute child) the call raises `reason == "unanswered"` at once.
+- The request is never replayed to a window that reconnects, so one call never runs the handler twice.
+- The payload and the answer travel as plain JSON, `plugins.isolation: host` included: a dict whose keys
+  look like the host wire's own tags (`__record__`) arrives unchanged.
+
 **Security.** A plugin method gets the same gate as a plugin slash command on that gateway: the connection
 needs the `session:control` capability, and a call that names a `session_id` must pass that session's
 authorization (the right agent, the owner of a local session, a superseded conversation is read-only).
@@ -75965,6 +76206,7 @@ with a name allows that one name only.
 | `tools.skill_usage` | `read_skill_name` | plugins/index.md § Read the skill catalog |
 | `gateway.session_context` | `get_session_env` | plugins/index.md § platform plugins: read session identity through the task-local context |
 | `agent.redact` | `redact_sensitive_text` | plugin-llm-access.md § From the plugin's frontend: a plugin RPC method (`force=True` where secrets must never leave) |
+| `hermes_cli.plugin_rpc` | `PluginClientRequestError` | developer-guide/plugins/index.md § Asking your desktop half (ctx.request_client) |
 | `hermes_cli.plugin_session` | `session_client` | user-guide/features/plugins.md § Plugin code inside the gateway: which client created the session |
 | `hermes_cli.plugin_session` | `turn_client` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `turn_origin` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
@@ -77913,7 +78155,7 @@ session/agent names, paths and setting values never leave.
 | `hermes.desktop.action_use` | action (the app's built-in command/keybinding ids plus a few named buttons; plugin commands and numbered slot shortcuts are `other`, collapsed in the app before anything is kept), via (`click`/`shortcut`/`palette`/`menu`/`state`), count bucket | Which buttons and commands people press, and how: aggregated in the app per agent and reported once per finished day (no per-press rows). The row lands in the period of the day it describes, not the day it was sent; each day is recorded once per agent however many windows or backend restarts report it, and a day older than 8 days is dropped. |
 | `hermes.desktop.mode_use` | mode (`sessions`/`bots`), active-minutes bucket, messages-sent bucket, agent-count bucket | How Desktop time splits between the Agents view and regular Sessions. One row per mode used that day, in that day's period (same once-per-agent-per-day latch as `action_use`); active time sums gaps between interactions of up to 5 minutes. |
 | `hermes.desktop.friction` | kind (`notice_dismissed`, `error_toast`, `renderer_crash`, `backend_disconnect`, `slow_frame`), detail (notice id, error category, crash reason, drop reason, frame-duration bucket) | What gets in the way. Error toasts carry only their code-defined category; renderer crashes are recorded by the app shell only when the crashed window's own agent collects, and reported by a window of that agent after it comes back; slow frames are long frames while the window is visible, capped per day. |
-| `hermes.desktop.long_frames.sum` | frame bucket (`50ms_to_100ms`, `100ms_to_250ms`, `250ms_to_1s`, `1s_to_5s`, `gte_5s`, or `none`), visible-minutes bucket | How often the Desktop window stutters. Every long animation frame (50 ms or more, as the browser reports them) while the window is visible is counted in the app per agent and reported once per finished day on its own call, so a backend that predates it still takes the day's other reports (same once-per-agent-per-day latch as `action_use`, kept separately). The value is the day's frame count in that bucket, never capped; each row carries the day's visible time so a rate is computable, and a visible day with no long frames reports one `none` row. |
+| `hermes.desktop.long_frames.sum` | frame bucket (`50ms_to_100ms`, `100ms_to_250ms`, `250ms_to_1s`, `1s_to_5s`, `gte_5s`, or `none`), visible-minutes bucket, desktop OS (`windows`, `macos`, `linux`; left off when the app cannot tell) | How often the Desktop window stutters. Every long animation frame (50 ms or more, as the browser reports them) while the window is visible is counted in the app per agent and reported once per finished day on its own call, so a backend that predates it still takes the day's other reports (same once-per-agent-per-day latch as `action_use`, kept separately). The value is the day's frame count in that bucket, never capped; each row carries the day's visible time so a rate is computable, and a visible day with no long frames reports one `none` row. The desktop OS is the one the window ran on, read in the app: the package's OS family is the backend's, which differs when the app drives a remote, SSH or cloud backend. It is the same three values the OS family already takes, so it adds no new kind of data. |
 | `hermes.desktop.connections` | saved-connection count buckets (total including the local one, SSH, remote URL, Hermes Cloud), distinct-backends bucket (saved connections that report the same backend install count once), connections-used bucket, used yes/no per type (`local`, `ssh`, `remote`, `cloud`), primary connection type, launch mode (`primary`/`last_used`), remote sign-in (`token`/`oauth`/`mixed`/`none`), Cloud source (`synced`/`manual`/`mixed`/`none`), access headers yes/no | How many machines a Desktop connects to and of which type, and which types it actually used that day (a connection counts as used when the user interacted with the app while bound to it with collection on; a window left open but untouched does not). Kept in the app as ONE record per Desktop (not per agent), so a Desktop on three machines is counted once. Each finished day is pinned to the first opted-in agent it is sent through and retried only there (a pin outlives that agent turning off; the day then expires), so a lost reply never reaches a second backend (that agent's per-day latch, kept separately from `action_use`, absorbs the retry). The saved counts describe the whole Desktop's saved connections and are read when the day is reported. A day keeps only the use and outcomes agents contributed while their collection was on; an agent reading or turning collection off, being renamed then turned off, or being deleted removes its part, and outcomes noted while the bound agent is off, undecided or unreadable are dropped. Never a connection label, host, URL, user, key path or id. |
 | `hermes.desktop.connection_switch` | connection type, trigger (`launch` = the saved connection restored at app start, `switch` = the user picked another), outcome (`ok`, `failed_dial`, `failed_sign_in`, `failed_activate`, `timed_out`), count bucket | Whether connecting to each type of machine works. The outcome names the stage that failed: `failed_dial` = opening the connection (an SSH or token sign-in rejection lands here, as does a launch restore the app gave up on because the machine was reported down), `failed_sign_in` = the sign-in check only OAuth remote and Cloud connections run, `failed_activate` = connected but never became the active machine, `timed_out` = any stage ran out of time. Counted in the app per finished day with `hermes.desktop.connections` and sent with it; a pick the user abandons or a newer pick supersedes is not counted. |
 | `hermes.desktop.dislike` | signal (`quick_close`, `cancelled`, `setting_off_default`, `rage_click`, `undo`, `feature_disabled`), target, setting, direction | Signals that a feature is unwanted: a pane closed within 5s of opening, a dialog/flow backed out of, a setting moved to or away from its default (the key only; the backend compares the saved value to the default itself), three clicks on one control within a second, an undo, a shipped feature switched off. Capped per signal per day. |
@@ -87964,6 +88206,7 @@ curl -s -X POST http://localhost:8644/webhooks/github-pr-review \
   -H "X-Hub-Signature-256: $SIG" \
   -d "$BODY"
 # Expected: {"status":"accepted","route":"github-pr-review","event":"pull_request","delivery_id":"..."}
+# Re-sending the identical BODY returns "status":"duplicate"; change a field (e.g. "number") to send a new delivery.
 ```
 
 Then watch the agent run:
@@ -88079,7 +88322,7 @@ GitLab payload fields differ from GitHub's — e.g. `{object_attributes.title}` 
 - **Never use `INSECURE_NO_AUTH`** in production — it disables signature validation entirely. It is only for local development.
 - **Rotate your webhook secret** periodically and update it in both GitHub (webhook settings) and your `config.yaml`.
 - **Rate limiting** is 30 req/min per route by default (configurable via `extra.rate_limit`). Exceeding it returns `429`.
-- **Duplicate deliveries** (webhook retries) are deduplicated via a 1-hour idempotency cache. The cache key is `X-GitHub-Delivery` if present, then `X-Request-ID`, then a random per-request ID. When neither delivery ID header is set, retries are **not** deduplicated.
+- **Duplicate deliveries** (webhook retries and redeliveries) are deduplicated via a 1-hour idempotency cache keyed on a SHA-256 of the signed request body (`X-GitHub-Delivery` is not signed, so it is not the key). Two events with byte-identical bodies count as one.
 - **Prompt injection:** PR titles, descriptions, and commit messages are attacker-controlled. Malicious PRs could attempt to manipulate the agent's actions. Run the gateway in a sandboxed environment (Docker, VM) when exposed to the public internet.
 
 ---
@@ -90901,8 +91144,13 @@ transport, like the native app. The serving Webapp retains the SSH terminal acro
 disconnects; its selected machine and agent remain the attachment scope. The shell uses the
 remote SSH login environment, not a same-named agent on the Webapp host. Removing or
 re-pointing the saved connection ends its terminals. The remote `serve --isolated` does not
-need Webapp enabled. For an HTTP machine connection, the remote must itself provide the
-Webapp host-terminal service; a plain `serve` or gateway listener does not expose host shells.
+need Webapp enabled.
+
+A `hermes serve` backend and the gateway's own listener also serve their host terminal, to the
+same callers the listener already authorizes: signed-in callers behind the sign-in gate, or local
+callers on a loopback bind. An unauthenticated `--insecure` bind opens none. Native Desktop uses this
+for terminals on URL and Cloud machines (see
+[Agents across machines](https://hermesagent.com/docs/user-guide/multi-connection-desktop#agents-across-gateways)).
 
 The bundle's npm dependencies install into `.build/webapp-workspace` in the checkout, separately from
 the native Desktop, and reinstall only when the lockfile changes. With lazy installs disabled, a plain
@@ -90926,7 +91174,9 @@ The center of the app. You get:
 - **Unsent drafts survive a lost session** — a draft you typed into a chat whose session no longer exists (deleted elsewhere, or a stale tab after an agent rename or wiped backend) is carried into the fresh chat the app falls back to, with an inline **Restored your unsent message** strip above the input. **Undo** puts the text back where it was; nothing is sent, navigated, or focused on your behalf, and the strip appears once per lost draft.
 - **Directive chip actions** — hover an actionable reference (such as a URL) to reveal its action pill. A short grace period lets you move from the chip to the pill before it dismisses. The pill stays available while you move within it; after leaving, unrelated pointer movement does not delay dismissal. Clicking its action preserves the draft selection.
 - **A right-hand preview rail** — render web pages, files, and tool outputs side by side while you keep chatting.
+- **Browser permissions** — pages in the in-app Browser get video fullscreen and can write to the clipboard (a site's own **Copy** buttons work), but their requests for notifications, location, camera, microphone or reading your clipboard are refused. Link-title lookups and remote-gateway sign-in windows get no browser permissions. Open a site in your system browser when it needs any of these.
 - **Hide vs. Close for stateful panes** — a zone holding a Browser (or HTML preview) or the Terminal pane offers **Hide** instead of Minimize. Hiding collapses the zone to its restore rail but keeps the pane's body mounted: a live page keeps its unsaved form input, timers, scroll position, and the agent's `drive_preview` automation target; a terminal keeps its running shell and scrollback; and **Restore** shows the same content without a reload. The hidden body is inert — it never takes keyboard shortcuts or steals composer focus. **Close** (the tab's ×) is what actually releases the page or shell.
+- **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works.
 - **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. Password and hidden field values, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack.
 - **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. Sending a new message also resumes it, after the queued ones; so does a gateway restart, since the pause is not saved. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.)
 - **Task progress above the composer** — expand the Tasks header to inspect each phase. Long lists stay bounded above the input; scroll inside the expanded list to reach the final tasks without moving the conversation.
@@ -98302,7 +98552,7 @@ This is different from the [API server](https://hermesagent.com/docs/user-guide/
 |---|---|---|
 | What it serves | Your agent (full toolset, memory, skills) | Raw model inference |
 | Use case | "Use Hermes as a chat backend" | "Use my Portal sub from another app" |
-| Auth | Your `API_SERVER_KEY` | Any bearer (proxy attaches the real one) |
+| Auth | Your `API_SERVER_KEY` | The proxy's own token (it attaches the real credential) |
 | Tool calls | Yes — the agent runs tools | No — passthrough only |
 
 Use the API server when you want the **agent** as a backend. Use the
@@ -98327,14 +98577,20 @@ hermes proxy start
 ```
 
 ```
-Starting Hermes proxy for Nous Portal
+Hermes proxy for Nous Portal
   Listening on:  http://127.0.0.1:8645/v1
   Forwarding to: (resolved per-request from your subscription)
-  Use any bearer token in the client — the proxy attaches your real credential.
+  API key:       9f3k...
+                 (minted; also in ~/.hermes/proxy_token, reused until that file is deleted)
 ```
 
+A later start in the same profile prints `(reused from ~/.hermes/proxy_token; delete that file to rotate it)`
+instead, so every proxy you run in one profile accepts the same key.
+
 Leave this running in the foreground. Use `tmux`, `nohup`, or a systemd
-unit if you want it to survive logout.
+unit if you want it to survive logout. When stderr is not a terminal (a systemd unit, or output
+redirected to a file), the banner names the token file instead of printing the key; read the key
+from that file.
 
 ### 3. Point your app at it
 
@@ -98342,13 +98598,24 @@ Any OpenAI-compatible app config takes the same triple:
 
 ```
 Base URL:   http://127.0.0.1:8645/v1
-API key:    anything (e.g. "sk-unused")
+API key:    the token in ~/.hermes/proxy_token (hermes proxy start also shows it on a terminal)
 Model:      Hermes-4-70B    # or Hermes-4.3-36B, Hermes-4-405B
 ```
 
-The proxy ignores the `Authorization` header from your app and attaches
-your real Portal credential to the upstream request. Refreshes happen
-automatically when the bearer approaches expiry.
+Every other local OS account can reach a loopback port, so the proxy
+answers only callers that send its token as a Bearer token in the `Authorization` header.
+The first start mints a token and, once the port is bound, writes it
+owner-only (0600 on POSIX; on Windows the file inherits its directory's permissions)
+to `proxy_token` in the active profile's home (`~/.hermes/proxy_token`
+for the default profile). Later starts in that profile, including a second
+proxy on another port or provider, reuse it, so the token persists across
+restarts until you delete the file. A file that is a link, readable by other
+accounts, or not a usable token is replaced with a fresh one. To choose the
+value yourself, set `HERMES_PROXY_TOKEN` in that profile's `.env` (no leading
+or trailing whitespace, no control or non-ASCII characters); it wins over the file.
+The token never leaves the proxy: it attaches your real Portal credential to
+the upstream request instead. Refreshes happen automatically when the bearer
+approaches expiry.
 
 ## Available providers
 
@@ -98408,10 +98675,14 @@ Edit `~/.openviking/ov.conf`:
     "provider": "openai",
     "model": "Hermes-4-70B",
     "api_base": "http://127.0.0.1:8645/v1",
-    "api_key": "unused-proxy-attaches-real-creds"
+    "api_key": "<token printed by hermes proxy start>"
   }
 }
 ```
+
+Set `api_key` to the token `hermes proxy start` prints (also in
+`~/.hermes/proxy_token`). It stays the same across restarts until that file is
+deleted or you pin another value with `HERMES_PROXY_TOKEN`.
 
 Then start your proxy in a terminal alongside `openviking-server`:
 
@@ -98436,7 +98707,7 @@ bookmark summarization. In its config:
 ```bash
 # Karakeep .env
 OPENAI_API_BASE_URL=http://127.0.0.1:8645/v1
-OPENAI_API_KEY=any-non-empty-string
+OPENAI_API_KEY=<token from hermes proxy start>
 INFERENCE_TEXT_MODEL=Hermes-4-70B
 ```
 
@@ -98457,10 +98728,10 @@ network use it:
 hermes proxy start --host 0.0.0.0 --port 8645
 ```
 
-⚠ **Be aware:** anyone on your network can now use your Portal
-subscription. A wildcard bind skips the `Host` check (any name may reach it),
+⚠ **Be aware:** anyone on your network who has the proxy token can now use
+your Portal subscription, and the token travels in plain HTTP. A wildcard bind skips the `Host` check (any name may reach it),
 so it refuses every request a web page makes (any `Origin`, or a
-`Sec-Fetch-Site` other than `none`): browsers cannot use a wildcard-bound proxy. The proxy has no auth of its own — it accepts any bearer.
+`Sec-Fetch-Site` other than `none`): browsers cannot use a wildcard-bound proxy.
 Use a firewall, VPN, or reverse proxy with proper auth if you expose
 this beyond your trusted network.
 
@@ -104781,6 +105052,14 @@ or `gateway.platforms` block, managed overlay) and is applied at activation time
 Restart the gateway after changing it; an open relay socket is not torn down.
 `hermes gateway enroll` remains available while runtime relay is disabled.
 
+The connector URL must use `wss://` or `https://`. Plaintext `ws://` and `http://`
+are accepted only for a connector on the same machine (a loopback address such as
+`localhost`, `127.0.0.1` or `::1`), and those requests skip any configured HTTP proxy.
+For any other host, `hermes gateway enroll` stops with an error, and the
+gateway skips self-provisioning, the relevance policy and the authenticated
+WebSocket dial, because each of them would send a token or the relay secret
+unencrypted. A connector redirect to such a plaintext URL is refused the same way.
+
 | Setting | Where | Meaning |
 |---------|-------|---------|
 | `GATEWAY_RELAY_URL` | env (`~/.hermes/.env`) | Connector relay WebSocket URL. Enables relay unless explicitly disabled in platform configuration. |
@@ -106371,6 +106650,19 @@ The union roster is what multi-machine surfaces (and the built-in
   remote primary, **This device** is kept connected too when Hermes is
   installed here, so its local gateway starts with Desktop. Terminals and
   running work on a machine keep going when you pick another one.
+- **Terminals run on the machine you pick.** A new terminal opens on the
+  machine in front (the remote one when a remote is active); the chevron
+  beside **+** in the terminal rail, or a right-click on **+**, opens one on
+  This device or any other saved machine. Every tab on another machine carries
+  that machine's name, and once tabs run on more than one machine This device
+  tabs are named too. A tab keeps its machine for good. On an SSH machine the
+  shell is a login shell over that SSH connection. On a URL or Cloud machine it
+  is that gateway's own host terminal: the shell runs as the remote gateway's
+  user under its `terminal` settings, opened with a one-use ticket that the
+  connection's own sign-in mints and the socket presents outside its URL. A
+  remote whose Hermes predates host terminals says so in the tab instead of
+  opening a shell here. Removing a machine closes its terminals and ends their
+  shells on it first.
 - Opening an agent dials **its own machine** — chats, sessions, and memory
   live on the machine that owns the agent, exactly as if you were using
   that instance directly.
