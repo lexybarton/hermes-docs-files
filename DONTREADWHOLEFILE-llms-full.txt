@@ -10037,7 +10037,7 @@ This page covers option 1. The container stores all user data (config, API keys,
 
 The workflow builds and tests amd64 and arm64 images. Stable publication uses
 the tested image archives rather than rebuilding them. Only the full release
-promotion moves `stable` and `latest`; a main push does not advance those tags.
+promotion moves `stable` and `latest`; a main push does not advance those tags, and neither does a pull-request preview (`vX.Y.Z-prN-<sha7>` or `…-desktop`), which is built for maintainers, is not a release and may be deleted.
 
 The image's Python environment follows `pyproject.toml` and `uv.lock` (currently
 Python 3.14). Its curated extras are not the native desktop bundle's
@@ -28422,10 +28422,13 @@ class MyTTSProvider(TTSProvider):
         return "My Custom TTS"
 
     def is_available(self) -> bool:
-        # Return False when credentials/deps are missing — picker skips
-        # this row but the dispatcher still routes here on explicit config.
-        import os
-        return bool(os.environ.get("MY_TTS_API_KEY"))
+        # Return False when credentials/deps are missing. Read secrets with
+        # agent.secret_scope.get_secret, never os.environ: one Hermes process
+        # serves several profiles, and the picker and dispatcher call this
+        # inside the target profile's scope, where os.environ still holds
+        # the launch profile's values.
+        from agent.secret_scope import get_secret
+        return bool(get_secret("MY_TTS_API_KEY"))
 
     def synthesize(self, text, output_path, *, voice=None, model=None,
                    speed=None, format="mp3", **extra) -> str:
@@ -28709,10 +28712,13 @@ class MySTTProvider(TranscriptionProvider):
         return "My Custom STT"
 
     def is_available(self) -> bool:
-        # Return False when credentials/deps are missing — picker skips
-        # this row but the dispatcher still routes here on explicit config.
-        import os
-        return bool(os.environ.get("MY_STT_API_KEY"))
+        # Return False when credentials/deps are missing. Read secrets with
+        # agent.secret_scope.get_secret, never os.environ: one Hermes process
+        # serves several profiles, and the picker and dispatcher call this
+        # inside the target profile's scope, where os.environ still holds
+        # the launch profile's values.
+        from agent.secret_scope import get_secret
+        return bool(get_secret("MY_STT_API_KEY"))
 
     def transcribe(self, file_path, *, model=None, language=None, **extra):
         # Return the standard transcribe envelope:
@@ -28749,7 +28755,7 @@ Override these on your provider class for richer integration:
 
 - `list_models()` → list of `{id, display, languages, max_audio_seconds}` dicts.
 - `default_model()` → string returned when the user doesn't override the model.
-- `get_setup_schema()` → return `{name, badge, tag, env_vars: [{key, prompt, url}]}` to power picker rows in `hermes tools` / `hermes setup` (the picker category for STT is not yet shipped — this metadata is available to plugins for forward compatibility).
+- `get_setup_schema()` → return `{name, badge, tag, env_vars: [{key, prompt, url}]}` to power the plugin's row in the Speech-to-Text picker (`hermes tools`, and the agent's Voice settings in the desktop app). The row's readiness is your `is_available()` (after any declared `env_vars` are set), so keep it cheap and offline.
 
 See `agent/transcription_provider.py` for the full ABC including docstrings.
 
@@ -47163,6 +47169,11 @@ gh run view <run-id> --job <job-id> --log > run<run-id>-<job-id>.log   # each sl
 python scripts/run_tests_parallel.py --write-slice-weights run*.log
 ```
 
+Or let `scripts/ci/refresh_slice_weights.py <run-id> ...` download every green test job
+of those runs and do both; it also prints the measured wall of each Windows install +
+update journey job. Windows logs never become weights: the slices are Linux lanes, and a
+Windows journey that takes 15 min on its runner is skipped in seconds on Linux.
+
 Run the relevant JS workspace checks for JS changes. Native install/update
 E2E runs on disposable CI hosts, never against the developer's live app.
 See [Package management](https://hermesagent.com/docs/reference/package-management) for PM commands and runtime ownership.
@@ -54516,9 +54527,9 @@ Upload a debug summary to a public paste service and get a shareable URL, or (wi
 | `--no-redact` | Disable secret redaction of the logs sent with `--nous` or printed with `--local`. It has no effect on the public paste, which never carries log text. |
 | `--yes` | Skip the confirmation prompt (required when stdin is not a TTY). |
 
-**Public paste (default).** The upload is an allowlisted summary, never log lines or message text: Hermes, Python and OS versions; install kind; names of connected platforms and configured built-in toolsets; which `config.yaml` keys are set (key names only, no values; user-named entries such as providers or MCP servers are counted, not named); and counts of warnings/errors by logger, exception class and HTTP status from the recent log tails. The same summary is what the gateway `/debug upload` command and the dashboard **Share debug report** button upload. Public uploads go to paste.rs, falling back to dpaste.com.
+**Public paste (default).** The upload is an allowlisted summary, never log lines or message text: Hermes, Python and OS versions; install kind; names of connected platforms and configured built-in toolsets; which `config.yaml` keys are set (key names only, no values; user-named entries such as providers or MCP servers are counted, not named); and counts of warnings/errors by logger, exception class and HTTP status from the recent log tails. The same summary is what the gateway `/debug upload` command uploads. Public uploads go to paste.rs, falling back to dpaste.com.
 
-**Private bundle (`--nous`).** The full debug report, the system dump and the agent, gateway, GUI/dashboard and desktop logs (512 KB per file), plus the update and Desktop update hand-off logs when present, go to private Nous diagnostics storage. Secrets are redacted unless `--no-redact` is set; other personal data in the logs (names, IDs, message text) is not. The returned viewer link is only for the Nous team and auto-deletes after 14 days. `--local` prints the same bundle without uploading anything.
+**Private bundle (`--nous`).** The full debug report, the system dump and the agent, gateway, GUI/dashboard and desktop logs (512 KB per file), plus the update and Desktop update hand-off logs when present, go to private Nous diagnostics storage. Secrets are redacted unless `--no-redact` is set; other personal data in the logs (names, IDs, message text) is not. The returned viewer link is only for the Nous team and auto-deletes after 14 days. The **Debug share** button on the Desktop and dashboard System pages sends this same bundle (always redacted) for the profile you are viewing. `--local` prints the same bundle without uploading anything.
 
 ### Examples
 
@@ -58067,11 +58078,11 @@ Or in-session:
 | `cronjob` | `cronjob_manage` | Schedule and manage recurring tasks. |
 | `debugging` | composite (`file` + `terminal` + `web`) | Debug bundle — file, process/terminal, web extract/search. |
 | `delegation` | `delegate_task` | Spawn isolated subagent instances for parallel work. |
-| `discord` | `discord` | Core Discord text/embed/DM actions (gateway-only). Active on the `hermes-discord` toolset. |
-| `discord_admin` | `discord_admin` | Discord moderation (bans, role changes, channel management). Active on the `hermes-discord` toolset; requires the bot to hold the relevant Discord permissions. |
+| `discord` | `discord` | Core Discord text/embed/DM actions (gateway-only). Active on the `hermes-discord` toolset. Not a user switch: `hermes tools` and the Desktop/dashboard toolset lists leave it out. |
+| `discord_admin` | `discord_admin` | Discord moderation (bans, role changes, channel management). Active on the `hermes-discord` toolset; requires the bot to hold the relevant Discord permissions. Not a user switch, like `discord`. |
 | `file` | `patch`, `read_file`, `search_files`, `write_file` | File reading, writing, searching, and editing. |
 | `computer_use` | `computer_use` | Background desktop control via cua-driver — does not steal cursor/focus. Works with any tool-capable model. macOS, Windows, and Linux; requires `cua-driver` on `$PATH`. |
-| `context_engine` | (varies) | Runtime tools exposed by the active context-engine plugin (empty until a plugin populates it). |
+| `context_engine` | (varies) | Runtime tools exposed by the active context-engine plugin (empty until a plugin populates it). On whenever `context.engine` names a plugin engine; it is not a switch, so choose the engine instead (`hermes plugins`, or the agent's Memory & Context page in Desktop). |
 | `image_gen` | `image_generate` | Text-to-image generation via FAL.ai (with opt-in OpenAI / xAI backends). |
 | `video_gen` | `video_generate`, `xai_video_edit`, `xai_video_extend` | Text-to-video and image-to-video via plugin-registered backends (xAI Grok-Imagine, FAL.ai Veo 3.1 / Pixverse v6 / Kling 3.0 / Kling O3). Pass `image_url` to animate an image; omit it for text-to-video. `xai_video_edit` / `xai_video_extend` are provider-specific edit/extend tools, gated on xAI Imagine credentials. |
 | `kanban` | `kanban_attach`, `kanban_attach_url`, `kanban_attachments`, `kanban_block`, `kanban_comment`, `kanban_complete`, `kanban_create`, `kanban_heartbeat`, `kanban_link`, `kanban_list`, `kanban_request_changes`, `kanban_request_review`, `kanban_show`, `kanban_unblock` | Multi-agent coordination tools. Registered for dispatcher-spawned task workers (`HERMES_KANBAN_TASK`) and for platforms whose saved selection lists `kanban` (`hermes tools enable kanban --platform <p>`; the `all`/`*` wildcard does **not** enable it). Workers mark tasks done, request first-class review, block, heartbeat, comment, and create/link follow-up tasks; orchestrator agents additionally get board-routing tools like list/unblock. `delegate_task` children are not Kanban run owners: their schema strips/disables this toolset and runtime guards reject direct board mutations, even if parent `HERMES_KANBAN_*` env vars are present. |
@@ -65111,8 +65122,9 @@ is never overwritten.
 #### Developing a unified package
 
 The app loads the **copy** in `desktop-plugins/<id>/`, not your package. An
-installed package (catalog, Git URL, `file://` path) is refreshed only when its
-source `plugin.js` is newer than the copy and something asks — **Rescan** in
+installed package (catalog, Git URL, `file://` path) is refreshed only when any
+file of its desktop half differs from the copy, or its `plugin.yaml` version
+changed, and something asks — **Rescan** in
 **Capabilities → Plugins**, an install/update through the app, or a restart —
 so editing `~/.hermes/plugins/<id>/desktop/plugin.js` in place does nothing
 on screen until then. Develop from a checkout linked into `plugins/` instead:
@@ -65124,7 +65136,8 @@ ln -s ~/src/my-plugin ~/.hermes/plugins/my-plugin
 A linked package's copy is marked `"linked": true`. The app watches the
 checkout's `desktop/plugin.js`; every save re-syncs the copy (by content, not
 mtime, so `git stash pop` counts) and hot-reloads the plugin. Catalog and Git
-installs keep the mtime rule.
+installs compare the whole half the same way whenever a pass runs; only the
+live file watch stays linked-only.
 
 `hermes plugins doctor <path-or-id>` warns when the copy differs from your
 source and names the copy it found:
@@ -74230,7 +74243,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `pre_gateway_dispatch` | `gateway/run_inbound_hooks.py` `GatewayInboundHooksMixin._hm_pre_gateway_dispatch_hook`; webhook and relay ingress: `gateway/platforms/webhook_ingress.py` `_admit_once` |
 | `post_gateway_admission` | `gateway/run_inbound_consumer.py` `run_post_admission_hook`; `gateway/platforms/webhook_ingress.py` `_admit_once` |
 | `agent_loop_stopped` | `gateway/run_agent_cache.py` `GatewayAgentCacheMixin._interrupt_and_clear_session`; `tui_gateway/session_lifecycle.py` `_interrupt_session_turn` |
-| `pre_approval_request` / `post_approval_response` | `approval/context.py` `_fire_approval_hook`, called from `approval/gate.py`, `approval/prompt.py`, `approval/gateway_wait.py`, `approval/smart.py` and `tools/file_tools_write_guards.py` |
+| `pre_approval_request` / `post_approval_response` | `approval/context.py` `_fire_approval_hook`, called from `approval/gate.py`, `approval/prompt.py`, `approval/gateway_wait.py`, `approval/smart.py` and `tools/builtin/files/guards.py` |
 | `on_human_input_request` / `on_human_input_resolved` | `approval/human_input_hooks.py` `human_input_request` |
 | `on_session_prompt` / `on_session_prompt_settled` | `gateway/session_prompt_hooks.py`, called from `gateway/session_authority.py` `SessionAuthority.register_approval` / `register_clarify`, `gateway/session_pending_controls.py` (a prompt leaving `PendingControls.pending`) and `gateway/session_server_requests.py` `_ask` |
 | `on_room_member_activity` | `tui_gateway/hosted_room_member_activity.py` `emit_room_member_activity` |
@@ -79813,9 +79826,10 @@ inside its checkout by a filter with `index.lock` present, HEAD read from the re
 | Windows `orphaned_update` | only `windows.ps1` (no `/T`); its `hermes update` keeps running and must finish with the marker LIVE until it exits, then gone | `tests/e2e/core/windows_update/test_crash_cells.py::test_desktop_handoff_script_killed_alone_keeps_the_marker_live_until_its_update_ends` | #132354 + #132365 (line-4 delegate) |
 | POSIX commit points | per lane | `tests/e2e/core/upgrade/<area>/test_hostile_<lane>.py` | the lane that owns the file |
 
-The Windows cells run in the Windows install + update journey
-(`.github/workflows/windows-install-update-e2e.yml`); push a `wine2e-install/**`
-branch to run them on demand. Both real-update suites are required on a pull
+The Windows cells run in the Windows install + update E2E
+(`.github/workflows/windows-install-update-e2e.yml`) as three journeys, one install and
+one runner each (`cli_kills`, `handoff_kills`, `git_hold_kills`); push a
+`wine2e-install/**` branch to run them on demand. Both real-update suites are required on a pull
 request whenever the change classifier's `e2e_upgrade` lane fires (any file on
 the update path: `scripts/ci/classify_changes.py`), and the Desktop update suite
 whenever `e2e_desktop_update` fires; they are skipped, and count as passing,
@@ -80075,14 +80089,22 @@ and skip flags.
 ## Failure and recovery
 
 When a stable run fails, its completion event starts `Stable Release
-Publication`, which at once reruns only the failed jobs in the same GitHub
-Actions run. There is no backoff and no schedule. The pass applies only the
-oldest unresolved retry, because GitHub keeps only one pending run in the shared
-stable-release concurrency group. The rerun waits in that group until the pass
-ends. At most two retries are admitted (run attempts 2 and 3). After attempt 3
-fails, the claim is burned and the sequencer may resolve later claims. A lost
-retry request, or a crash between publication mutations, is recovered by the
-next failure event or by dispatching `Stable Release Publication` by hand.
+Publication`. A run that is red only because test legs failed is not a failure
+to retry: it is green with auto-waived tests (below) and waits for a person.
+Any other red reruns at most once, and only when it reads as an infrastructure
+failure (`scripts/releases/failure_report.py` `infra`): every red that blocks
+the run (not a summary gate, not an auto-waived leg or its aggregator) either
+failed no step (the runner was lost), failed a setup step (`Set up job`,
+checkout, `setup-pm`), or has a network error in its log (`Failed to connect`,
+`Operation timed out`, `content-length mismatch`, ...). That rerun is run attempt
+2, via `rerun-failed-jobs` in the same GitHub Actions run, applied at once with
+no backoff. A real build, signing, staging or smoke red, or a second infra red,
+burns the claim at once: a whole-job rerun costs 15-100 minutes and repeats a
+deterministic red. A burned claim with no abandon marker is still derived from
+its run, so a manual `gh run rerun <run> --failed` after a fix to CI that the
+claim does not need brings it back. A lost retry request, or a crash between
+publication mutations, is recovered by the next failure event or by
+dispatching `Stable Release Publication` by hand.
 
 Every source install/update E2E leg also retries itself once inside its own job
 (`tests/install/e2e-assets/leg_retry.py`) when a network or service fault failed
@@ -80094,14 +80116,118 @@ summary. Any other failure fails at once, its log saying why it was not retried:
 a retry of a deterministic red only doubles the time to it. A known failure
 (`tests/install/KNOWN_FAILURES.md`) is never retried.
 
-### Waive a flaky test
+To rerun install/update legs against the same candidate after fixing only a test,
+outside a release retry, make the same test overlay `release.py retry --test-ref`
+uses and pass it as `tested-commit`:
 
-A red test job blocks `publish` even after every build passed, and nothing after
-`All release acceptance checks pass` runs on a red attempt (staging, the Store
-submission, the final gate). When a maintainer has read the log and judges a
-test red a flake, they can record a waiver once the run has finished. First
-list the exact names of the jobs that failed in the run's latest attempt
-(a waiver must quote them byte for byte; GitHub writes `->` in matrix names):
+```bash
+python scripts/release.py test-overlay --commit <candidate sha> --test-ref <branch with the fix> --remote origin
+gh workflow run install-e2e.yml --ref main -f commit=<candidate sha> \
+  -f tested-commit=<overlay sha it printed> -f route=<leg name fragment>
+```
+
+The overlay is the candidate's tree with `tests/` (or each `--test-path`) taken
+from the fix, pushed as the tag `retest-<sha12>-<k>`. `Pick release tags` refuses a
+`tested-commit` whose only parent is not `commit` or that changes anything outside
+`tests/`. The legs check out the overlay's test code; the product and
+`HERMES_TESTED_COMMIT` stay the candidate's. A fix outside `tests/` (the matrix
+generator in `scripts/sandbox/`, say) changes the product commit and needs a new
+candidate.
+
+### Auto-waived tests and the failure report
+
+A red test leg never blocks or slows a stable release. The acceptance and final
+gates list the run's jobs; a red test caller (`Full CI pipeline`, `nix`,
+`pm-bundle`, `termux-checks`, `windows-live`, `Install and update E2E`,
+`Bootstrap installer release identity`, `Windows signed-package acceptance`,
+`macOS arm64 signed-package acceptance`) reads as passed when every red under it
+is an executed test leg or an aggregator of them (`waiver.auto_waive`). Staging,
+publication and the final gate then run, and the run is **green with N
+auto-waived**. Builds, signing, candidate staging, Docker build and tests, the
+desktop install-and-chat smokes and the summary gates stay hard gates. A red
+planner or setup job a leg needs (`Install and update E2E / Expand
+combinations`, `Full CI pipeline / Python tests / e2e-upgrade-plan`,
+`termux-checks / Detect R2 credentials`) keeps its caller blocking: the tests
+never ran. A job with job-level `continue-on-error: true` (install-e2e's
+`Prepare <os> leg inputs`, which every step of keeps green anyway) is best
+effort: the jobs that need it still run, so its red neither blocks nor needs a
+waiver. Auto-waiving never empties a platform's update coverage
+(`waiver.emptied`): when every leg of one platform's update path failed (both
+`Windows signed-package acceptance` legs, or every Windows leg of `Install and
+update E2E`), the caller is BLOCKING however green the rest is. A person's
+`release.py waive --job ... --reason ...` passes the signed-package caller; it
+refuses install-e2e, whose source gate needs a passed leg on every OS, so rerun
+that platform's failed legs instead. One passing leg of
+that platform frees the others to auto-waive. When no leg of an OS ran at all,
+the report says `COVERAGE LOST` instead.
+
+`All release acceptance checks pass` writes the failure report to its job
+summary and as the run artifact `release-failure-report` (`failure-report.md`,
+`failure-report.json`): each red job's name, URL, conclusion, first failed
+step, verdict (auto-waived test leg, aggregator, manually waived, or
+BLOCKING with why), whether it reads as infra, and an excerpt of its log from
+the first failing assertion. Log reads are bounded (3 tries of 60 s each) and
+never fail the gate.
+
+Publishing is the human decision. `python scripts/release.py publish --version
+X.Y.Z --remote origin` reads the attempt's run live, prints the same report and
+refuses while any auto-waived leg is not covered by a manual waiver; read it,
+then publish with `--accept-waived`. That flag reaches the sequencer as the
+`accept-waived` input of `Stable Release Publication`; the sequencer never
+autopublishes an attempt with auto-waived legs and never flushes one ahead of a
+later green claim. The published notes END with one line per accepted test:
+`Published with auto-waived test: <job> (failed in the release run; accepted at
+publish)`. The report is computed from the run's latest attempt, so rerunning a
+fixed test inside the same run (`gh run rerun --job <job id>`, or a
+tests-only retry) updates both the report and what `--accept-waived` covers.
+
+### Publish before the tests finish
+
+The slowest test legs (Windows arm64 signed-package acceptance ran 38.6 minutes
+after everything shipped was ready in run 48022218121) no longer hold a stable
+release. `Stable release is publishable` (`publishable`, stable only) passes once
+every job whose output ships passed: the builds, signing and staging, the native
+smokes (`candidate-manifest`), Docker with its tests (`publish-docker`) and the
+versioned bundle publish. `publish-bundles` now waits for `candidate-manifest`
+instead of `acceptance`; it stages versioned files and an uncommitted Store draft,
+and nothing a customer reads moves until the ordered publication pass flips the
+draft. The test callers keep running and reporting, and `complete` still waits
+for all of them, so autopublish only ever ships a green (or accepted auto-waived)
+run. Canary and commit publication still wait for `acceptance`, so their
+`--require-green` is unchanged.
+
+While the run is still testing, `python scripts/release.py publish --version
+X.Y.Z --remote origin` prints the report with every still-running test job and
+every test job already red, and refuses; `--accept-pending` ships it (it also
+covers `--accept-waived`). The sequencer reads a run in progress whose
+publishable gate passed as green with pending tests and holds it for that
+request alone. The published notes end with `Published before N test jobs
+finished in the release run: ...` and any failed job's auto-waive line.
+A run that has not concluded is pending even after its last test job ends:
+until acceptance and the final gate decide whether a red test job is a
+waivable leg, the report lists them as still running and only `--accept-pending`
+ships it; `--accept-waived` alone needs a run that has finished.
+
+The `--accept-pending` pass cannot wait in the `stable-release` concurrency
+group, because the run it publishes still holds it. Every such pass shares
+`stable-release-accept-pending` instead, and its reconcile job shares
+`stable-heads` with every other publication pass and with the run's `complete`
+job, so two passes never move heads at once. GitHub cancels an older pending job
+in a group when a newer one queues; because only one `--accept-pending` pass at
+a time reaches `stable-heads`, a waiting `complete` is never the one cancelled.
+`release.py publish --accept-pending` also refuses while a publication pass is
+queued or running.
+
+The Store draft is uploaded before the tests finish, so `stable-store` keeps a
+pending draft another outstanding claim (not published, not abandoned) owns,
+and fails with the manual-upload notice instead of replacing it.
+
+### Waive a flaky test by hand
+
+A manual waiver is the admin record that a red is a flake; a leg it names needs
+no `--accept-waived`. Record one once the run has finished. First list the
+exact names of the jobs that failed in the run's latest attempt (a waiver must
+quote them byte for byte; GitHub writes `->` in matrix names):
 
 ```bash
 gh run view <run-id> --repo NousResearch/hermes-agent --json jobs \
@@ -80118,57 +80244,131 @@ python scripts/release.py waive --version 0.23.6 --remote origin \
 
 `waive` refuses unless the version's outstanding attempt has a finished, red run,
 and unless every `--job` is the exact name of a job that failed in that run's
-latest attempt and is an executed test leg of a test caller: `Full CI pipeline`,
-`nix`, `pm-bundle`, `termux-checks`, `windows-live`, `Install and update E2E`,
-`Bootstrap installer release identity`, `Windows signed-package acceptance` or
-`macOS arm64 signed-package acceptance`. Which jobs under a caller are legs comes
-from the workflow graph of the checkout (`scripts/releases/workflow_jobs.py`), not
-from their names: a leg is a real job (not a `uses:` call) that no job in its own
-workflow file lists in `needs`, except aggregators, the jobs whose `if:` holds
-`always()`. A job anything else waits on (`Install and update E2E / Pick release
-tags`, `/ Expand combinations`, `Full CI pipeline / Python tests /
-e2e-upgrade-plan`, `termux-checks / Detect R2 credentials`) is never waivable, and
-a red one keeps its caller blocking: a matrix that never expanded tested nothing.
-A job name the graph cannot place on exactly one workflow job blocks too. An
-aggregator (`Install and update E2E / Source matrix gate`, `/ Result chart`,
-`Full CI pipeline / All required checks pass (v2)`) is never named, and its
-red is excused only while every other red under the caller is a waived leg, at
-least one waived leg is red, and, for `Install and update E2E`, Linux, macOS
-and Windows each still have a source leg that passed (the source gate's
-executed-coverage rule: waiving the only leg an OS ran leaves that OS untested,
-so it stays blocked). `waive` also refuses until the waiver names every failed
-leg of each caller it touches. Builds, signing, candidate staging, Docker (its
-tests run inside the build caller that `publish-docker` needs) and the desktop
-smokes (inside the candidate builds that staging needs) are never waivable, nor
-are the summary gates. It then writes the annotated tag
+latest attempt and is an executed test leg of a test caller listed above. Which
+jobs under a caller are legs comes from the workflow graph of the checkout
+(`scripts/releases/workflow_jobs.py`), not from their names: a leg is a real job
+(not a `uses:` call) that no job in its own workflow file lists in `needs`,
+except aggregators, the jobs whose `if:` holds `always()`. A job anything else
+waits on is never waivable, and a job name the graph cannot place on exactly one
+workflow job blocks too. An aggregator (`Install and update E2E / Source matrix
+gate`, `/ Result chart`, `Full CI pipeline / All required checks pass (v2)`) is
+never named, and a manual waiver excuses its red only while every other red
+under the caller is a waived leg, at least one waived leg is red, and, for
+`Install and update E2E`, Linux, macOS and Windows each still have a source leg
+that passed. `waive` also refuses until the waiver names every failed leg of
+each caller it touches. It then writes the annotated tag
 `waived-rc.<N>-vX.Y.Z-<k>` on the attempt's commit, a permanent public record
 naming the run, its attempt, the jobs, the reason and the GitHub login that
 waived them, and runs `gh run rerun <run> --failed`.
 
-In that rerun, the acceptance and final gates read the attempt's waivers for
-their own run ID and list the run's jobs. A red test caller reads as passed
-only on that positive evidence: a failed job is listed under it and every one
-is a waived leg (or its gate, red because of them), whether the waived leg's
-rerun fails again or passes. A red caller with no failed job listed under it,
-a job with an unknown conclusion, or a listing the API cannot serve blocks.
-Every other job is judged as before, and a run with no red test job reads no
-waiver at all. The rest of the graph (staging, publication, the final gate)
-runs, and `publish` proceeds as usual. A waived leg that fails its rerun still
-leaves the workflow run's conclusion `failure`; the sequencer then reads that
-run's latest-attempt jobs and treats it as green only when `Stable release is
-green` passed, the listing shows at least one red, and every red belongs to a
-test caller the same rule clears (any other red, a summary gate included,
-keeps it red). A rerun after attempt 3 is attempt 4, which the sequencer
-accepts the same way. `publish` opens the release notes with one line per
-waived job: `Published with waived test: <job> (<reason>, waived by @<login>)`.
-A waiver cannot help a build, staging or Docker red, and a code fix still needs
-a new attempt, because a rerun executes the claim's code.
+The gates read the attempt's waivers for their own run ID. A run whose only reds
+are waived or auto-waived legs concludes `failure`; the sequencer reads its
+latest-attempt jobs and treats it as green when `Stable release is green`
+passed, the listing shows at least one red, and every red belongs to a test
+caller a manual waiver or auto-waiving clears (any other red, a summary gate
+included, keeps it red). The notes end with one line per waived job:
+`Published with waived test: <job> (<reason>, waived by @<login>)`. Neither
+helps a build, staging or Docker red, and a code fix still needs a new attempt,
+because a rerun executes the claim's code.
 
 Two limits of the record itself. `waivedBy` is the `gh` login of whoever ran
 `waive`, as that machine recorded it; the gate trusts the tag, so it is not
 independent proof of who authorized the waiver. And anyone with tag push access
 can push a `waived-rc.*` tag: do not rely on waivers for release approval until
 the tag ruleset below covers `refs/tags/waived-rc.*`.
+
+### Retry from a stage at current CI code
+
+A run attempt (`gh run rerun`, the sequencer's automatic retries) reruns whole
+jobs with the workflow code the run was dispatched at. To get a CI fix into a
+release without cutting a new attempt, merge the fix to `main` and retry:
+
+```bash
+# Rerun only what failed (and whatever consumes a rebuilt artifact)
+python scripts/release.py retry --version 1.0.2 --from failed --remote origin
+
+# Reuse the builds and bundle, run the smokes and everything after them again
+python scripts/release.py retry --version 1.0.2 --from smoke --remote origin
+
+# A flaky test fixed on main: rerun install-e2e even though it passed
+python scripts/release.py retry --version 1.0.2 --from failed --rerun install-e2e
+
+# Fixed test code against the same release commit (see below)
+python scripts/release.py retry --version 1.0.2 --from failed --test-ref main \
+  --test-path tests/tools/test_flaky.py
+```
+
+`retry` (alias `resume`; `--tag canary.<stamp>-vX.Y.Z` for a canary) dispatches
+a new `stable-release.yml` run on `main` for the same claim tag. It refuses
+while a run of the claim is still in progress. Stages, in order: `build` (the
+per-platform candidate calls and `archive-inputs`), `bundle` (Windows universal
+bundle), `smoke`, `acceptance` (every test caller and the signed-package arms),
+`gates`. `--from <stage>` reuses every earlier stage, which must have passed;
+`--from failed` reuses every job that passed. `--reuse-run <id>` picks which
+earlier run is the newest one read (default: the newest completed run). The
+command prints the plan before dispatching. `scripts/releases/resume.py` holds
+it.
+
+Admission works the same way as on a first run. It resolves the claim tag to its
+commit, checks the claim object, and requires the draft. Then it reads the
+claim's earlier runs (newest first: a job a retry reused takes its result from
+the run that really ran it, so you can chain retries) and builds the plan:
+
+- A reused build has to have its staged handoffs
+  (`releases/tag/<claim>/handoff-<name>.json`), and each one must name the claim
+  and the admitted commit. Its group receipt (`darwin-arm64-receipt.json`,
+  `win32-bundle-receipt.json`) is validated by `stable.validate_receipt` and
+  pinned by digest for the transitions job. A build whose handoff is already
+  staged can't run again: staging is immutable, so rebuilt bytes would be
+  refused. Cut a new attempt to rebuild it. The handoff receipt is written
+  last, so it alone marks a complete staging. A build that died partway through
+  staging has no receipt and is planned to run again; its earlier part-uploads
+  still collide until staging no longer leaves immutable partial files.
+- A rerun build also reruns everything that consumes it (bundle, smoke,
+  signed-package arm), so no smoke vouches for bytes it did not install.
+- Transitions, `candidate-manifest`, Docker, the gates and publication always
+  run. They are cheap and idempotent against the immutable archive.
+
+Admission turns reused jobs off in its `jobs` output and lists them in
+`reused`. The acceptance and final gates, and `candidate-manifest`, read a
+reused job that skipped as passed. The new run has the same run-name
+(`Stable release <claim>`) and archive, and the sequencer judges a claim by its
+newest run, so publication waits for the retry. That one rule covers every
+decision: the claim's state, its one infrastructure rerun, its auto-waived test
+legs and the failure report `publish` prints all come from the newest run's
+latest attempt (`sequencer.newest_run`), never from an older run. Only runs the
+default-branch controller made count (`stable.is_claim_run`: a `workflow_dispatch`
+of `stable-release.yml` on `main`, or, before the controller moved on
+2026-10-14, a run on the claim tag at the claim commit), so only reviewed code
+can feed a release run: a lookalike dispatched from another branch never
+decides a claim and is never reused by a retry. Manual waivers
+name their run, so a retry starts with none. A reused job skipped in the retry,
+so it is never red there and never auto-waived; the report lists it as reused.
+A job auto-waived in an earlier run is not "passed", so `--from failed` runs it
+again.
+
+**Fixed test code, same release commit.** `--test-ref REF` builds an overlay
+commit: the release commit's tree with `tests/` (or each `--test-path` under
+it) taken from REF. Its only parent is the release commit, and it is pushed as
+`retest-<claim>-<k>`. REF must be on the default branch (merged, reviewed
+test code); a maintainer who reviewed an unmerged fix can pass
+`--allow-unmerged-test-ref` (`retry` and `test-overlay` both take it). A hand
+dispatch of `install-e2e.yml` with `commit` is refused in `Pick release tags`,
+before any job runs code from that checkout or saves a cache from it, unless the
+commit is on the default branch or a release or claim tag names it: only
+reviewed code can feed a release run.
+Admission accepts it only when it has that one parent and changes nothing
+outside `tests/`. The source test callers (`ci`, `nix`,
+`pm-bundle`, `termux-checks`, `windows-live`) then check out the overlay.
+install-e2e and the signed-package arms get it as their separate `tested-commit`
+input: every checkout in `install-e2e*.yml` takes the overlay's test code (so a
+fixed `tests/install/e2e-assets` file reaches them), while their `commit`, and
+`HERMES_TESTED_COMMIT` that the packaged legs compare with the packages' commit,
+stay the release commit. Builds and smokes keep the release commit. The workflow YAML of
+every caller always comes from `main`. The controller must be `main`
+(`stable.check_controller`), because the release-signing secrets trust only the
+default-branch workflow, so a CI fix has to merge before it can retry a
+release.
 
 A newly pushed claim with no observed workflow run remains unresolved for one
 hour. This grace window covers the non-atomic draft and dispatch steps. After the
@@ -80345,8 +80545,26 @@ Publication still waits for the selected suites to finish. The candidate must
 build and pass its smoke tests, but unrelated suite failures do not block it.
 A manual dispatch starts one at any time and requires every selected suite to
 pass unless its `require_green` input is off. Runs queue with
-`cancel-in-progress: false`. If `main` has no new commits, the run resumes an
-unpublished canary or does nothing. The retired `v<stable>+canary.<stamp>` and
+`cancel-in-progress: false`. If `main` still points at the last Canary commit,
+the nightly rebuilds it when Stable has a newer version. Otherwise it resumes
+an unpublished claim or skips an already published build.
+
+After the sequencer verifies a stable advance, either publication workflow
+requests one Canary catch-up with the nightly build and smoke policy.
+If verification failed after the channels moved, a successful recovery requests
+the same check even when there's nothing left to publish. The check waits
+for any running Canary build, then compares the published stable version with
+the stable core of the live Canary. If Stable is ahead, the catch-up run
+tags whichever published commit contains the other. That can mean
+rebuilding the same Canary commit with a new version. It never takes extra
+commits from `main`, and refuses divergent histories or a target outside `main`.
+The result uses the Canary package identity and feeds, so existing installs
+keep receiving nightlies. The stable release does not wait for the rebuild.
+To preview the decision without creating a tag, run
+`python scripts/release.py --canary --catch-up --remote origin` in a full checkout
+with current tags and `origin/main`.
+
+The retired `v<stable>+canary.<stamp>` and
 `-canary.` identities are no longer produced; old ones age out through
 `--prune-canaries`.
 If a process stops after pushing the canary tag, rerunning the command verifies
@@ -82480,7 +82698,7 @@ Nous Research operates `hermesagent.com`, plus `nousresearch.com` and its subdom
 Outside `nousresearch.com`:
 
 - **GitHub:** the [NousResearch organization](https://github.com/NousResearch) and its [hermes-agent repository](https://github.com/NousResearch/hermes-agent) (source, releases, the Nix flake). Raw files from that repository are served from `raw.githubusercontent.com/NousResearch/hermes-agent/...`; that is the same repository, not a separate source. Any other account or repository is not ours.
-- **Docker Hub:** the [`nousresearch/hermes-agent`](https://hub.docker.com/r/nousresearch/hermes-agent) image, published by the repository's release workflow (see [Docker](https://hermesagent.com/docs/user-guide/docker)). Only the `nousresearch` namespace is official; images under other names or registries are not.
+- **Docker Hub:** the [`nousresearch/hermes-agent`](https://hub.docker.com/r/nousresearch/hermes-agent) image, published by the repository's release workflow; tags containing `-pr<N>-` are pull-request previews, not releases (see [Docker](https://hermesagent.com/docs/user-guide/docker)). Only the `nousresearch` namespace is official; images under other names or registries are not.
 - **X (Twitter):** [@NousResearch](https://x.com/NousResearch)
 - **Discord:** [discord.gg/NousResearch](https://discord.gg/NousResearch)
 
@@ -99485,7 +99703,17 @@ that fans out of it. The ear is solid when the wake word is listening.
 
 The toggle IS the setting: turning the wake word on or off — via `/wake` or the
 desktop ear button — also writes `wake_word.enabled` to `~/.hermes/config.yaml`,
-so your choice persists across sessions. You can also flip it by hand:
+so your choice persists across sessions. Turning it on writes the setting only
+once the gateway's listener has started; if that cannot start (no phrase it can
+hear, the engine fails, scoped to another surface, another surface owns it), the
+config file is left as it was. When the desktop app captures audio itself, it
+opens the microphone after that point, so a denied or missing microphone there
+leaves the setting on; the switch shows the error, and you can turn it off. If
+another surface turns the wake word off while it arms, that later choice wins
+and the listener stops. If the setting cannot be written (a read-only config,
+for example), the wake word stays on for this session, the switch says it
+couldn't be saved, and the next re-arm tries the save again. You can also flip
+it by hand:
 
 ```yaml
 wake_word:
@@ -99598,7 +99826,28 @@ agent can set its own phrase — "hey \<agent\>" for every agent you run.
 
 With the sherpa engine, ONE listener can wake ANY agent. Every agent
 whose config has `wake_word.enabled: true` is enrolled automatically; its
-phrase defaults to `hey <profile name>` when unset. Say an agent's phrase
+phrase defaults to `hey <profile name>` when unset (`hey hermes` for the
+default agent). The default agent answers to its phrase even if the wake
+word was only ever turned on with another agent on screen; set
+`wake_word.enabled: false` in the default agent's own config to stop
+"hey hermes" reaching it from other agents' listeners. The
+phrases route the same whichever agent is on screen when the listener
+arms, and they match regardless of case, spacing or compatibility forms
+("Hey  Hermes" and fullwidth "Ｈey Hermes" are "hey hermes"). Each agent's
+phrase and on/off setting are read from its loaded config, so `${VAR}`
+values (from that agent's `.env`) and managed settings apply. If two
+agents claim the same phrase, a phrase an agent set itself beats a default
+one (`hey <name>`, or the default agent's `hey hermes`); between two set
+phrases, or two defaults, the first agent in profile order wins, with the
+default agent first. Which agent armed the listener never matters. A phrase
+the keyword model cannot spell (for example one with accented letters or
+non-Latin script) is skipped too. The gateway log names every phrase that
+is not heard, and so does the desktop app's wake word switch: "'Hey Team'
+is also set for b; it opens a", or "The wake model can't recognise 'Hey
+José' (Hermes)". If no phrase can be heard at all, the listener does not
+start and the switch lists why. `wake.status` and `wake.start` return these
+under `unheard`, each with a `reason` of `cannot_spell` or `taken_by` (plus
+the agent that keeps the phrase). Say an agent's phrase
 and the desktop app live-switches to that agent, opens a fresh session
 there, and starts hands-free voice:
 
@@ -99607,7 +99856,7 @@ there, and starts hands-free voice:
 - "hey trader" → the `trader` agent
 
 Set `wake_word.profile_routing: false` on the listener's agent to opt out
-and listen only for its own phrase. The CLI and TUI are single-agent
+and listen only for its own phrase (`hey <its name>` unless it sets one). The CLI and TUI are single-agent
 processes: a wake phrase belonging to another agent prints the switch
 command (`hermes -p <profile>`) instead of routing.
 
@@ -100760,7 +101009,7 @@ same auth gate as the rest of `/api/`.
 | `POST /api/cloud/agents/{id}/connect` | Reconnect one previously disconnected machine without waking it (`?account=`): clears its `disconnectedCloudMachines` entry and re-saves its connection atomically (re-listing if cached state is cold, errored, or not yet connectable), returning the refreshed `/api/cloud/machines` snapshot (`404 agent_not_found` / `409 not_connectable` / `409 busy` keep suppression intact) |
 | `POST /api/cloud/agents/{id}/token` | A machine pass from the account's sign-in (`?account=`; RFC 8693 exchange; `Cache-Control: no-store`), reused from the relay's pass cache until about 60 s before it expires, so repeat calls cost one portal exchange; body `{rejectedToken}` names a pass the machine just refused, which is re-minted instead of returned. Only for a machine the account's listing names (re-listed once when it does not) → else `404 invalid_target`; a re-list the portal fails is `502`, never `invalid_target`. A portal that does not allow it → `409 exchange_unsupported` |
 | `POST /api/ops/prompt-size` · `/dump` · `/config-migrate` | Diagnostics (backgrounded) |
-| `POST /api/ops/debug-share` | Upload the allowlisted debug summary (no log lines or message text) to a public paste and return the URL (synchronous). Body: `{consent: true, redact?, lines?}`; without `"consent": true` it returns `400` and uploads nothing |
+| `POST /api/ops/debug-share` | `hermes debug share --nous` for the scoped profile: upload the redacted report and full logs privately to Nous diagnostics storage (never a public paste) and return `{destination: "nous", view_url, upload_id, expires_at}` (synchronous). Body: `{nous_consent: true, lines?}`; without `"nous_consent": true` (including a legacy `consent: true`) it returns `400` and uploads nothing |
 | `PUT /api/webhooks/{name}/enabled` | Enable / disable a webhook route |
 | `POST /api/skills/hub/install` · `/uninstall` · `/update` | Skills hub actions (backgrounded) |
 | `GET /api/skills/hub/search` | Search the skill hub across all sources |
