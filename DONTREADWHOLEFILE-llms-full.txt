@@ -1135,6 +1135,12 @@ that could do it refuses instead of corrupting history:
   batch.
 - **A running gateway** whose checkout is moved back to such a release stops itself
   within about 30 seconds, so the older release can start its own.
+- **A gateway starting on a store a newer release marked as holding work this release
+  cannot read** (a saved-state feature it does not know) refuses to take the store over
+  before it recovers, replays or runs any of that work. For the launch profile the boot
+  fails with `incompatible_saved_state` and names the blocking features; a served secondary
+  profile is parked and the others are served. Go back to the newer release to finish or
+  cancel that work, or restore the pre-update state as below.
 
 To go back anyway, restore the state from before the update instead of running the
 older release on the upgraded database:
@@ -1805,6 +1811,10 @@ services.hermes-agent.environmentFiles = [ "/var/lib/hermes/env" ];
 
 Setting `addToSystemPackages = true` does two things: puts the `hermes` CLI on your system PATH **and** sets `HERMES_HOME` system-wide so the interactive CLI shares state (sessions, skills, cron) with the gateway service. Without it, running `hermes` in your shell creates a separate `~/.hermes/` directory.
 
+**Warning — Upgrading a shared NixOS configuration**
+
+If `config.yaml` is readable only by a member of the service group other than the service user, the next rebuild can fail. The service account now merges `settings` on activation and needs read access. Before switching, stop writers and confirm that `$HERMES_HOME/config.yaml` is a regular file, not a link, and belongs to the intended service group. If it is owner-only and you use `addToSystemPackages = true`, have the file owner run `chmod g+rw "$HERMES_HOME/config.yaml"` on that file only.
+
 ### Container-aware CLI
 
 **Info**
@@ -2093,6 +2103,8 @@ The file is only copied if `auth.json` doesn't already exist (unless `authFileFo
 
 Hermes reads files from two directories. Thus there are two options. Use the option for the directory that the file must go into.
 
+On NixOS, set `stateDir` and `workingDirectory` to absolute paths without `.` or `..` segments. Repeated and trailing slashes are allowed. For example, use `/var/lib/hermes/workspace` rather than `/var/lib/./hermes/workspace`.
+
 `documents` installs into the **working directory** of the agent, which is `workingDirectory`. The agent reads its project context from that workspace:
 
 ```nix
@@ -2130,6 +2142,16 @@ the default is a correct selection, and it satisfies the rule.
 Each value is a string or a path. A key in either option can contain subdirectories, and the module makes the parent directories. Each activation installs the files again.
 
 `hermesHomeFiles` needs no `workingDirectory`, because the module owns the `HERMES_HOME` directory. Most users want `hermesHomeFiles`.
+
+**Warning — NixOS upgrades with nested paths**
+
+Older versions may have created directories such as `notes/` for `documents."notes/oncall.md"` as root.
+Before switching, check nested paths under both `workingDirectory` and `HERMES_HOME`.
+If the service user cannot write to a parent directory, activation can fail and leave the old file in place.
+
+Stop writers and back up the affected directories. As the configured service user, move each affected
+real directory aside, recreate it and copy its contents back without preserving root ownership.
+Rebuild and verify the updated documents before removing the backups.
 
 ---
 
@@ -5527,6 +5549,8 @@ Subagents follow the same rule: `delegation.max_iterations` is **unlimited by de
 A rate limit that names its reset (`Retry-After` or a `retry_after` body field) is waited out, capped at 600 s per retry. The live status line shows the wait and, when the provider names it, when the limit resets. One exception: on the free Nous tier (no sign-in), a session someone is watching (the Desktop app, the TUI, the `hermes` terminal chat, an ACP editor) does not sit through a cooldown longer than 60 s, because the free tier's pause covers the whole service and a retry before the reset only meets the same refusal. The turn ends at once and says when the limit lifts; a configured fallback runs first. Unattended runs (`hermes chat -q`, cron, messaging platforms, delegated subagents) keep waiting.
 
 `agent.auto_recovery_cycles` is the safety net *after* both the retries and the fallback chain are spent. When the failure is a transient outage (HTTP 5xx, an `overloaded`/529 response, a connect or read timeout) and no answer text has reached you yet, Hermes does not end the turn with "API failed after N retries" — it waits and tries again, up to this many cycles (default `5`), with a jittered 15/30/60/60/60 s schedule. A provider `Retry-After` header wins over the schedule (honoured up to 120 s). Every surface shows the same line while it waits — `⏳ Provider temporarily unavailable — retrying automatically in 30s (cycle 2/5); press Esc to stop` on the CLI/TUI/Desktop, a status bubble on messaging platforms (`send /stop to cancel`), a `hermes.status` SSE event on the API server, and a log line for cron jobs. Pressing Esc (or `/stop`) cancels the wait immediately. Fallback still comes first: with a fallback chain configured, exhaustion moves to the next provider as before, and the ladder only engages once the chain has nothing left. Authentication, billing, request-format, entitlement, content-policy and account-policy errors never enter the ladder. Set `0` to disable it.
+
+The cycles are one budget per outage, saved in the profile's state store for each chat and route (provider, base URL and model). An outage gets one hour of wall-clock time from its first cycle (time the gateway was not running counts) and the configured number of cycles; later messages in that chat and a gateway restart continue the same budget instead of starting a new one. When the hour or the cycles run out, Hermes says so and stops waiting; until the model answers again on that route or an hour has passed since it gave up, that chat's requests there end after the ordinary retries, with no recovery wait. Your Stop ends an open outage, so the next message starts with a fresh budget; a budget that already ran out still waits for the route to answer or the hour after the give-up. A gateway shutdown or restart is not a Stop, so the step it resumes continues the old budget. An outage that saw no cycle for a whole hour counts as over, and the next failure starts a new budget. Another chat, or the same chat on another model or provider, has its own budget. One request still waits at most the configured number of cycles, whatever mix of failures it meets. A connection-level failure with no HTTP answer (such as connection refused, reset or dropped, DNS failure, network unreachable) may be your own network, so it spends none of the route's budget.
 
 ## Wall-Clock Run Budget
 
@@ -19550,12 +19574,17 @@ A failed delivery stays visible after later runs:
   tick sends nothing, so it keeps the previous send's error. Only a later send
   clears it.
 - **`hermes cron runs` prints each run's delivery outcome**: `delivered`,
-  `NOT delivered`, `delivery pending`, `not delivered: no target`,
-  `nothing sent` (a silent run) or `notice withheld`.
+  `NOT delivered`, `unknown (may have arrived)` (a send cut off mid-way, which
+  is never retried), `delivery pending`, `not delivered: no target`,
+  `nothing sent` (a silent run) or `notice withheld`. When the delivery queue
+  file exists but cannot be read, a failed send shows as
+  `failed or cut off (queue unreadable)` and a warning in the log names the file.
 - **Continuity says when the user never saw the last output.** With
   `continuity=true`, if the previous run's message was refused, had no target,
   or was never confirmed, the injected "previous output" block says so. The
-  next run then doesn't treat it as already reported.
+  next run then doesn't treat it as already reported. When the send was cut off
+  mid-way, the block says the message may already have arrived and that missing
+  confirmation alone is no reason to resend it.
 
 ### Inbox delivery (`inbox`)
 
@@ -23643,7 +23672,7 @@ setting is no longer a separate switch.
 | **Stderr** | 10 KB | Included in output on non-zero exit for debugging |
 | **Tool calls** | 50 per execution | Error returned when limit reached |
 
-All limits are configurable via `config.yaml`:
+The table shows defaults. The tool description shows the limits in effect when Hermes builds it. After editing the limits, start a new session to refresh that description. Execution uses the current configuration. Use a positive integer for the timeout because local and remote kernels handle zero differently. Set both limits in `config.yaml`:
 
 ```yaml
 # In ~/.hermes/config.yaml
@@ -23698,7 +23727,7 @@ When a script fails, the agent receives structured error information:
 - **Non-zero exit code**: stderr is included in the output so the agent sees the full traceback
 - **Timeout**: Script is killed and the agent sees `"Script timed out after 300s and was killed."`
 - **Interruption**: If the user sends a new message during execution, the script is terminated and the agent sees `[execution interrupted — user sent a new message]`
-- **Tool call limit**: When the 50-call limit is hit, subsequent tool calls return an error message
+- **Tool call limit**: Calls beyond the limit (default 50) return an error without running. The first such refusal also appears in `tool_errors`, even if the script finishes normally. `tool_calls_made` counts only dispatched calls. Check for incomplete results and continue with the remaining work in a new cell.
 
 The response always includes `status` (success/error/timeout/interrupted), `output`, `tool_calls_made`, and `duration_seconds`.
 
@@ -51434,6 +51463,22 @@ holds the agent's `gateway.lock` flock, because a stray bump leaves the running 
 permanently behind the fence: every write on that store then fails with `stale_epoch` until
 it restarts, and `/reset` does not recover it (#142330).
 
+The takeover is also where a build adopts the store's saved state, so the same write first
+checks that this build can read it (`persistence/sqlite/authority/state_compat.py`, rules in
+`session_rules/state_compat.py`). A build cannot probe for saved state it does not know, so
+a feature whose saved state an older build cannot interpret must declare it: it writes the
+`state_meta` marker `state_compat.feature.v1.<name>` in the transaction that stores that
+state, deletes it once the state drains, and adds `<name>` to `STATE_FEATURES`. The takeover
+refuses with `IncompatibleSavedState` (`incompatible_saved_state`) when a marker names a
+feature outside this build's `STATE_FEATURES`, or when the `state_compat.writer.v1` stamp (the
+release that last took the store over) does not parse. The takeover's write rolls back with
+the epoch and the store as they were, before any recovery or dispatch, and the refusal names
+the blocking features or the unreadable stamp. A refused launch profile fails the boot; a
+refused served secondary is parked and the gateway serves the others. (The schema setup every
+writable open runs comes before the takeover and is not gated by the check.) A store this
+build can read is taken over and stamped with this build in `state_compat.writer.v1`. Only a
+build that has this check reads the markers, so they guard no move to a release older than this check.
+
 `hermes sessions recover` copies the row-bearing tables above into the
 recovered database (FTS indexes and `schema_version` are regenerated), including
 the lazily-created `delivery_obligations` ledger when the source has one — its
@@ -62931,6 +62976,8 @@ Every read, stat, existence check and write of an agent's user `config.yaml` goe
 `hermes_cli/config_backend.py`. The backend is chosen once per process from
 `HERMES_CONFIG_BACKEND`, never from a config value: `file` is the default, and `remote` is
 [Remote Config](https://hermesagent.com/docs/user-guide/remote-config) (`plugins/config_backends/remote/`).
+`hermes_cli/config_backend_selection.py::selected_backend_name()` names the selected kind after
+the deployment bootstrap (a home's `.env` can select it) without constructing the backend.
 
 ## Helpers
 
@@ -92353,8 +92400,14 @@ Do not mutate a Hermes environment with raw pip or uv commands.
 
 PM's runtime contains `ruamel.yaml`, `packaging`, `tomli-w`, and `truststore`, not the application
 dependency tree. CLI commands and application-requested installs and repairs run
-there. Read-only path and installed-tool lookups remain local. Environment
-currency checks use a ready PM worker. PM never adds its dependencies to an
+there. Read-only path and installed-tool lookups remain local. A file-backed
+source launch answers its environment currency check in-process, importing the
+checker from the committed application environment it is about to activate.
+On a non-file config backend, or when that environment cannot answer, the
+launch's pre-activation check (the one that drives repair) and the public
+`pm.venv_is_current` use a ready PM worker; the later startup diagnostic in
+`check_runtime` still checks in-process when it has no verdict to reuse, as
+before. PM never adds its dependencies to an
 already-running agent's imports. First-party YAML
 readers and writers use ruamel; third-party packages can still require PyYAML in
 the application environment. Failure receipts remain stdlib-only.
@@ -93105,6 +93158,7 @@ A failed agent turn or relay delivery carries a machine-readable `reason` code a
 
 Every machine you register in **Settings → Machines** — local, remote URL, SSH, Hermes Cloud, docker — is a persistent line the Desktop holds open, and the Agents view uses those lines for messaging automatically. No extra setup:
 
+- **Several Desktops can share one gateway.** Each Desktop publishes its own roster to a gateway it connects to and drains only the messages addressed through it, so one person's Desktop does not deliver a teammate's message onto its own machine once both Desktops are up to date (an older Desktop does not name itself, and its messages can still be picked up by any Desktop). Connection ids are private to each Desktop's **Settings → Machines** (every Desktop calls its own machine the same thing). When two Desktops reach the same machine under the same id, bots see it once and whichever Desktop picks a message up delivers it. When they publish different machines under one id, bots address each by its own name; if the names match too, a bot is told to have one renamed in Bot Mode, instead of having its message delivered to whichever machine answered first. A Desktop that stops syncing leaves the roster after about ten minutes.
 - **Rosters propagate on their own.** While the Desktop runs, it periodically tells each connected machine which agents live on the *other* connections. Every Bot Chat's teammate roster then lists them ("Teammates on OTHER connected machines"), with names, roles, and which machine they're on — and the roster refreshes when agents appear, disappear, or get renamed (capability epoch).
 - **`message_agent` reaches them directly.** An agent on your laptop messages the cloud agent with `message_agent(target="moxie", …)` exactly like a local teammate. If the same handle exists on several machines, disambiguate with `target="moxie@<connection>"` (the tool's error tells the agent the exact forms). Each teammate is listed by the machine's name from **Settings → Machines**, so an agent reads `@moxie on Homelab` rather than a bare connection id. Delivery rides the Desktop: the sending gateway queues the message, the Desktop relays it to the target connection's own gateway, the target agent runs a turn in its canonical Bot Chat — as that chat's next turn when it is open in a Desktop — and the reply comes back to the sender as the same background completion notification local DMs use (the process that waits for it is a Hermes entrypoint, so it starts under `approvals.single_query_mode: deny` — the default for an agent's one-shot reply turn — too; an open chat that has not answered within the live-delivery budget reports the message queued there instead; do not resend). Messages to different agents are delivered side by side, so one agent's long turn never delays another agent's mail (or ages it past `bot_mode.envelope_ttl_seconds`); messages to the *same* agent are delivered in order, one turn at a time.
 - **The Desktop is the courier.** Cross-connection delivery works while a Desktop that knows both connections is running (it holds the sockets and the credentials — gateways never see each other's auth). While a reply is outstanding, Desktop checks the target for the answer without waiting for another message. If Desktop closes mid-delivery, reconnect it to both machines before the sender times out (about 52 minutes from sending). Desktop checks for unanswered messages when the connections return and uses the original delivery ID so the target can return its saved reply without running the task again. The first reply recorded for a message stands. For always-on machine-to-machine messaging with no Desktop in the loop, register a peer (`hermes peer`, below) — the two routes coexist.
@@ -97560,18 +97614,35 @@ from: run commands, read, write, edit and search files, all in the same chat.
 The agent keeps its own machine as the default. It acts on your computer only when you ask about
 or want something done there, or when the task needs your local machine.
 
-## Turning it on or off
+## The first time an agent reaches for your computer
+
+You do not need to turn anything on. Every agent on another machine is offered your computer, and the
+first time one actually tries to use it, a card in the chat asks **Let <agent> use this computer?**,
+showing what it wants to do:
+
+- **Allow** turns the setting **On** for that agent and the action goes ahead. Hermes does not ask
+  again for that agent.
+- **Don't allow** turns it **Off** for that agent. The action is refused, the agent is told you said
+  no, and new chats with that agent are no longer offered your computer.
+
+Until you answer, nothing runs on your computer. If the agent stops or the chat is stopped while the
+card is open, the card goes away and nothing is saved, so you are asked again next time.
+
+## Turning it on or off later
 
 Each agent has its own **On/Off** switch. In the Desktop app open the agent (**Agents**, then the
 agent): the **This computer** row under **What it can use** holds it. The same switch is also under
-**Ask before acting → More settings → This computer**.
+**Ask before acting → More settings → This computer**. Before you have answered, the switch reads
+**Off** with "Not asked yet" under it; switching it **On** there skips the question.
 
-When it is **On** (the default), the agent's actions on your computer go through the same
+When it is **On**, the agent's actions on your computer go through the same
 [command approvals](https://hermesagent.com/docs/user-guide/security) as everything else it runs: its **Ask before acting** setting
 decides which commands wait for you, and `/yolo` (approvals off) skips them, exactly as on the agent's
 own machine. There is no separate card per action. To keep an agent off your computer entirely (a
 shared code-review agent on Hermes Cloud, say), switch that agent **Off**; your other agents keep their
-own setting. An older Desktop build's **Ask every time** and **Always allow** both read as **On**.
+own setting. Updating from a build where agents were **On** by default (or had **Ask every time** /
+**Always allow**) resets every agent to not asked yet, so each asks once; an agent you had switched
+**Off** stays Off.
 
 The setting is stored by the Desktop app on this computer, never on the agent's machine, so an agent
 cannot change it. It only appears in the Desktop app (never in the web dashboard) and only for an
@@ -97591,10 +97662,10 @@ agent is Off never gets the `device` parameter.
 
 A backend older than per-agent settings (or a standalone dashboard) does not say which agent a request
 comes from. The Desktop app then never guesses from the agent on screen: such a request is refused when
-any agent on that machine is **Off**, and otherwise allowed.
+any agent on that machine is **Off**, and otherwise asks on a card whose answer covers that chat only.
 
 Deleting an agent from the Desktop app removes its setting, so a new agent created later under the same
-name starts **On**; renaming it keeps the setting. Removing a connection, or pointing it at
+name is asked again; renaming it keeps the setting. Removing a connection, or pointing it at
 another machine, removes the settings of every agent on it.
 
 ## What the agent sees
@@ -99215,7 +99286,30 @@ user's home directory and there's no project to diagnose.
 The check is layered: in-process syntax check first (microseconds),
 then LSP diagnostics second when syntax is clean. A flaky or missing
 language server can never break a write — every LSP failure path
-falls back silently to the syntax-only result.
+falls back silently to the syntax-only result. For `.ts`, `.go` and
+`.rs` files with no runnable language server, the per-file shell
+linter (`npx --no-install tsc`, `go vet`, `rustfmt --check`) runs
+instead. Two exceptions: a `.ts` file under a `tsconfig.json` is not
+shell-linted (single-file `tsc` cannot read the project config; use a
+language server or `tsc -p tsconfig.json`), and `tsc` / `rustfmt` are
+skipped when the terminal's current directory is untrusted (local
+backend).
+
+## Installing servers
+
+Hermes downloads nothing by default (`lsp.install_strategy: manual`).
+It uses a language server that is already present:
+
+- staged by an earlier `hermes lsp install` (in `<HERMES_HOME>/lsp/bin/`,
+  or Hermes' managed tool environment for the Python servers),
+- on `PATH`, or
+- pinned with `lsp.servers.<id>.command`.
+
+To get a missing server, run `hermes lsp install <server_id>` (or
+`hermes lsp install-all`), or set `lsp.install_strategy: auto` to let
+Hermes install a missing server the first time a file in that
+language is edited. `hermes lsp status` shows which servers are
+installed.
 
 Concretely, on every successful `write_file` or `patch`:
 
@@ -99318,9 +99412,8 @@ lsp.trusted_workspaces`, and `hermes lsp status` marks those servers
 
 On a local backend, the post-write shell linters that would use the
 checkout's own toolchain are skipped the same way whenever the terminal's
-current directory is untrusted: `npx tsc` (it runs
-the repository's `node_modules/.bin/tsc`, or installs from the
-registry its `.npmrc` names) and `rustfmt --check` (rustup honours the
+current directory is untrusted: `npx --no-install tsc` (it runs
+the repository's `node_modules/.bin/tsc`) and `rustfmt --check` (rustup honours the
 repository's `rust-toolchain.toml`). Sandboxed backends (Docker, SSH,
 Modal, …) are unchanged.
 
@@ -99451,7 +99544,8 @@ require the `typescript` SDK importable from the same `node_modules`
 tree — Hermes installs `typescript@6` (the last JavaScript-based line;
 TypeScript 7 is the Go port and ships no `tsserver.js`) together with
 the server when you run `hermes lsp install typescript` /
-`hermes lsp install vue-language-server` or auto-install fires on first use.
+`hermes lsp install vue-language-server` (or `install_strategy: auto`
+installs it on first use).
 
 Vue is pinned to `@vue/language-server@2`, started with
 `vue.hybridMode: false` so it hosts its own TypeScript service. The 3.x
@@ -99492,9 +99586,9 @@ lsp:
 
   # How long to wait for diagnostics after each write.
   wait_mode: document      # "document" or "full"
-  # Max seconds to wait for the server on each of the two waits an
-  # edit makes: the pre-edit baseline snapshot and the post-edit
-  # re-check. Only *fresh* diagnostics (produced for the post-edit
+  # Max seconds for each verdict an edit waits for: the post-edit
+  # check and, when it is needed for comparison, the pre-edit one.
+  # Only *fresh* diagnostics (produced for the post-edit
   # content) are ever reported; if the server doesn't finish within
   # this budget, the edit reports "no LSP data" rather than stale
   # errors from before the edit. Raise this for slow servers on big
@@ -99533,9 +99627,13 @@ lsp:
   # trusted_workspaces: ["~/code/my-app"]
 
   # How to handle missing server binaries.
-  #   auto    — install via npm/pip/go install into <HERMES_HOME>/lsp/bin
-  #   manual  — only use binaries already on PATH
-  install_strategy: auto
+  #   manual  — use servers already in <HERMES_HOME>/lsp/bin (or
+  #             Hermes' managed tool environments), on PATH or pinned
+  #             with servers.<id>.command; download nothing (default)
+  #   auto    — also install a missing server via npm/pip/go install
+  #             into <HERMES_HOME>/lsp on first use
+  #   off     — same as manual
+  install_strategy: manual
 
   # Node package manager for the npm-based servers: npm (default), pnpm
   # or yarn. Installs still land in <HERMES_HOME>/lsp/node_modules; a
@@ -99614,7 +99712,7 @@ affecting the other servers.
 
 ## Installation locations
 
-When `install_strategy: auto`, Hermes installs binaries into
+`hermes lsp install` (and `install_strategy: auto`) installs binaries into
 `<HERMES_HOME>/lsp/bin/`. NPM packages land in
 `<HERMES_HOME>/lsp/node_modules/` with bin symlinks one level up.
 Go binaries come from `go install` with `GOBIN` pointed at the
@@ -99636,9 +99734,11 @@ The LSP layer adds a few milliseconds to clean writes when no
 diagnostics are emitted. When diagnostics are emitted, the wait
 budget is `wait_timeout` seconds — typically the server responds in
 tens of milliseconds for ty/tsrs and a few seconds for
-rust-analyzer mid-indexing. Each edit waits twice (a pre-edit
-baseline snapshot for the delta, then the post-edit re-check), so a
-server that never answers costs at most `2 × wait_timeout` per edit.
+rust-analyzer mid-indexing. An edit asks for the post-edit verdict
+and, when it is needed for comparison, the pre-edit one, so a server
+that never answers costs at most `2 × wait_timeout` per edit. The
+write waits at most about 80 ms for the verdict; a slower one arrives
+with a later tool result.
 The very first request against a workspace also pays the spawn and the
 server's initial program build; give large projects room with
 `lsp.warmup_timeout` (only that first, cold request uses it — the
@@ -99707,8 +99807,9 @@ lsp:
 **`hermes lsp status` shows a server as "missing"**
 
 The binary isn't on PATH and isn't in `<HERMES_HOME>/lsp/bin/`. Run
-`hermes lsp install <server_id>` to attempt an auto-install, or
-install the binary manually through the language's normal toolchain.
+`hermes lsp install <server_id>` to install it, or install the binary
+through the language's normal toolchain. With the default
+`install_strategy: manual` Hermes never downloads it on its own.
 
 **`Backend warnings` section in `hermes lsp status`**
 
