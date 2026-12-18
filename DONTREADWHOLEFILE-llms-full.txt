@@ -3291,7 +3291,7 @@ On macOS, `F6`/`F7` mean the physical function keys, not the media/system contro
 | `Ctrl+D` | Exit (on an empty prompt; with text it deletes under the cursor). While the gateway runs a turn, it exits and leaves the turn running: the gateway finishes it, ends the session afterwards, and `hermes --resume` shows the reply. A turn that asks a question (approval or clarify) meanwhile waits for its timeout or for you to resume. Use `Ctrl+C` to stop the turn instead. |
 | `Ctrl+Z` | Suspend Hermes to background (Unix only). Run `fg` in the shell to resume. |
 | `Tab` | Accept auto-suggestion (ghost text) or autocomplete slash commands. While the agent is working in the `modern` layout, `Tab` on a typed message queues it for the next turn |
-| `Tab` / `→` on an empty prompt | **Accept the suggested next prompt.** After a turn finishes, the empty prompt can show a dim guess at your next message followed by `Tab`. `Tab` or `→` turns it into an editable draft (it is never sent for you; `Enter` on an empty prompt does not send it). Typing hides it, and the first `Esc` hides it until the next turn. The guess is one extra request on the session's own model that reuses the turn's prompt cache. Providers that report no cache reads, cron and delegated runs get none. After 20 guesses in a row go unused it guesses only every 10th turn until you take one. On GPT-6 models through the OpenAI Responses API the guess asks for low reasoning effort in the one way that keeps the cache; every other model keeps the turn's effort. Turn it off with `hermes config set display.prompt_suggestions false` |
+| `Tab` / `→` on an empty prompt | **Accept the suggested next prompt.** After a turn finishes, the empty prompt can show a dim guess at your next message followed by `Tab`. `Tab` or `→` turns it into an editable draft (it is never sent for you; `Enter` on an empty prompt does not send it). Typing hides it, and the first `Esc` hides it until the next turn. The guess is one extra request on the session's own model that reuses the turn's prompt cache. Providers that report no cache reads, models on a local server (llama.cpp, Ollama, vLLM), cron and delegated runs get none. After 20 guesses in a row go unused it guesses only every 10th turn until you take one. On GPT-6 models through the OpenAI Responses API the guess asks for low reasoning effort in the one way that keeps the cache; every other model keeps the turn's effort. Turn it off with `hermes config set display.prompt_suggestions false` |
 | `!<command>` | **Shell mode** — run a shell command yourself without spending a model turn (e.g. `!git status`, `!pytest -x`). See below. |
 
 **Multiline paste preview.** When you paste a multi-line block, the CLI echoes a compact single-line preview (`[pasted: 47 lines, 1,842 chars — press Enter to send]`) instead of dumping the whole payload into the scrollback. The full content is still what gets sent; this is just display polish.
@@ -4648,17 +4648,17 @@ TERMINAL_SSH_HOST=my-server.example.com
 TERMINAL_SSH_USER=ubuntu
 ```
 
-**Optional:**
-
-| Variable | Default | Description |
+| Optional variable | Default | Description |
 |----------|---------|-------------|
 | `TERMINAL_SSH_PORT` | `22` | SSH port |
 | `TERMINAL_SSH_KEY` | (system default) | Path to SSH private key |
 | `TERMINAL_SSH_PERSISTENT` | follows `terminal.persistent_shell` (`true`) | Carry exported env vars between commands |
 
+**File sync:** By default (`terminal.ssh_sync_files: true`), Hermes uploads files such as skills to the SSH host and copies changes back at cleanup. Set `terminal.ssh_sync_files: false` in `config.yaml` to stop automatic transfers in both directions.
+
 **How it works:** Connects at init time with `BatchMode=yes` and `StrictHostKeyChecking=accept-new`, then captures the remote login shell's environment once into a snapshot file. Every command runs as a fresh `bash -c` that sources that snapshot, `cd`s to the tracked working directory, and runs your command.
 
-**Skill / config env passthrough:** variables a skill declares in `required_environment_variables`, or that you list under `terminal.env_passthrough`, are forwarded with OpenSSH `SendEnv` — the names go on the `ssh` command line and the values travel in the client's environment, never in the remote command text. The remote `sshd` must accept them; add to `/etc/ssh/sshd_config` on the server and reload sshd:
+**Skill / config env passthrough:** Set `terminal.ssh_passthrough_env: false` in `config.yaml` to disable Hermes environment forwarding independently of file sync. By default (`true`), variables a skill declares in `required_environment_variables`, or that you list under `terminal.env_passthrough`, are forwarded with OpenSSH `SendEnv` — the names go on the `ssh` command line and the values travel in the client's environment, never in the remote command text. The remote `sshd` must accept them; add to `/etc/ssh/sshd_config` on the server and reload sshd:
 
 ```
 AcceptEnv NEXTCLOUD_URL NEXTCLOUD_*      # or the names your skills need
@@ -5697,7 +5697,7 @@ The cache rules follow the API spec of the request, not the vendor. A request wi
 
 The clock is saved with the session (`sessions.prompt_cache_clock`), so a resumed session (and `/context` on a session with no running agent) shows the same window. A compaction committed since the clock was saved makes it unknown, even across a restart.
 
-The status bars answer the one question you usually have before sending: is the cache still warm, and for how long? The CLI and TUI show `● live 4m` (the time left, in whole minutes, `<1m` in the last one) until the window above ends and `○ cold` after it (the TUI from 76 columns; field `cache_state`), the Desktop status bar shows **Cache live · 4m** / **Cache cold** (hover for the time it goes cold), and `/usage` adds `Prompt cache: live, 3m 12s left (until 14:32)` or `Prompt cache: cold`. A keep-alive between messages moves the deadline on, so the indicator stays live across a pause the keep-alives cover. Reopening a chat (`--resume`, the session list, after a gateway restart) shows its state before you send anything, from the window saved with the chat. After a compaction, `/model` switch or `/new` it reads cold, since the next message writes the prompt afresh. It is hidden while the window is unknown (no cached request yet, a route with no known lifetime, a local server that never expires).
+The status bars answer the one question you usually have before sending: is the cache still warm, and for how long? The CLI and TUI show `● live 4m` (the time left, in whole minutes, `<1m` in the last one) until the window above ends and `○ cold` after it (the TUI from 76 columns; field `cache_state`), the Desktop status bar shows **Cache live · 4m** / **Cache cold** (hover for the time it goes cold), and `/usage` adds `Prompt cache: live, 3m 12s left (until 14:32)` or `Prompt cache: cold`. A keep-alive between messages moves the deadline on, so the indicator stays live across a pause the keep-alives cover. On a local model Hermes runs itself, the time left is until the idle model is unloaded: it starts over when a message goes out and when each reply finishes. Reopening a chat (`--resume`, the session list, after a gateway restart) shows its state before you send anything, from the window saved with the chat. After a compaction, `/model` switch or `/new` it reads cold, since the next message writes the prompt afresh. It is hidden while the window is unknown (no cached request yet, a route with no known lifetime, a local server that never expires).
 
 ### Keeping the prompt cache warm
 
@@ -6535,7 +6535,7 @@ display:
   cli_multiline_shortcuts: true  # CLI: Ctrl+J, \ + Enter, and supported Shift+Enter insert newlines (false = legacy c-j submit fallback)
   resume_display: full    # full (show previous messages on resume) | minimal (one-liner only)
   bell_on_complete: false # Play terminal bell when agent finishes (great for long tasks)
-  prompt_suggestions: true  # Desktop, TUI, CLI: after a turn, ghost text in the empty composer guesses your next message; Tab fills it in (never sent for you). One extra request per turn on the session's own model, mostly read from its prompt cache; skipped on providers that report no caching
+  prompt_suggestions: true  # Desktop, TUI, CLI: after a turn, ghost text in the empty composer guesses your next message; Tab fills it in (never sent for you). One extra request per turn on the session's own model, mostly read from its prompt cache; skipped on providers that report no caching and on a local server
   bell_on_prompt: false   # Play terminal bell when a blocking prompt opens (clarify, approval, sudo password, secret capture) — works over SSH
   # Both bell flags also emit an OSC 9 desktop notification (Ghostty, iTerm2, Kitty, WezTerm raise an OS
   # notification; other terminals ignore it) and, inside Warp (TERM_PROGRAM=WarpTerminal with the CLI-agent
@@ -12231,7 +12231,7 @@ A provider plugin that drives Claude Code itself (for example the Claude Code su
 | Sandbox | Default Filter | Passthrough Override |
 |---------|---------------|---------------------|
 | **execute_code** | Blocks vars containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PASSWD`, `AUTH` in name; only allows safe-prefix vars through | ✅ Passthrough vars bypass both checks |
-| **terminal** (local) | Blocks explicit Hermes infrastructure vars (provider keys, gateway tokens, tool API keys) | ✅ Passthrough vars bypass the blocklist |
+| **terminal** (local) | Blocks explicit Hermes infrastructure vars (provider keys, gateway tokens, tool API keys) and the secrets installed plugins declare (`type: secret` settings, `requires_env` entries marked `secret`/`password`) | ✅ Passthrough vars bypass the blocklist |
 | **terminal** (Docker) | No host env vars by default | ✅ Passthrough vars + `docker_forward_env` forwarded via `-e` |
 | **terminal** (SSH) | No host env vars by default | ✅ Passthrough vars forwarded via `SendEnv`; the remote `sshd_config` needs a matching `AcceptEnv` (see [SSH backend](https://hermesagent.com/docs/user-guide/configuration#ssh-backend)) |
 | **terminal** (Modal) | No host env/files by default | ✅ Credential files mounted; env passthrough via sync |
@@ -12259,7 +12259,7 @@ PATH, HOME, USER, LANG, LC_ALL, TERM, SHELL, TMPDIR
 
 Plus any `XDG_*` variables. All other environment variables (API keys, tokens, secrets) are **stripped**.
 
-Variables supplied by an [external secret source](https://hermesagent.com/docs/user-guide/secrets) (Bitwarden, 1Password, a command helper) are also passed, except Hermes-managed credentials: model-provider keys, tool keys Hermes uses itself, and bot, gateway and relay tokens. That covers every name Hermes reads such a credential by: the numbered rotation keys (`DEEPSEEK_API_KEY_2`), any variable a [credential pool](https://hermesagent.com/docs/user-guide/features/credential-pools) entry points at (`source: env:MY_KEY`), any variable the agent's `config.yaml` names as a provider key (`key_env` / `api_key_env` on `model`, `custom_providers`, `providers`, `auxiliary` or fallback entries, or a credential field such as `api_key` written as `${VAR}` / `${env:VAR}`), and the agent-suffixed form the active agent uses (`TELEGRAM_BOT_TOKEN_<PROFILE>`). Those are stripped wherever they are stored. If a server needs one, declare it in that server's `env` (for example `OPENAI_API_KEY: "${OPENAI_API_KEY}"`).
+Variables supplied by an [external secret source](https://hermesagent.com/docs/user-guide/secrets) (Bitwarden, 1Password, a command helper) are also passed, except Hermes-managed credentials: model-provider keys, tool keys Hermes uses itself, and bot, gateway and relay tokens. That covers every name Hermes reads such a credential by: the numbered rotation keys (`DEEPSEEK_API_KEY_2`), any variable a [credential pool](https://hermesagent.com/docs/user-guide/features/credential-pools) entry points at (`source: env:MY_KEY`), any variable the agent's `config.yaml` names as a provider key (`key_env` / `api_key_env` on `model`, `custom_providers`, `providers`, `auxiliary` or fallback entries, or a credential field such as `api_key` written as `${VAR}` / `${env:VAR}`), any variable a remote MCP server's `headers` reference as `${VAR}` or `${env:VAR}`, and the agent-suffixed form the active agent uses (`TELEGRAM_BOT_TOKEN_<PROFILE>`). Those are stripped wherever they are stored. If a server needs one, declare it in that server's `env` (for example `OPENAI_API_KEY: "${OPENAI_API_KEY}"`).
 
 Variables explicitly defined in the MCP server's `env` config are passed through:
 
@@ -19195,6 +19195,10 @@ a scheduled job cannot create, edit, or remove other jobs. Opt in via
 cron:
   allow_agent_scheduling: true   # default: false
 ```
+
+Cron applies managed settings even when the profile has no `config.yaml`.
+The exception is `cron.allow_agent_scheduling`: follow-up scheduling stays off
+until the file exists. An empty mapping (`{}`) is enough to use the managed value.
 
 When enabled, a scheduled agent can manage the cron table like any chat
 session: schedule follow-up one-shots from within scheduled work, tune its own
@@ -38031,6 +38035,7 @@ This is the same trust model that applies to everything the agent reads: web pag
 - **Sandbox the runtime.** Run the gateway with the Docker or SSH terminal backend (or in a VM) when exposed to the internet, so a hijacked turn cannot touch the host.
 - **Scope the toolset.** Disable `terminal`, `file`, and outbound-action tools on webhook-triggered sessions if the route only needs to read and summarize. Fewer capabilities means a smaller blast radius if a payload field carries injected instructions.
 - **Keep approvals on** for any destructive or outbound operation, so an injected instruction cannot act unattended.
+- **Mind what the agent remembers.** An agent-run route has the agent's built-in memory (`MEMORY.md` and `USER.md`) in its system prompt, so a reply can repeat it. For a route that replies publicly (such as `github_comment`), run it as a dedicated agent with no personal memory (the route's `profile` with `gateway.multiplex_profiles` on, served at `/p/<agent>/webhooks/<route>`), or set `memory.memory_enabled` and `memory.user_profile_enabled` to `false` for the agent that runs it (see [Persistent Memory](https://hermesagent.com/docs/user-guide/features/memory#configuration)).
 - **Template narrowly.** Prefer a specific `prompt` with named fields (`{pull_request.title}`) over `{__raw__}` or an empty template that dumps the whole payload, so only the fields you intend reach the prompt.
 
 A rendered prompt is always conversation text: one that starts with `/` (an issue comment such as `/marker-text`) reaches the agent as text and never runs a gateway slash command.
@@ -40298,6 +40303,8 @@ OAuth JSON state is stored in the active profile's `$HERMES_HOME/mcp-tokens/` di
 Hermes restores cached metadata on startup. If it is missing and stored tokens exist, Hermes attempts metadata discovery before refresh; keeping the metadata file avoids that extra discovery step and preserves the discovered token endpoint. Missing metadata does not by itself require a new login, but failed discovery or refresh can still require re-authorization.
 
 Refresh tokens are bound to the authorization server that granted them: Hermes records the discovered issuer alongside the cached tokens and, if a server's advertised authorization server ever changes (server migration, metadata edit, or hijack), the stored refresh token is dropped instead of being sent to the new issuer. The current access token keeps working until it expires, then a normal re-authorization runs against the new issuer.
+
+Stored tokens are also tied to the server `url` they were granted for. If you change the `url` but keep the server name, Hermes won't use the old tokens at the new URL. You can switch back to the original URL and reuse valid tokens before starting a new sign-in. To use the new URL, run `hermes mcp login <server>` or select *Authorize* in Desktop or the dashboard. The CLI browser flow clears the old tokens when login starts, even if you cancel. Older token files without a URL record adopt the first URL they're used with.
 
 The redirect back from the authorization server is checked against RFC 9207: when the server's metadata advertises `authorization_response_iss_parameter_supported`, a redirect without a matching `iss` is rejected. Figma's authorization server (`https://api.figma.com`) advertises that support and then omits `iss`; Hermes fills the missing value from the discovered issuer for that one issuer and logs a warning, so `hermes mcp login figma` completes. A present-but-different `iss` is still rejected, and no other server gets the exemption.
 
@@ -58370,6 +58377,7 @@ These are set automatically by the Docker terminal backend when `proxy.enabled: 
 | `BLUEBUBBLES_PASSWORD` | BlueBubbles server password |
 | `BLUEBUBBLES_WEBHOOK_HOST` | Webhook listener bind address (default: `127.0.0.1`) |
 | `BLUEBUBBLES_WEBHOOK_PORT` | Webhook listener port (default: `8645`) |
+| `BLUEBUBBLES_WEBHOOK_URL` | Callback URL registered with BlueBubbles, e.g. HTTPS via a TLS proxy or tunnel (default: built from host/port/path) |
 | `BLUEBUBBLES_HOME_CHANNEL` | Phone/email for cron/notification delivery |
 | `BLUEBUBBLES_ALLOWED_USERS` | Comma-separated authorized users |
 | `BLUEBUBBLES_ALLOW_ALL_USERS` | Allow all users (`true`/`false`) |
@@ -65389,8 +65397,9 @@ follows the content live, and a theme prelude hands
 the document the app's resolved tokens (`--foreground`, `--muted-foreground`,
 `--accent`, `--border`, `--card`), the app font, and a transparent
 background — so widget-shaped HTML reads as native while a full page keeps
-its own design. Non-HTML targets and remote machines fall back to the
-classic preview card. Tell the agent about your directive in a skill (that's
+its own design. Non-HTML targets and files outside the session's working
+directory fall back to the classic preview card, which
+opens the file only when the user clicks it. Tell the agent about your directive in a skill (that's
 how it learns to emit it).
 
 Previewed widgets can also **talk back**. Inside the frame,
@@ -75150,6 +75159,8 @@ config_schema:
 name and whether a value is set; the Desktop stores the value through the same
 credential route as provider API keys (`PUT /api/env`), and your plugin reads it
 with `get_secret("MY_PLUGIN_API_KEY")` from `agent.secret_scope` — exactly like a `requires_env` entry.
+Local terminal commands do not see the value; a skill that needs it in a shell lists the name in
+`required_environment_variables`, or the user adds it to `terminal.env_passthrough`.
 Never read `.env`, `auth.json` or another tool's credential files yourself (catalog rule 11).
 The `plugins.manage settings` action refuses secret keys and any value whose type
 or `choices` disagree with the schema.
@@ -93667,7 +93678,7 @@ The center of the app. You get:
 - **Streaming responses** with live tool activity and structured tool-call summaries as the agent works. When a tool works on an image (for example `vision_analyze` on a file under the backend's filesystem), expand its activity row to see the image and click it to open it full-size; on a remote connection the image is fetched from the remote machine, not from the computer running the app.
 - **Markdown line breaks** follow Markdown semantics: two trailing spaces create a hard line break; an ordinary newline stays a soft break. Media and preview extraction preserve text outside removed attachment spans, including first-line code indentation and unfinished fenced-code spacing. Code display and Copy preserve leading blank lines, trailing spaces, and terminal blank lines from the Markdown parser.
 - **The same conversation history** as every other Hermes surface — sessions started here resume in the CLI/TUI and vice versa.
-- **Suggested next prompt** — after a reply, the empty composer can show a dim guess at your next message with a **Tab** badge. **Tab**, **→** or clicking the badge fills it in as an editable draft; it is never sent for you. Typing hides it and **Esc** dismisses it until the next reply. It costs one extra request per turn on the chat's own model, which reuses the turn's prompt cache, and is skipped when the provider reports no cache reads (and backs off to every 10th turn after 20 unused guesses in a row). Turn it off with `display.prompt_suggestions: false`.
+- **Suggested next prompt** — after a reply, the empty composer can show a dim guess at your next message with a **Tab** badge. **Tab**, **→** or clicking the badge fills it in as an editable draft; it is never sent for you. Typing hides it and **Esc** dismisses it until the next reply. It costs one extra request per turn on the chat's own model, which reuses the turn's prompt cache, and is skipped when the provider reports no cache reads or the model runs on a local server, where the guess would occupy the model while you type your next message (and backs off to every 10th turn after 20 unused guesses in a row). Turn it off with `display.prompt_suggestions: false`.
 - **Drag-and-drop files** anywhere in the chat area to attach them to your next message.
 - **Independent background drafts** — hidden chat tabs can update their drafts without moving the caret or selection in the visible composer.
 - **Unsent drafts survive a lost session** — a draft you typed into a chat whose session no longer exists (deleted elsewhere, or a stale tab after an agent rename or wiped backend) is carried into the fresh chat the app falls back to, with an inline **Restored your unsent message** strip above the input. **Undo** puts the text back where it was; nothing is sent, navigated, or focused on your behalf, and the strip appears once per lost draft.
@@ -93678,7 +93689,7 @@ The center of the app. You get:
 - **Hide vs. Close for stateful panes** — a zone holding a Browser (or HTML preview) or the Terminal pane offers **Hide** instead of Minimize. Hiding collapses the zone to its restore rail but keeps the pane's body mounted: a live page keeps its unsaved form input, timers, scroll position, and the agent's `drive_preview` automation target; a terminal keeps its running shell and scrollback; and **Restore** shows the same content without a reload. The hidden body is inert — it never takes keyboard shortcuts or steals composer focus. **Close** (the tab's ×) is what actually releases the page or shell.
 - **Interactive HTML** — open a self-contained dashboard from a remote agent in Preview. Its built-in JavaScript runs automatically in an isolated frame, so buttons, filters and charts work without switching views. Bundle scripts, styles, fonts and images into the file. The preview blocks external scripts, API requests, pop-ups and form submissions. For links to other sites, use a downloaded copy in your browser.
 - **Large remote HTML files** — for reports over 16 MB and up to 64 MB, choose **Preview anyway** to load the whole page, including embedded images. **Source** shows only the first 512 KB. Both Desktop and the gateway need the full-page preview update.
-- **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works.
+- **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works, but a page cannot navigate itself onto a network share on another host; open a page on a share in a new preview tab.
 - **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. Password and hidden field values, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack.
 - **Send an attachment while Hermes is working** — in Interrupt mode, sending an image or file stops the current reply and sends the attachment with your message, even without a caption. It runs alone. Previously queued messages stay in order and are combined as usual afterward. Use `/queue` to wait instead. Attachments also wait in Queue or Steer mode, during compaction, or while an approval is pending.
 - **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages; so does a gateway restart, since the pause is not saved. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.)
@@ -98424,7 +98435,7 @@ Routes are mounted under `/api/plugins/<name>/`, so the above becomes:
 - `GET  /api/plugins/my-plugin/data`
 - `POST /api/plugins/my-plugin/action`
 
-Plugin API routes sit behind the dashboard's normal auth gate — unauthenticated requests get a `401` before the plugin route runs, and requests to a disabled plugin's routes are rejected at request time. Still, **don't expose the dashboard on a public interface with `--host 0.0.0.0` if you run untrusted plugins** — an authenticated session can reach their routes too.
+Plugin API routes sit behind the dashboard's normal auth gate. Unauthenticated HTTP requests get a `401` before the plugin route runs. When sign-in is required, the dashboard also rejects WebSocket upgrades without a credential before the plugin handler runs. Uvicorn returns HTTP `403` for a refused handshake. Requests to a disabled plugin's routes are rejected at request time. Still, **don't expose the dashboard on a public interface with `--host 0.0.0.0` if you run untrusted plugins** — an authenticated session can reach their routes too.
 
 #### Don't block the event loop
 
@@ -105439,6 +105450,7 @@ Secure by default; every widening step is explicit:
 - **Prompt-injection filtering** — inbound text is filtered and framed as untrusted peer input. Remote peers cannot invoke operator slash commands.
 - **`@` references stay literal** — `@` context references in a peer's text are not expanded: the gateway attaches no file, folder, git or URL content for them.
 - **Outbound redaction** — credential-shaped strings (API keys, JWTs, tokens) are scrubbed from replies.
+- **Peer calls stay on the configured origin** — a peer's Agent Card may choose the RPC path and tenant on the scheme, host and port of its `a2a_agents` URL. A card that names another origin, including one served from another host after a redirect, is ignored with a warning, and the call goes to the configured URL; point `url:` at the origin the card advertises if that peer's RPC endpoint lives there.
 - **Audit log** — every exchange appends to `~/.hermes/a2a_audit.jsonl`.
 - **Anti-loop** — per-context turn caps stop two agents ping-ponging forever.
 - **Peer Agent Card signatures** (A2A v1.0 §8.4) — off until you set `A2A_TRUSTED_SIGNERS` to a JWKS of the public keys you trust. A peer card whose signature does not verify against one of them is refused by `a2a_discover`, `a2a_call` and `a2a_orchestrate`. An attacker who controls the card can also just drop its signature, so set `A2A_REQUIRE_CARD_SIGNATURE=true` to refuse unsigned or unfetchable cards too; without it an unsigned card is still accepted.
@@ -105640,8 +105652,12 @@ You do **not** need to create a webhook in the BlueBubbles UI. When the gateway 
 
 Two details worth knowing:
 
-- The registered URL carries the server password as a query parameter (`?password=…`) because the BlueBubbles webhook API does not support custom headers — this is how inbound events are authenticated.
+- The registered URL carries a callback token derived from the server password as a query parameter (`?password=…`) because the BlueBubbles webhook API does not support custom headers — this is how inbound events are authenticated. The server password itself is never put in the callback URL; on connect Hermes removes any older registration whose URL still carries it.
 - The webhook listener binds to `127.0.0.1` by default. That is fine when Hermes and BlueBubbles run on the same machine; if they are on different machines, set `BLUEBUBBLES_WEBHOOK_HOST` to an address the Mac running BlueBubbles can reach.
+
+BlueBubbles calls the webhook over plain HTTP unless you give it an HTTPS address. When the two machines are not on a private link (same host, VPN or Tailscale), put the listener behind a TLS reverse proxy or tunnel and set `BLUEBUBBLES_WEBHOOK_URL` (or `platforms.bluebubbles.extra.webhook_url`) to the public HTTPS callback, e.g. `https://hermes.example.com/bluebubbles-webhook`. Hermes registers that URL instead of the one built from host/port/path, and logs a warning on connect when the callback it registers is plain `http` to a non-loopback host.
+
+For a secondary profile on a shared listener, make sure the proxy forwards to `/p/<profile>/<webhook_path>`. For example, if your proxy preserves the path, use `https://hermes.example.com/p/work/bluebubbles-webhook` for the `work` profile.
 
 ## Environment Variables
 
@@ -105652,6 +105668,7 @@ Two details worth knowing:
 | `BLUEBUBBLES_WEBHOOK_HOST` | No | `127.0.0.1` | Webhook listener bind address |
 | `BLUEBUBBLES_WEBHOOK_PORT` | No | `8645` | Webhook listener port |
 | `BLUEBUBBLES_WEBHOOK_PATH` | No | `/bluebubbles-webhook` | Webhook URL path |
+| `BLUEBUBBLES_WEBHOOK_URL` | No | built from host/port/path | Callback URL registered with BlueBubbles (e.g. HTTPS via a TLS proxy or tunnel) |
 | `BLUEBUBBLES_HOME_CHANNEL` | No | — | Phone/email for cron delivery |
 | `BLUEBUBBLES_ALLOWED_USERS` | No | — | Comma-separated authorized users |
 | `BLUEBUBBLES_ALLOW_ALL_USERS` | No | `false` | Allow all users |
@@ -112236,7 +112253,11 @@ One more shared-vault caveat: when several agents share a single Bitwarden **mac
 
 ## Secrets in child processes
 
-Terminal commands, `execute_code` sandboxes and [`no_agent` cron scripts](https://hermesagent.com/docs/user-guide/features/cron#giving-a-script-a-credential) run with a sanitized environment: Hermes-managed credentials are stripped, and only variables you declare in `terminal.env_passthrough` (or a loaded skill's `required_environment_variables`) are forwarded. A declared variable is forwarded with the **owning agent's** value — from that agent's `.env` or its secret sources — even when the agent is served by a multi-agent gateway or the Desktop/dashboard backend and its secrets never entered the process environment. An agent's declared value never reaches another agent's children, and the launch agent's `.env` credentials are dropped from children that run for a served agent. Provider credentials cannot be declared; see [Security → Credential scoping](https://hermesagent.com/docs/user-guide/security).
+Terminal commands, `execute_code` sandboxes and [`no_agent` cron scripts](https://hermesagent.com/docs/user-guide/features/cron#giving-a-script-a-credential) run with a sanitized environment. Hermes strips its own credentials by default. To pass a supported variable that would otherwise be filtered out, declare it in `terminal.env_passthrough` or a loaded skill's `required_environment_variables`.
+
+The local terminal filters variables by name, not by source. A value from `.env` or a secret source under an unfiltered name can reach local commands without a declaration. This filtering is not containment (see [SECURITY.md](https://github.com/NousResearch/hermes-agent/blob/main/SECURITY.md) §2.3). Docker and SSH don't inherit arbitrary host variables by default. Docker also has a separate `terminal.docker_forward_env` list. See [Environment Variable Passthrough](https://hermesagent.com/docs/user-guide/security#environment-variable-passthrough) for the rules by backend.
+
+A declared variable is forwarded with the **owning agent's** value — from that agent's `.env` or its secret sources — even when the agent is served by a multi-agent gateway or the Desktop/dashboard backend and its secrets never entered the process environment. An agent's declared value never reaches another agent's children, and the launch agent's `.env` credentials are dropped from children that run for a served agent. Standard passthrough refuses provider credentials.
 
 ## Adding your own backend
 
