@@ -5442,6 +5442,61 @@ re-run `hermes gateway install` so the unit picks up the new budget. Otherwise s
 gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on macOS the drain
 is limited to what fits inside that.
 
+### Detached managed workers
+
+With `gateway.managed_workers: true`, a CLI session on a custom OpenAI-compatible provider
+(`--provider custom --base-url ...`) runs each turn in its own worker process instead of inside the
+gateway; safe-mode, config-only and Kanban sessions always run this way. By default a worker ends
+with its gateway: a restart or crash in the middle of a turn ends the turn.
+`gateway.detached_workers: true` lets those turns survive the restart:
+
+```yaml
+gateway:
+  detached_workers: false   # default; true lets managed-worker turns survive a gateway restart
+```
+
+- **Linux only.** The worker and the gateway check each other's identity with `SO_PEERCRED`; on
+  macOS and Windows the setting is ignored.
+- **Which sessions.** Each new worker reads the option from its session's frozen launch policy:
+  editing `config.yaml` does not change sessions that already exist, and a running worker keeps
+  the mode it started with.
+- **On restart.** A graceful restart waits for the gateway to go idle. These turns count as
+  active work, and `agent.restart_after_turn_timeout` only triggers a warning.
+  `agent.restart_drain_timeout` applies once shutdown starts, not to the idle wait. If the
+  gateway stops with a successor and a turn is still running after the drain, it hands the
+  turn over. A user Stop still stops the turn, as does removing, deleting or parking the
+  profile on a running gateway, since no gateway follows to reattach it. The
+  worker buffers its output and waits on a private unix socket that only your user can connect
+  to: in the profile's `worker-outboxes/` directory, or, when that path is too long for a unix
+  socket, in a directory of its own under `XDG_RUNTIME_DIR` (or the temp directory) that exists
+  only while it waits. If no writable root can accommodate the socket path, the turn runs without
+  detachment. The next gateway reattaches it once its API is up: same worker process,
+  same turn, which then settles normally (`gateway.log` logs `Re-adopted managed worker`).
+- **systemd.** Under a systemd service each such worker runs in its own transient user scope
+  (`systemd-run --user --scope`, unit `hermes-worker-mw-<id>`), so the service's restart does not
+  kill it. That needs the gateway user's session bus (`/run/user/<uid>/bus`); for a system-level
+  unit, `sudo loginctl enable-linger <user>`. Without a reachable bus the gateway logs a warning
+  and does not detach the worker: a restart ends its turn as without the setting.
+- **Final result.** A live, verified worker can also finish handing over the original result if
+  it already recorded its finish but the previous gateway had not yet settled the turn.
+  A stored finish receipt alone is not a substitute for reattaching the worker.
+- **Held.** When the gateway cannot tell whether the worker is still alive (its process or the
+  machine's boot ID cannot be read, at startup or when reattaching it fails), or a failed reattach
+  leaves a worker that has not exited, it neither reattaches it there nor gives the turn up: the session is held, so the turn and every message queued behind it wait and `/discard` is
+  refused while the worker may still run. The gateway re-checks it for 30 seconds and releases the
+  hold as soon as it can tell: a live worker is reattached, a gone one leaves the turn `unknown` as
+  below. After that `gateway.log` names the session and the recorded pid. Do not stop that process:
+  the pid may have been reused by another program. Restore process inspection, then restart the
+  gateway to recheck the worker.
+- **Downgrading.** A release without detached workers neither reattaches a handed-over turn nor
+  honours a held one: before you downgrade, Stop detached turns or wait for them to end, or an
+  orphaned worker keeps running for up to 15 minutes beside the older gateway, which may let its
+  turn be discarded meanwhile.
+- **Still `unknown`.** The turn is recorded `unknown`, as without the setting, when no gateway
+  reattaches the worker within 15 minutes (it then ends itself and its process group), when it
+  crashed or was killed first, or when its identity check fails. A worker killed while it waits can
+  leave its socket pathname and directory behind.
+
 ## Session Stall Watchdog
 
 The gateway runs a notify-only stall watchdog (`agent.session_stall_timeout`, default `300` seconds, `0` = disabled). When a busy session has a **pending inbound follow-up** and the agent's shared activity clock has been idle for at least this long, the gateway logs a WARNING and sends the user a one-shot notification:
@@ -17529,7 +17584,10 @@ catalog cannot be downloaded (offline, or slower than its 60-second download
 budget) and the catalog shipped with your Hermes is older than the install, the
 update is reported as unknown and nothing changes. New Python dependencies
 are never installed unattended either: that update waits for
-`hermes plugins update <name>` in a terminal. While `hermes update` has
+`hermes plugins update <name>` in a terminal. The same goes for an update that
+turns on a plugin you have not enabled (its new version declares
+`kind: model-provider`, which loads without a `plugins.enabled` entry): in a
+terminal the update asks first, and unattended it is not applied. While `hermes update` has
 replaced the code under a running gateway, the gateway waits for its restart
 before applying plugin updates. It runs on the gateway's housekeeping thread, so it
 never delays starting a session, and an offline check costs one warning.
@@ -42126,7 +42184,9 @@ The final answer still arrives only in `run.completed`; private reasoning never 
 `message.interim`. Gate: `display.interim_assistant_messages` (default `true`).
 
 Tool lifecycle events carry `tool.started` (`tool`, `preview` of the arguments) and
-`tool.completed` (`tool`, `duration` in seconds, `error`, and a `preview` of the result). The
+`tool.completed` (`tool`, `duration` in seconds, `error`, and a `preview` of the result). Both
+carry the call's `tool_call_id` when the runtime supplies one: pair a completion with its start by
+that id, not by tool name, since parallel calls of one tool share the name. The
 `error` flag reflects the tool's own outcome — a non-zero terminal `exit_code`, a structured
 `{"error": ...}` result, a denied approval — whether the result arrives as a JSON string or an
 already-parsed object. The completion `preview` is the result text (structured results are
@@ -42306,7 +42366,7 @@ External UIs can manage Hermes sessions over REST without standing up the dashbo
 | `GET` | `/api/sessions/{id}/messages` | Message history for a session. `include_compacted=true` also returns the turns a context compaction archived (default: live transcript only). `inline_images=false` renders image attachments as `[image]` placeholders instead of inline data URIs — the transcript travels in kilobytes, for clients reading over a network |
 | `POST` | `/api/sessions/{id}/fork` | Branch the session via the session store's lineage (matches CLI `/branch` semantics) |
 | `POST` | `/api/sessions/{id}/chat` | Run one synchronous agent turn |
-| `POST` | `/api/sessions/{id}/chat/stream` | SSE wrapper over a single turn — emits `assistant.delta`, `assistant.commentary` (mid-turn commentary: `message_id`, `text`, `already_streamed`; never folded into `assistant.completed`), `tool.started`, `tool.completed`, `tool.failed` (a tool that finished with an error), then a terminal `run.completed` / `run.failed` / `run.cancelled` event that matches how the turn ended (see [Terminal run status](https://hermesagent.com/docs/developer-guide/programmatic-integration#terminal-run-status)) |
+| `POST` | `/api/sessions/{id}/chat/stream` | SSE wrapper over a single turn — emits `assistant.delta`, `assistant.commentary` (mid-turn commentary: `message_id`, `text`, `already_streamed`; never folded into `assistant.completed`), `tool.started`, `tool.completed`, `tool.failed` (a tool that finished with an error; the three tool events carry `tool_call_id` when the runtime supplies one, so pair a completion with its start by that id: parallel calls of one tool finish in any order), then a terminal `run.completed` / `run.failed` / `run.cancelled` event that matches how the turn ended (see [Terminal run status](https://hermesagent.com/docs/developer-guide/programmatic-integration#terminal-run-status)) |
 
 `/v1/capabilities` advertises the full surface via `session_*` feature flags and `endpoints.session_*` entries so external UIs can detect support and fall back safely. Inline images are supported in `chat` and `chat/stream` payloads (multimodal-aware path).
 
@@ -48837,6 +48897,16 @@ When the model returns tool calls:
 - **Multiple tool calls** → executed concurrently via `ThreadPoolExecutor`
   - Exception: tools marked as interactive (e.g., `clarify`) force sequential execution
   - Results are reinserted in the original tool call order regardless of completion order
+  - Each result is written to the session DB as soon as it finishes, so a crash mid-batch keeps
+    every finished result; stored rows are in finish order and replay puts them back in call order
+    (`session_rules/tool_result_order.py`). Completion events carry the call's `tool_call_id` and
+    arrive in completion order
+  - The tool-loop guardrail observes results in call order: a result that finished ahead of an
+    earlier call is observed once that call is, and no result is observed until every call in the
+    batch has passed its guardrail check, so a fast result never decides whether a queued sibling
+    runs. A note or reference stub that adds rebuilds the row
+    the way an in-order result is built and rewrites its stored row in place; if the store refuses
+    the rewrite, the live row stays as stored, without that output
 
 ### Execution Flow
 
@@ -51665,6 +51735,22 @@ SQLite WAL readers still participate in shared-memory coordination: `mode=ro`
 may create empty WAL/SHM sidecars or update SHM read marks. The read-only contract
 forbids canonical schema/data writes, repair and checkpointing; it does not make
 live SQLite coordination files immutable.
+
+## Making storage changes
+
+Code outside `persistence/` and `persistence_assembly.py` reaches `state.db` only through the storage interface. Three rules keep it that way:
+
+1. Need data the interface does not expose: add a verb to the interface with a contract test, and implement it in the backend. Never open the file directly.
+2. Tables and triggers belong to the backend. Every store gets them through the upgrade step, not whenever something opens the file.
+3. Before merging a schema change, open a previous-release store with the new code, read-only as well as read-write.
+
+`scripts/ci/check_backend_imports.py` enforces the first rule in CI and in `scripts/check`. A function outside the storage layer fails it when it opens a SQLite connection and names `state.db` (`state-db-connect`); when it runs SQL on a `state.db` table on a connection not known to target another database (`state-db-sql`: a passed-in connection counts, one opened on `kanban.db` does not); or when it reads `sqlite_master` in a file that names `state.db` (`state-db-schema-read`). Each failure names the file, the line and the rule. Tests, eval harnesses under `evals/` and rig harnesses under `scripts/desktop_rig/` are not checked, because they inspect a store from outside on purpose.
+
+The guard reads table names from the backend's `CREATE TABLE` statements, plus `_RUNTIME_TABLES` in the guard for tables whose name is built at run time. When `tests/scripts/test_check_backend_imports.py` reports a table a fresh store creates that the scan misses, add that name to `_RUNTIME_TABLES`.
+
+Files that keep such access until they move onto the storage interface are listed in `scripts/ci/state_db_access_allowlist.tsv`, one `path<TAB>reason` line each. A listed file that no longer reaches `state.db` fails the check until its line is removed.
+
+When the guard flags code that does not touch `state.db`, name the other database where the connection opens: a literal path such as `kanban.db`, or a path helper named for that database, such as `kanban_db_path()`. `gateway.hosted_rooms.default_db_path()` does not count: it returns `shared-state.db`, which the storage layer owns. When the code does read `state.db` and the interface has no verb for it, add the verb. An allowlist line is the exception, and adding one needs a review from a persistence owner.
 
 ## Schema Version and Migrations
 
@@ -54749,8 +54835,8 @@ Every event carries `timestamp` (Unix epoch milliseconds).
 |---|---|
 | `system` | `subtype: "init"`, `model`, `session_id` |
 | `text` | `text` — a streamed assistant text delta |
-| `tool_use` | `name`; `input` when the tool arguments are available |
-| `tool_result` | `name`, `output` (capped at 5000 chars), `duration_ms`, `is_error` |
+| `tool_use` | `name`; `input` when the tool arguments are available; `tool_call_id` when the runtime supplies one |
+| `tool_result` | `name`, `output` (capped at 5000 chars), `duration_ms`, `is_error`; `tool_call_id` when the runtime supplies one (pair it with its `tool_use` by that id: parallel calls of one tool finish in any order) |
 | `result` | `session_id`, `exit_code`, `text`, `tokens` (`input`, `output`, `total`, `cache_read`, `cache_write`), `duration_ms`; `error` when the turn failed; `replay_gap: true` when the run fell behind the gateway's stream and re-attached, so its `text` events stopped early (`text` here is still the whole reply) |
 
 Once a conversation starts, its terminal record is always `result` — including
@@ -78375,7 +78461,7 @@ A truncation parameter without `confirm_truncate` is refused with code `4004` or
 
 A truncating submit is never absorbed by the busy-input policy. While a turn is still running, an ordinary `prompt.submit` is steered, redirected, or queued (`display.busy_input_mode`), but a rewind / edit / regenerate refuses with code `4009` (`session busy`) instead — queueing it would drop the history cut and run the edit as a plain follow-up after the un-edited turn. Hosts call `session.interrupt` and retry the same submit until it lands; the Desktop app does this automatically, so editing a message while Hermes is still thinking stops the live turn and reruns from the edited prompt.
 
-A user's Stop passes `hold_queue: true` to `session.interrupt` when it should not roll into the next queued message. The input queued at that moment stays queued (pending snapshots then carry `queue_held: true`) until `prompt.resume_queue`, or until any client's next `prompt.submit` of new input to the session (only a submission the owner admits as new releases it: a duplicate of an admitted submission id, retried or sent concurrently, releases nothing), which runs after the held rows. An interrupt that exists to reach the queue (send-now) omits it. Owners that predate the hold send no `queue_held` and refuse the parameter, so a host sends it only to an owner whose snapshots carry `queue_held`. The hold is in memory: an owner restart releases it.
+A user's Stop passes `hold_queue: true` to `session.interrupt` when it should not roll into the next queued message. The input queued at that moment stays queued (pending snapshots then carry `queue_held: true`) until `prompt.resume_queue`, or until any client's next `prompt.submit` of new input to the session (only a submission the owner admits as new releases it: a duplicate of an admitted submission id, retried or sent concurrently, releases nothing), which runs after the held rows. An interrupt that exists to reach the queue (send-now) omits it. Owners that predate the hold send no `queue_held` and refuse the parameter, so a host sends it only to an owner whose snapshots carry `queue_held`. The hold is stored with the admissions: it survives an owner restart, and new input does not release it while a turn or worker lost in a restart (`unknown`) still fences the queue. A Stop that lands while a Resume or new input is still committing wins: the queue stays held. When the owner could not store the hold, `session.interrupt` still stops the turn and this owner keeps the queue held, but its result carries `hold_stored: false` (absent otherwise): an owner restart would release that hold, so a host warns the person.
 
 On a successful truncating submit against a durable session, the `prompt.submit` result additionally carries `survivor_user_row_ids` — the fresh post-rewrite row IDs of the surviving user turns, in visible-user-ordinal order. The rewrite re-inserts the kept prefix as new rows, so every row ID the host cached before the rewind is stale afterward; rebind cached IDs from this list (a `null` entry means that turn has no durable ID — drop the cached one) or the next rewind targeting an older surviving turn will be refused with `4018`.
 
@@ -87404,6 +87490,7 @@ The `hermes model` picker shows Gemini models maintained in Hermes' provider reg
 | Model | ID | Notes |
 |---|---|---|
 | Gemini 4 Neon | `gemini-4-neon` | Gemini 4 model with 1M context window, 64K single-request output (long decode up to 1M), and an `xhigh` thinking level. Paid tier only |
+| Gemini Helium | `gemini-helium` | 1M context window, `minimal` through `xhigh` thinking levels (default `high`), temporary alias `gemini-4-helium` |
 | Gemini 4 Hydrogen | `gemini-4-hydrogen` | Fast Gemini 4 model for everyday coding and agentic work; same window and long decode as Argon, plus an `xhigh` thinking level. Free and paid tiers |
 | Gemini 4 Carbon | `gemini-4-carbon` | Strongest reasoning model; spends more thinking per turn than Argon, with the same window, long decode and price. Paid tier only |
 | Gemini 4 Argon | `gemini-4-argon` | Flagship reasoning model; shared 1M input+output window, long decode up to 1M output tokens |
@@ -87438,6 +87525,8 @@ On a `Gemini API key`, Gemini 4 Argon and Gemini 4 Carbon always think; Hermes m
 | `max`, `ultra` | `high` | 1,048,576 tokens minus the input (long decode) |
 
 Gemini 4 Hydrogen and Gemini 4 Neon have a fourth level, `xhigh`: on Hydrogen and Neon, Hermes sends `xhigh` for the `xhigh`, `max` and `ultra` efforts, with the same output budgets as above. Google's default level for Hydrogen and Neon is `high`.
+
+Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) supports five levels: `minimal`, `low`, `medium`, `high` (Google's default), and `xhigh`. Unlike Argon, Carbon, Hydrogen, and Neon (which reject `minimal` and stay at `low`), Hermes maps `none` and `minimal` to `minimal` (with thoughts hidden for `none`) and sends `xhigh` for `xhigh`, `max`, and `ultra`.
 
 Without long decode a single request stops at 65,536 output tokens when streaming (32,768 non-streaming), thinking included. With `xhigh` or `max`, Hermes raises `maxOutputTokens` and, when a request reaches the per-request cap with budget left (`finishReason: CONTINUATION`), resends the same request with Google's `continuationToken` until the model finishes. The hops are joined into one reply.
 
@@ -87692,6 +87781,7 @@ Vertex requires the `google/` vendor prefix on model IDs. The `hermes model` pic
 |-------|----|
 | Gemini 3.8 Flash | `google/gemini-3.8-flash` |
 | Gemini 4 Neon | `google/gemini-4-neon` |
+| Gemini Helium | `google/gemini-helium` |
 | Gemini 4 Hydrogen | `google/gemini-4-hydrogen` |
 | Gemini 4 Carbon | `google/gemini-4-carbon` |
 | Gemini 4 Argon | `google/gemini-4-argon` |
@@ -87721,7 +87811,7 @@ The Gemini 3.x preview models and the Gemini 4 models are served through the `gl
 
 ## Reasoning / Thinking
 
-Vertex exposes Gemini's thinking budget through the OpenAI-compatible surface. Hermes maps its reasoning-effort setting onto `extra_body.google.thinking_config` automatically, so `reasoning_effort` works the same way it does on other Gemini surfaces. On Gemini 4 Hydrogen and Neon, the `xhigh`, `max` and `ultra` efforts send the `xhigh` thinking level; Gemini 4 Argon and Carbon stop at `high`. Long decode (output past 64K) is not available on this surface.
+Vertex exposes Gemini's thinking budget through the OpenAI-compatible surface. Hermes maps its reasoning-effort setting onto `extra_body.google.thinking_config` automatically, so `reasoning_effort` works the same way it does on other Gemini surfaces. On Gemini Helium, Gemini 4 Hydrogen, and Gemini 4 Neon, the `xhigh`, `max` and `ultra` efforts send the `xhigh` thinking level; Gemini 4 Argon and Carbon stop at `high`. Gemini Helium also supports `minimal` as its floor (for `none` and `minimal`, with thoughts hidden for `none`); Argon, Carbon, Hydrogen, and Neon stay at `low`. Long decode (output past 64K) is not available on this surface.
 
 ## Diagnostics
 
@@ -93746,7 +93836,7 @@ The center of the app. You get:
 - **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works, but a page cannot navigate itself onto a network share on another host; open a page on a share in a new preview tab.
 - **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. Password and hidden field values, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack.
 - **Send an attachment while Hermes is working** — in Interrupt mode, sending an image or file stops the current reply and sends the attachment with your message, even without a caption. It runs alone. Previously queued messages stay in order and are combined as usual afterward. Use `/queue` to wait instead. Attachments also wait in Queue or Steer mode, during compaction, or while an approval is pending.
-- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages; so does a gateway restart, since the pause is not saved. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.)
+- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.)
 - **Task progress above the composer** — expand the Tasks header to inspect each phase. Long lists stay bounded above the input; scroll inside the expanded list to reach the final tasks without moving the conversation.
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — returning to a session restores its saved distance from the bottom instead of always jumping to the latest message. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
