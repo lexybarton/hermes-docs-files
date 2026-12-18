@@ -4535,7 +4535,7 @@ In a named agent, its gateway chats, Desktop sessions, cron jobs and Kanban work
 Terminal, file, and `execute_code` calls use `docker exec` in the selected container. Installed packages, files in `/workspace`, and **background processes** carry over between calls and Hermes processes using that container. Closing a TUI session, running `/quit`, or starting a new `hermes` invocation does not itself remove it; the next process can reuse it through its labels. See **Container lifecycle** below for the exact teardown rules.
 
 **Per-session isolation mode (`container_persistent: false`).** Setting `container_persistent: false` on the Docker backend switches to one container **per session**: every chat (desktop app session, gateway conversation, TUI session) gets its own fresh sandbox, created on its first terminal/file call and removed when the session closes or goes idle past `lifetime_seconds`. Nothing carries over between sessions — no filesystem state, no mounts, no background processes. With `docker_mount_cwd_to_workspace: true`, only the workspace **attached to that session** is mounted at `/workspace`; a fresh session with no attached directory gets an empty workspace instead of inheriting the previous session's mount. `delegate_task` subagents still share their parent session's container. Use this mode when the sandbox is a security boundary between conversations; keep the default `true` when you want the long-lived shared container described above.
-
+Hermes does not automatically mount uploaded files into per-session Docker containers.
 ```yaml
 terminal:
   backend: docker
@@ -5589,6 +5589,7 @@ agent:
   budget_warning_ratio: null   # Optional one-time checkpoint warning, e.g. 0.75
   api_max_retries: 3           # Retries per provider before fallback engages (default: 3)
   auto_recovery_cycles: 5      # Wait-and-retry cycles after retries + fallback are spent on an outage (0 = off)
+  offline_wait_minutes: 360    # No network to the provider: wait this long for it to return, then continue (0 = off)
 ```
 
 `agent.max_turns` is **unlimited by default** — the turn cap caused more problems than it solved (silent mid-task truncation), so out of the box Hermes runs a conversation turn to completion. To impose a cap, set a positive integer. To be explicit about "no limit", any of these case-insensitive spellings work: `"none"`, `"null"`, `"unlimited"`, `"infinite"`, `"infinity"`, `"inf"`, `0`, `-1` (they resolve to a `sys.maxsize` sentinel so the loop never exits on a turn count).
@@ -5606,6 +5607,10 @@ A rate limit that names its reset (`Retry-After` or a `retry_after` body field) 
 `agent.auto_recovery_cycles` is the safety net *after* both the retries and the fallback chain are spent. When the failure is a transient outage (HTTP 5xx, an `overloaded`/529 response, a connect or read timeout) and no answer text has reached you yet, Hermes does not end the turn with "API failed after N retries" — it waits and tries again, up to this many cycles (default `5`), with a jittered 15/30/60/60/60 s schedule. A provider `Retry-After` header wins over the schedule (honoured up to 120 s). Every surface shows the same line while it waits — `⏳ Provider temporarily unavailable — retrying automatically in 30s (cycle 2/5); press Esc to stop` on the CLI/TUI/Desktop, a status bubble on messaging platforms (`send /stop to cancel`), a `hermes.status` SSE event on the API server, and a log line for cron jobs. Pressing Esc (or `/stop`) cancels the wait immediately. Fallback still comes first: with a fallback chain configured, exhaustion moves to the next provider as before, and the ladder only engages once the chain has nothing left. Authentication, billing, request-format, entitlement, content-policy and account-policy errors never enter the ladder. Set `0` to disable it.
 
 The cycles are one budget per outage, saved in the profile's state store for each chat and route (provider, base URL and model). An outage gets one hour of wall-clock time from its first cycle (time the gateway was not running counts) and the configured number of cycles; later messages in that chat and a gateway restart continue the same budget instead of starting a new one. When the hour or the cycles run out, Hermes says so and stops waiting; until the model answers again on that route or an hour has passed since it gave up, that chat's requests there end after the ordinary retries, with no recovery wait. Your Stop ends an open outage, so the next message starts with a fresh budget; a budget that already ran out still waits for the route to answer or the hour after the give-up. A gateway shutdown or restart is not a Stop, so the step it resumes continues the old budget. An outage that saw no cycle for a whole hour counts as over, and the next failure starts a new budget. Another chat, or the same chat on another model or provider, has its own budget. One request still waits at most the configured number of cycles, whatever mix of failures it meets. A connection-level failure with no HTTP answer (such as connection refused, reset or dropped, DNS failure, network unreachable) may be your own network, so it spends none of the route's budget.
+
+`agent.offline_wait_minutes` (default `360`) handles a different failure: this machine cannot reach the provider at all (Wi-Fi or network card down, DNS gone, a proxy that stopped listening). Retrying or cycling the ladder cannot help there, so once the retries and the fallback chain are spent and the failure is a connection error with no HTTP response, Hermes checks the first hop of the request (the `HTTPS_PROXY`/`HTTP_PROXY` proxy when one applies, else the provider host from `base_url`) with one TCP connect (name lookup included, at most 2 s; non-TCP routes such as `http+unix://` are never probed). If that fails too, the turn waits instead of ending: it shows `🌐 Waiting for network — can't reach <host>:<port>. The turn continues by itself when it's back (up to 360 min); press Esc to stop` once, re-checks after about 5 s, 10 s, then every 15 s (each ±20%, so turns parked by the same outage do not check in lockstep; turns in one process checking the same host and port can share a check), and when the host answers again it prints `🌐 Network back after Ns — continuing.` and resends the same request. To spread simultaneous retries, Hermes assigns half-second slots with jitter in a repeating 10 s window. It skips a delay that would use up the remaining wait. The last check runs when the limit is reached: if the host answers then, the request still resumes. The wait spends no retries, no recovery cycles and none of the chat's outage budget above, and it covers every route that runs a turn: chats, subagents, `/goal` and `/loop` continuations, background-delegation completions, cron jobs and `hermes chat -q`. Esc (or `/stop`) ends it immediately, even mid-check, and like any Stop it ends the chat's open outage. Provider-side errors (5xx, 429, 4xx) never enter it, but a provider port that refuses connections looks the same as no network from here, so a stopped local model server (e.g. `http://localhost:11434`) also waits until it is back. The wait counts as activity, so gateway and cron inactivity limits do not cut it short: `offline_wait_minutes` bounds it unless you stop the turn. After the limit, the normal recovery ladder takes over. Set `0` to restore the old fail-after-retries behaviour.
+
+**Checking a network wait on Telegram.** While a foreground turn is waiting for the network, send `/status` in the same chat to see when it recorded the wait and its original time limit. If a restart left the turn unresolved, `/status` still shows when it recorded the wait. It shows recorded history, not live connectivity, and a failed cleanup can leave it after the route is back. It does not say why the turn stopped. The gateway stores the reason and times alongside the turn in the profile's `state.db`. The wait record contains no prompt, endpoint or credentials and does not authorize a retry.
 
 ## Wall-Clock Run Budget
 
@@ -7493,7 +7498,7 @@ delegation:
   # model: "google/gemini-3-flash-preview"  # Override model (empty = inherit parent)
   # provider: "openrouter"                  # Override provider (empty = inherit parent)
   # base_url: "http://localhost:1234/v1"    # Direct OpenAI-compatible endpoint (takes precedence over provider)
-  # api_key: "local-key"                    # API key for base_url (omitted = the parent agent's key, or the named provider's own key)
+  # api_key: "local-key"                    # API key for base_url (omitted = the parent agent's key on the parent's own origin, else the key resolved for that URL)
   # api_mode: ""                            # Wire protocol for base_url: "chat_completions", "codex_responses", or "anthropic_messages". Empty = auto-detect from URL (e.g. /anthropic suffix → anthropic_messages). Set explicitly for non-standard endpoints the heuristic can't detect.
   compression_threshold_tokens: 0          # Optional absolute cap on a subagent's compaction trigger (>= 16000); 0 = off, children use the ratio threshold
   # request_overrides:                      # Per-child request settings sent on every subagent API call (all resolution branches).
@@ -7520,7 +7525,7 @@ delegation:
 
 **Subagent fallback chain:** Set `delegation.fallback_providers` to give workers their own chain (same entry shape as the top-level list). An explicitly pinned child (by provider, endpoint, or model) uses that chain only when it is declared; otherwise it fails loudly instead of borrowing the parent agent's route. For an unpinned child, an absent or `null` setting preserves parent-chain inheritance. Use `fallback_providers: []` under `delegation:` to disable child fallback entirely.
 
-**Direct endpoint override:** If you want the obvious custom-endpoint path, set `delegation.base_url`, `delegation.api_key`, and `delegation.model`. That sends subagents directly to that OpenAI-compatible endpoint and takes precedence over `delegation.provider`. If `delegation.api_key` is omitted and `delegation.provider` names a provider (anything but `custom`/`auto`), `delegation.base_url` is that provider's endpoint override — the same as `model.base_url` for the main agent — and the subagent uses that provider's own key (e.g. `XIAOMI_API_KEY` for `provider: xiaomi` on a token-plan URL), never the parent agent's key. Without a named provider, an omitted `delegation.api_key` inherits the parent agent's key. When `delegation.provider` is set alongside `delegation.base_url` and `delegation.api_key`, the explicit endpoint and key win, but that provider's request settings (`extra_body` overrides from your `custom_providers` entry) are carried into the subagent.
+**Direct endpoint override:** If you want the obvious custom-endpoint path, set `delegation.base_url`, `delegation.api_key`, and `delegation.model`. That sends subagents directly to that OpenAI-compatible endpoint and takes precedence over `delegation.provider`. If `delegation.api_key` is omitted and `delegation.provider` names a provider (anything but `custom`/`auto`), `delegation.base_url` is that provider's endpoint override — the same as `model.base_url` for the main agent — and the subagent uses that provider's own key (e.g. `XIAOMI_API_KEY` for `provider: xiaomi` on a token-plan URL), never the parent agent's key. Without a named provider, an omitted `delegation.api_key` inherits the parent agent's key only when `delegation.base_url` has the parent's origin (same scheme, host and port). Any other URL gets the key the main agent would use there: the `api_key` of a `providers:`/`custom_providers` entry for that URL, an environment key scoped to that host, the built-in provider's own credential (Codex, Anthropic), or the `no-key-required` placeholder for keyless local servers. When `delegation.provider` is set alongside `delegation.base_url` and `delegation.api_key`, the explicit endpoint and key win, but that provider's request settings (`extra_body` overrides from your `custom_providers` entry) are carried into the subagent.
 
 **Per-child request settings (`request_overrides`):** `delegation.request_overrides` is a dict of request settings sent on every subagent API call. Top-level keys are API kwargs (e.g. `service_tier`); an `extra_body` sub-dict is merged into the request's `extra_body`. It is honored on **all three** resolution branches — direct `base_url`, named `provider`, and pure inherit — so the key always takes effect. Precedence: explicit `request_overrides` values merge **over** any runtime- or parent-derived overrides — top-level explicit keys win, and `extra_body` is deep-merged one level so runtime `extra_body` keys (e.g. a provider's `thinking: {type: disabled}` personality) survive unless your key redefines them. The canonical use case is OpenRouter routing hints for delegation children:
 
@@ -9974,7 +9979,7 @@ The default agent is simply `~/.hermes` itself. No migration needed — existing
 
 An agent you built on one machine can go to another — your own workstation, a teammate's laptop, or the community. Two paths:
 
-**Send a file.** `/backup export` packs the agent into one `.tar.gz` — skills, memory, persona, crons, plugins, settings, and (from the desktop) your theme and layout. API keys are stripped. The recipient runs `/backup import`.
+**Send a file.** `/backup export` packs the agent into one `.tar.gz` — skills, memory, persona, crons, plugins, settings, and (from the desktop) your theme and layout. API keys are stripped. The recipient runs `/backup import`. Approvals stay with the machine that gave them: an imported agent starts without shell-hook approvals (`shell-hooks-allowlist.json`, `hooks_auto_accept`), plugin capability grants or saved `command_allowlist` entries, even when moving your own agent. To review a user plugin’s capabilities, run `hermes -p <name> plugins enable <plugin>` interactively. Noninteractive sessions skip unapproved hooks. When replacing an existing distribution config, Hermes stops if either config cannot be read or parsed. Correct the file and retry to keep the recipient’s approvals.
 
 Machine-specific PM state is not portable. Export, import, and distribution
 install exclude `installs/`, `tools/`, and `cache/` at an agent's root.
@@ -11774,6 +11779,8 @@ To let an unattended job do one of these, add its rule key (shown in the refusal
 ### `execute_code` Scripts
 
 A script run by [`execute_code`](https://hermesagent.com/docs/user-guide/features/code-execution) can call `subprocess`, `os` or `shutil` directly, and those calls never pass through the patterns above. Messaging, API and other gateway sessions therefore ask once for the whole script before it starts; a denied or unanswered script never runs. `cron_mode`, `single_query_mode` and `unattended_mode` decide the script at once, as they decide a command; YOLO and `mode: off` skip the prompt.
+
+`browser_exec` gets the same whole-script prompt: its Python runs in a Browser Harness process on the Hermes host, whichever browser it drives and whatever `terminal.backend` is set to. The prompt also shows the workspace `agent_helpers.py` the harness imports before the script and the workspace `.env` it loads into its environment (as the `KEY=value` lines the harness reads, secret-looking values masked). A call that would prompt but whose workspace files cannot be shown in full (too large, not a regular file, or a `.env` that sets a variable inside a multi-line value, which the harness reads one line at a time) is refused before anyone is asked. The harness loads only the approved bytes of both files: a file rewritten or removed after the prompt stops the run (retry to be asked again). The harness daemon a call starts (a separate interpreter that inherits the harness's environment and reads `.env` again) does not start on a rewritten `.env`; one removed before it starts is simply not read again. This covers the workspace files only, not what the approved code itself reads or runs. Configured decisions that show nobody the script (`cron_mode`, `single_query_mode`, `unattended_mode`, YOLO, `mode: off`, an earlier "session"/"always" answer) decide `browser_exec` exactly as they decide `execute_code`: they read no workspace file, so an unshowable one refuses nothing, and they apply no pin. Its approvals are stored under their own key, so approving `execute_code` for a session does not approve `browser_exec`, and the reverse.
 
 Local sessions (classic CLI, TUI, Desktop, ACP editor) follow the interactive CLI's rule instead. Under `manual` (and `smart`), a turn the session's viewer typed gets **no whole-script approval**: Python-level file and process operations inside the script run without a prompt, and only the script's `terminal()` calls ask, each on the session's own prompt, as in the CLI before the one-gateway runtime. The exemption needs both a turn the viewer submitted and a viewer attached who can answer approvals when the script starts. These keep the whole-script approval in a local session:
 
@@ -14322,6 +14329,7 @@ hermes skills install skills-sh/anthropics/skills/pdf --force
 ```
 
 Important behavior:
+- If the destination contains a skill the Hub does not manage, installation fails even with `--yes`. Move the directory first, or use `--force` to replace it and all its files.
 - `--force` can override policy blocks for caution/warn-style findings.
 - `--force` does **not** override a `dangerous` scan verdict.
 - Official optional skills (`official/...`) are treated as built-in trust and do not show the third-party warning panel.
@@ -18100,15 +18108,16 @@ context:
 
 ### Enabled vs. disabled vs. neither
 
-Plugins occupy one of three states:
+The CLI reports these states:
 
 | State | Meaning | In `plugins.enabled`? | In `plugins.disabled`? |
 |---|---|---|---|
 | `enabled` | Loaded on next session | Yes | No |
+| `invalid manifest` | Enabled, but `plugin.yaml` cannot be parsed. `list --enabled` keeps this row; `--plain` and `--json` send the reason to stderr. | Yes | No |
 | `disabled` | Explicitly off — won't load even if also in `enabled` | (irrelevant) | Yes |
 | `not enabled` | Discovered but never opted in | No | No |
 
-The default for a newly-installed or bundled plugin is `not enabled`. `hermes plugins list` shows all three distinct states so you can tell what's been explicitly turned off vs. what's just waiting to be enabled.
+The default for a newly-installed or bundled plugin is `not enabled`. `hermes plugins list` shows these states so you can tell what's been explicitly turned off vs. what's just waiting to be enabled.
 
 In a running session, `/plugins` shows which plugins are currently loaded.
 
@@ -20834,12 +20843,21 @@ delegation:
           model: claude-opus-5
           reasoning_effort: high
           service_tier: fast            # optional; refused at spawn if this route has no fast tier
+        - name: scout
+          description: Read-only reconnaissance; give it one question about the repo.
+          provider: openrouter
+          model: google/gemini-3-flash-preview
+          instructions: |               # optional: standing instructions for every task on this route
+            Never create, edit or delete files. Answer with path:line anchors, not whole files.
+          toolsets: [file, web]         # optional: narrows the child's tools (never adds one)
       default: fast                     # optional: option for tasks that set none
     profile_routes:                     # read when backend: profile_routes
       profiles:
         - name: coder
           description: Writes and refactors code; runs tests.
 ```
+
+A route's `instructions` go into the system prompt of every subagent on that route, so you write a specialist once (a scout, a test writer, a reviewer) instead of repeating its brief in every task. Its `toolsets` cap is intersected with the parent's tools: a route can take tools away, never add them, and a cap that leaves the subagent no tool refuses the task.
 
 The model only ever sees the names and descriptions you configured, never raw provider, model or key fields. Each result of a backend-routed task carries `route`: the backend, the option or agent name, and the provider, model, reasoning effort and speed tier the child actually ran on (`fallback_activated: true` when a fallback provider took over). Writing your own: [Delegation Provider Plugins](https://hermesagent.com/docs/developer-guide/delegation-provider-plugin).
 
@@ -30471,6 +30489,10 @@ Once the gateway is running, use the `/platforms` slash command from any connect
 `/platforms list` shows whether each adapter is `running`, `paused` (manually), or `paused-by-breaker` (see below). Pausing keeps the adapter loaded and its background loops alive — incoming messages are dropped on the floor, but the connection itself stays open so resume is instant.
 
 See also the broader status summary command [`/platforms`](https://hermesagent.com/docs/reference/slash-commands#info).
+
+### A platform still installing its dependencies at startup
+
+When an enabled platform's dependencies are missing at gateway start, its install runs in the background and the other platforms connect without waiting for it. Until the install finishes, `/platforms list` and `hermes status` show that platform as `retrying` (0 attempts). When the install succeeds, the platform connects by itself; when it fails, the platform is flagged as needing attention and is not retried (the gateway log names the missing requirement): fix it, then restart the gateway. Installs run one at a time. This applies to the gateway's own profile only: on a multiplexing gateway, a served profile's platform still installs its dependencies during startup, and startup waits for it (known limit). A platform you `/platforms pause` while it installs stays paused after the install; `/platforms resume <name>` starts it.
 
 ### Disabling a platform whose credentials are still in `.env`
 
@@ -50392,10 +50414,13 @@ row is refused with `stale_generation`. Desktop shows such a row in the queue pa
 discard closes it with a Hermes notice (like a failed turn), so it is never merged into the
 follower's model request.
 
-A messaging user (Telegram, Discord, ...) whose session is paused this way is told once per
-pause episode, through the adapter's ordinary reply path, that the conversation is paused and
-that `/reset` starts a fresh one; later messages onto the same pause are admitted silently and
-stay queued. Their delivery waiters are released with the pause reason instead of parking the
+A messaging user (Telegram, Discord, ...) whose session is paused this way is told, through
+the adapter's ordinary reply path, that the conversation is paused and how to get it moving
+again (`/discard` the lost turn, or `/reset` to start a fresh conversation). Because only the user can lift this pause, a later message is
+told again once 15 minutes have passed since the last notice; messages in between are admitted
+silently and stay queued. A transient pause (a restart drain, a head blocked behind running
+work) lifts on its own and is announced once per episode. The notice clock resets when the FIFO
+moves again. Their delivery waiters are released with the pause reason instead of parking the
 adapter loop. `/reset` rotates the route to a new session (the lost turn and its followers stay
 on the old one); the operator can alternatively resolve the unknown row from Desktop or the CLI.
 
@@ -56245,6 +56270,7 @@ hermes skills opt-in --sync            # undo: remove marker and re-seed now
 ```
 
 Notes:
+- If the destination contains a skill the Hub does not manage, installation fails even with `--yes`. Move the directory first, or use `--force` to replace it and all its files.
 - `--force` can override non-dangerous policy blocks for third-party/community skills.
 - `--force` does not override a `dangerous` scan verdict.
 - `--source skills-sh` searches the public `skills.sh` directory.
@@ -64105,8 +64131,19 @@ A route is a dict with any of:
   session database (it is the parent's work) and it keeps the parent's toolset. Other route keys are
   ignored on an agent route.
 - `label`: short text identifying the route (an option title, an agent name).
+- `instructions`: the route's standing instructions, added to the child's system prompt for every task
+  on that route (what to focus on, what to produce, how to report back). The task's goal and context
+  still arrive as its first user turn. Children on one route share one system prompt, so siblings keep
+  reading each other's prompt cache.
+- `toolsets`: a non-empty list of toolset names that **narrows** the child's tools. Core intersects it
+  with the parent's toolsets, so a route can take tools away and never add one; a list that leaves the
+  child no tool (every listed toolset is missing from, disabled on or unavailable to the parent) refuses
+  that task alone, like any other route refusal. A capped route that does not list `delegation` spawns a
+  leaf, so it never gains `delegate_task`. The parent's MCP toolsets stay unless
+  `delegation.inherit_mcp_toolsets: false` (the same rule as any narrowed child). A malformed
+  `instructions` or `toolsets` value refuses the task rather than running it uncapped.
 
-Unknown keys are dropped. On an agent route, `service_tier` and `reasoning_effort` are ignored too.
+Unknown keys are dropped. On an agent route, `service_tier`, `reasoning_effort`, `instructions` and `toolsets` are ignored too (the agent's own `SOUL.md` and toolset config decide them).
 
 A non-agent route without `fallback_providers` of its own gets `delegation.fallback_providers`; return
 `"fallback_providers": []` to disable fallback for a route. An agent route keeps its agent's chain.
@@ -67935,6 +67972,17 @@ listener keeps working.
   decided once at creation; clients never send it as a pick. Only `session.create` applies
   it, never for `source: tool`: Kanban workers, cron jobs, A2A, hosted rooms and migrated
   legacy rows keep the agent's toolsets.
+- `session.create` also takes two aliases of `gui` that wire clients send for the Desktop
+  surface: `desktop` (its platform name) and `webui` (the dashboard chat's label, which the
+  Hermes-Relay mobile app sends). Both are created as `gui` and grant nothing `gui` does not
+  (`gateway.session_policy.CREATE_SOURCE_ALIASES`). They are not advertised:
+  `runtime.describe` lists only the canonical sources under `session_create.sources`, and
+  any other label is refused with `invalid_params` (`fields: ["source"]`).
+- The CLI thin client sends only a label the owner advertises. A label its shell inherited
+  from the session that spawned it (a Kanban worker's `kanban`, `cron`, `webui`) is not that
+  run's own, so a finite `chat -q` / `-Q` run falls back to `oneshot` and an interactive run
+  to `cli`. An explicit `--source` the owner cannot serve is refused by the client before
+  `session.create` is sent (`hermes_cli/gateway_session_store.py`).
 - Optional flat creation fields: `cwd` (existing absolute gateway-local directory),
   `model` (nonempty model identifier on the daemon's configured provider), and `toolsets`
   (explicit array of established toolset names, including an empty array). Unknown or
@@ -67948,8 +67996,9 @@ listener keeps working.
   bypass launch), the booleans `yolo`, `checkpoints`, `accept_hooks`, `pass_session_id`,
   `ignore_rules`, `safe_mode`, `ignore_user_config` (safe mode implies ignore-user-config
   and runs turns in an isolated worker), `editor` (ACP only), plus `title` (resolve-or-create)
-  and `hidden`. A malformed value returns `invalid_params`. Any other field, cwd worktree
-  creation, seeded history, agent switching and service-tier selection still return
+  and `hidden`, and `cols` (an integer terminal width, typed exactly as `session.resume`
+  takes it; it changes nothing on the session). A malformed value returns `invalid_params`.
+  Any other field, cwd worktree creation, seeded history, agent switching and service-tier selection still return
   `invalid_params`. No supported launch field mutates daemon-wide configuration or process
   environment.
 - Fresh creation requires a server-authenticated identity with `session:create`, supplied
@@ -76632,6 +76681,23 @@ from hermes_cli.config_effective import load_root_config
 callback_url = cfg_get(load_root_config(), "myplugin", "callback_url", default="")
 ```
 
+### Hold new work while Hermes is paused
+
+`hermes pause` (or `/pause`) holds new work until `hermes resume`: cron, Kanban, `/loop` and new gateway turns stop starting it, and work already running is left alone. A plugin that starts agent work on its own, from a webhook, a poller or a platform event outside the normal message path, checks `agent.estop.check_paused(component, logger)` before it starts. It returns `True` while the pause is on, for the agent's own home or the root home. It logs one line to `logger` the first time `component` (a short name for your plugin's trigger) sees the pause, and logs again only after a call with that `component` has seen Hermes unpaused. Nothing is cached, so call it per event rather than once at startup.
+
+```python
+import logging
+
+from agent.estop import check_paused
+
+logger = logging.getLogger(__name__)
+
+def on_comment_event(event):
+    if check_paused("myplugin-comments", logger):
+        return  # paused: drop it, or keep it and retry after `hermes resume`
+    start_agent_turn(event)
+```
+
 ### Schedule a job once and read where cron delivers it
 
 `cron.plugin_api` is for plugin code that works with cron jobs directly, including code with no `ctx` (a dashboard route, a standalone process). Its functions call the code cron itself runs.
@@ -76739,7 +76805,7 @@ def register(ctx):
 **Runtime behavior:**
 
 - The handler is queued at plugin-load time and wired into the adapter's `slack_bolt.AsyncApp` when the Slack platform connects.
-- Each callback is wrapped defensively: if your handler raises, the gateway logs the error and best-effort-acks the click so Slack stops retrying.
+- Each callback is wrapped: a click from a user the gateway's allowlist does not admit (the same check as the built-in approval buttons) is acked and never reaches your handler; if your handler raises, the gateway logs the error and best-effort-acks the click so Slack stops retrying.
 - Standard slack_bolt rules apply — `await ack()` within 3 seconds, then do longer work.
 - For multi-workspace deployments the handler fires for clicks from any connected workspace; use `body["team"]["id"]` if you need to scope behaviour.
 
@@ -78113,6 +78179,7 @@ with a name allows that one name only.
 | `tools.schema_sanitizer` | `normalize_type_array` | model-provider-plugin.md § Public helpers for native Gemini reasoning |
 | `hermes_cli.config_effective` | `load_root_config` | plugins/index.md § Read the root Hermes home's config |
 | `hermes_cli.config_effective` | `RootConfigUnavailable` | plugins/index.md § Read the root Hermes home's config |
+| `agent.estop` | `check_paused` | plugins/index.md § Hold new work while Hermes is paused |
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/public-api
 
@@ -91976,8 +92043,6 @@ Every blueprint works from **every surface**:
 Blueprints never schedule anything silently — you always confirm before the job
 is created. Manage created jobs anytime with `/cron`.
 
-
-
 ## Blueprints from plugins
 
 Plugins can add their own blueprints. They show up in the same catalog as the
@@ -92223,6 +92288,13 @@ a complete writable environment outside the signed package. Its first generation
 retains the shipped extras along with the new requirements. Later generations
 use the recorded extra selection as their baseline.
 
+An in-app update installs a new payload with no environment of its own. On its
+first launch, when an enabled plugin declares `python_dependencies` the shipped
+environment cannot satisfy, startup syncs those plugin dependencies
+automatically, with a bounded number of retries. With
+`security.allow_lazy_installs: false`, that automatic sync is refused; run
+`hermes pm repair` to build the environment explicitly.
+
 Termux uses a separate bionic build and a sealed APT package. Docker bakes its
 runtime into the image and disables on-demand dependency installation. Nix
 provides its runtime through derivations. See the
@@ -92297,6 +92369,13 @@ package moves to core's version for the installing interpreter's fork
 an update like any other plugin that no longer builds. Pins core did not move,
 packages core's lock does not pin, and conflicts between plugins keep the
 incumbent environment's versions.
+An environment built before PM recorded core's lock beside its seed (no
+`core-uv.lock`) cannot tell a core bump from a plugin's upper bound holding a
+package below core's pin. When such an upgrade conflicts, PM retries once with
+core's versions as ceilings (`name<=version`), so the package moves as far as
+the plugins allow. The new environment records core's lock, so later updates
+apply core's exact versions again; an upgrade that resolves, or a seed that
+already has the record, never takes the fallback.
 Each candidate gets a fresh workspace with explicit source, lock seed, and
 prepared environment inputs. Plugin snapshots keep a plugin's runtime dependencies
 and the optional extras this install selects (or the plugin's own requirements name);
@@ -96628,7 +96707,7 @@ platform-appropriate prereqs:
 
 | Platform | Prereqs |
 |---|---|
-| **macOS** | System Settings → Privacy & Security → **Accessibility** + **Screen Recording**. Grant the identity named by `hermes computer-use doctor` (CuaDriver, `com.trycua.driver`, in every permission mode — the driver daemon always launches through `CuaDriver.app`). |
+| **macOS** | System Settings → Privacy & Security → **Accessibility** + **Screen & System Audio Recording** (named **Screen Recording** on macOS 14 and earlier). Grant the identity named by `hermes computer-use doctor` (CuaDriver, `com.trycua.driver`, in every permission mode — the driver daemon always launches through `CuaDriver.app`). |
 | **Windows** | None at install time. If you're driving over SSH (not RDP / console), you need the autostart pattern — see [cua.ai/docs/how-to-guides/driver/windows-ssh](https://cua.ai/docs/how-to-guides/driver/windows-ssh) for the Session 0 ↔ Session 1+ proxy. |
 | **Linux** | A reachable display server: `DISPLAY` set for X11, or `XDG_SESSION_TYPE=wayland`. Wayland sessions need an XWayland bridge for capture. AT-SPI must be on (default on GNOME/KDE/Xfce). |
 
@@ -96690,6 +96769,16 @@ source (unsigned), opt in explicitly:
 computer_use:
   allow_unsigned_driver: true   # local driver development only
 ```
+
+In the default (standard) mode the driver's own verbs (`mcp`, `permissions
+status`, `permissions grant`) start a shared daemon when none is running, and
+the driver hardcodes `/Applications/CuaDriver.app` for that. Hermes installs
+its pinned bundle under `~/.hermes/tools/`, so before the `computer_use`
+session, `hermes computer-use doctor`, the permissions status check and
+`hermes computer-use permissions grant`, it starts that daemon from the pinned
+`CuaDriver.app` itself (same signature check, at most 15 seconds). No
+`/Applications` copy is needed, and a different-version one there is not
+used.
 
 Each MCP transport owns a private lifecycle session inside its runtime. A
 public session name is only a label for cursor identity and session-scoped
@@ -111912,7 +112001,7 @@ What happens:
 
 1. Re-clones the repo from the recorded source URL.
 2. Replaces distribution-owned files (SOUL, mcp.json) and shipped skills, then merges `cron/jobs.json` by job id. Your own jobs stay, shipped job definitions refresh without changing your paused/enabled choice, and newly shipped jobs arrive paused.
-3. **Preserves** your `config.yaml` — you may have tuned the model, temperature, or other settings. Pass `--force-config` to overwrite.
+3. **Preserves** your `config.yaml` unless you pass `--force-config`. Even a normal update checks your existing config and the one in the release before copying files. If either is unreadable or invalid, correct the local file or get a corrected release and retry. `update --force-config` and `install --force` also keep your approvals when replacing an existing config.
 4. **Never touches** user data: memories, sessions, auth, `.env`, logs, state.
 
 No re-downloading the whole archive. No stomping your local changes to config. No deleting your conversation history.
@@ -112236,7 +112325,7 @@ Agent distributions are unsigned by default. You're trusting:
 - **The git host** (GitHub / GitLab / wherever) to serve the bytes the author pushed.
 - **The author** to not ship a malicious SOUL, skills, or cron jobs.
 
-Cron jobs from a distribution are **not auto-scheduled** — newly shipped jobs are installed paused. Review them with `hermes -p <name> cron list` and resume only the jobs you trust. SOUL.md and skills ARE active as soon as you start chatting with the agent, so read them before your first run if you're installing from someone you don't know.
+Cron jobs from a distribution are **not auto-scheduled** — newly shipped jobs are installed paused. Review them with `hermes -p <name> cron list` and resume only the jobs you trust. A fresh install drops the author’s shell-hook approvals, plugin capability grants and saved `command_allowlist` entries. To review and grant a user plugin’s declared capabilities, run `hermes -p <name> plugins enable <plugin>` interactively. Updates keep your approvals, even with `--force-config`. SOUL.md and skills ARE active as soon as you start chatting with the agent, so read them before your first run if you're installing from someone you don't know.
 
 Rough analogy: installing a distribution is like installing a browser extension or a VS Code extension. Low friction, high power, trust the source. For internal company distributions, use a private repo and your normal git auth — nothing new to configure.
 
