@@ -53055,6 +53055,45 @@ The plugin system lets you add a platform adapter without modifying any core Her
   adapter.py       # Adapter class + register() entry point
 ```
 
+### Transport protocol
+
+An adapter can implement `PlatformAdapter` without inheriting `BasePlatformAdapter`.
+Import the types from `gateway.platform_registry`. Keep the existing registration
+and wrap the transport constructor with `AdapterFactory`:
+
+```python
+from gateway.platform_registry import AdapterFactory
+
+
+def register(ctx):
+    ctx.register_platform(
+        name="my-platform", label="My Platform",
+        adapter_factory=AdapterFactory("my-platform", MyTransport, cards=True),
+        check_fn=check_requirements,
+    )
+```
+
+`MyTransport(config)` owns one account connection. Implement four async methods:
+
+- `connect(dispatch, *, report_failure, is_reconnect)` starts the listener and returns whether it connected.
+  If the listener stops unexpectedly, await `report_failure(reason, retryable=True)` to request
+  a reconnect. Use `retryable=False` when the operator needs to intervene. Both callbacks expire
+  when the connection ends. Use a short reason without credentials.
+  Await `dispatch(Inbound(...))` for each message. Use the platform's sender, chat,
+  message and thread IDs. Pair each local media path with its MIME type in `Attachment`.
+  The gateway builds the source and applies its existing routing and access rules.
+- `disconnect()` stops the listener. Discard the dispatch callback when the connection closes.
+- `get_chat_info(chat_id)` returns `ChatInfo(name, kind)`.
+- `send(message)` takes an `Outbound` and returns a `Receipt`. Respect its reply and thread
+  targets. `payload` is absent for text or carries `Media`, `ApprovalCard` or `ClarifyCard`.
+  Report success only for complete delivery. Never report a truncated command as delivered.
+
+Leave `cards` off for the built-in text prompts. With cards enabled, render exactly the
+supplied approval actions, even when only Deny remains. Keep the request ID and session
+key together. Clarification cards include the prompt ID and whether multiple choices are
+allowed. Rendering a card does not authorize a response. Apply the same sender checks and
+answer handling as a native adapter. Open questions still use the text path.
+
 ### plugin.yaml
 
 Plugin metadata. The `requires_env` and `optional_env` blocks auto-populate `hermes config` UI entries (see [Surfacing Env Vars](#surfacing-env-vars-in-hermes-config) below).
@@ -54760,7 +54799,7 @@ The install also ships `hermes-agent`, a minimal runner that sends one query and
 | `hermes backup` | Back up Hermes home directory to a zip file. |
 | `hermes checkpoints` | Inspect / prune / clear `~/.hermes/checkpoints/` (the shadow store used by `/rollback`). Run with no args for a status overview. |
 | `hermes import` | Restore a Hermes backup from a zip file. |
-| `hermes cloud` | List your Hermes Cloud agents and move this Hermes into one (replace it or create a new one). |
+| `hermes cloud` | List your Hermes Cloud agents and copy this computer's agents into one, beside the agents already there (`--replace` replaces the whole cloud agent instead). |
 | `hermes logs` | View, tail, and filter agent/gateway/error log files. |
 | `hermes config` | Show, edit, migrate, and query configuration files. |
 | `hermes skin` | List, switch, and tweak display skins. |
@@ -56013,26 +56052,30 @@ hermes import ~/hermes-backup-20260423.zip --keep-host --messaging-off --routine
 hermes cloud [list|transfer|undo]
 ```
 
-Moves this Hermes into a Hermes Cloud agent from the command line, the way Settings ▸ [Backup & Transfer](https://hermesagent.com/docs/user-guide/backup-and-transfer) does in Desktop. It uses this install's Nous Portal sign-in. That sign-in must carry the Cloud permission: run `hermes auth add nous` and keep **Open, create and start your Hermes Cloud machines** ticked (a sign-in from before that permission existed needs this once).
+Copies this computer's agents (profiles) into a Hermes Cloud machine from the command line, beside the agents already there, the way Settings ▸ [Backup & Transfer](https://hermesagent.com/docs/user-guide/backup-and-transfer) does in Desktop. It uses this install's Nous Portal sign-in. That sign-in must carry the Cloud permission: run `hermes auth add nous` and keep **Open, create and start your Hermes Cloud machines** ticked (a sign-in from before that permission existed needs this once).
 
 | Subcommand | What it does |
 |---|---|
 | `list` (default) | Your team's Hermes Cloud agents: name, status, id. |
-| `transfer` | Backs up this Hermes, copies it to a cloud agent and restores it there with `hermes import --keep-host --messaging-off --routines-paused`. With no flag it asks which agent to replace, or whether to create a new one. |
-| `undo` | Restores a cloud agent from the undo point a transfer printed. |
+| `transfer` | Packs the chosen agents (files, chats, API keys; never sign-ins), copies them to a cloud machine and adds each as a new agent there. Bots arrive switched off and scheduled jobs paused. With no `--agent`/`--new` it asks which cloud machine. |
+| `undo` | Removes the agents a transfer added (`--transfer`), or restores a cloud agent a `--replace` transfer replaced (`--archive`). |
 
 | Option | Description |
 |--------|-------------|
-| `transfer --agent <name or id>` | Replace this cloud agent. A stopped or sleeping one is started first. |
-| `transfer --new [name]` | Create a new cloud agent (named after this machine by default) and move into it. Nous Portal checks your team can create one first, and the command waits for it to be running. |
-| `undo --agent <name or id> --archive <path>` | The cloud agent and the undo point to restore it from. |
+| `transfer --agent <name or id>` | The cloud machine to copy into. A stopped or sleeping one is started first. |
+| `transfer --new [name]` | Create a new cloud agent (named after this machine by default) and copy into it. Nous Portal checks your team can create one first, and the command waits for it to be running. |
+| `transfer --only NAME[=NEWNAME]` | Copy only this agent (repeatable; default: every agent), named `NEWNAME` on the cloud machine. |
+| `transfer --replace` | Replace the whole cloud agent with this Hermes instead (`hermes import --keep-host --messaging-off --routines-paused`; it backs itself up first and the command prints the undo point). Cannot be combined with `--only`. |
+| `undo --agent <name or id> --transfer <id>` | Remove exactly the agents that transfer added; an agent made again under one of those names since is kept. `transfer` prints this line when it finishes, and also when the cloud machine stopped answering after the copy was sent (`The transfer stopped: ...`): the run's id is chosen before sending, so the undo finds that copy, or does nothing if it never arrived. |
+| `undo --agent <name or id> --archive <path>` | Restore a cloud agent from the undo point a `--replace` transfer printed. |
 | `--yes`, `-y` | Do not ask for confirmation (`transfer`, `undo`). Required when not in a terminal. |
 
-The cloud agent backs itself up before it changes anything; the command prints that undo point, and on a restore that fails part-way it prints the `hermes cloud undo` line. The local backup it sends is deleted once copied. Messaging bots arrive switched off and scheduled jobs paused on the cloud agent, as in Desktop.
+A name the cloud machine already uses (your `default` agent always collides with the cloud's own) is asked for again in a terminal, with a free suggestion (`<name>-<this computer>`; for `default`, its display name) as the default. With `--yes`, or without a terminal, the command refuses until every colliding agent is named with `--only NAME=NEWNAME`. The cloud machine checks each name again as it adds it; one taken meanwhile is reported and nothing of it is written. When it finishes the command lists the agents added, the bots switched off, the jobs paused, the sign-ins (provider names) to redo on the cloud machine, and the `hermes cloud undo --transfer` line. The local pack is deleted once copied. An older cloud agent is refused with "needs a Hermes update to receive agents side by side".
 
 ```bash
-hermes cloud transfer --new my-agent --yes
-hermes cloud undo --agent my-agent --archive <the undo point the transfer printed>
+hermes cloud transfer --agent my-cloud --only default=laptop --only work --yes
+hermes cloud undo --agent my-cloud --transfer <the id the transfer printed>
+hermes cloud transfer --replace --new my-agent --yes
 ```
 
 ## `hermes logs`
@@ -62435,7 +62478,8 @@ a model-facing tool that returns a password: it would bypass every rule above.
 
 A plugin browser that has no CDP endpoint (Camofox talks to its own REST server) cannot be reached by
 the vault's supervisor, so `browser_vault` would refuse every fill with "Could not determine the
-current page origin". Such a plugin registers an `agent.browser_page_backend.BrowserPageBackend`:
+current page origin". The vault uses the `BrowserBackend` protocol for both plugin pages and
+Desktop previews. Plugins still register an `agent.browser_page_backend.BrowserPageBackend`:
 
 ```python
 from agent.browser_page_backend import BrowserPageBackend
@@ -62448,7 +62492,7 @@ class MyBrowserPages(BrowserPageBackend):
         ...  # True when this task already has a live tab here; never open one to answer
 
     def evaluate(self, task_id: str, expression: str, *, secret: bool):
-        ...  # run the script on that tab and return its value; raise on failure
+        ...
 
 
 def register(ctx):
@@ -62457,7 +62501,9 @@ def register(ctx):
 ```
 
 When `has_page(task_id)` is true, the vault reads the page origin, inspects the form and writes the
-password through `evaluate` instead of CDP. Everything else stays core's: the exact-origin pre-check
+password through `evaluate` instead of CDP. `evaluate` returns plain JSON data (`None`, a bool,
+finite number or string, a list, or a dict with string keys); the vault refuses any other value, so an
+object never stands in for the page origin. Everything else stays core's: the exact-origin pre-check
 and in-page re-check, payment confirmation, the Bot Desktop takeover check, redaction of the filled
 value. A secret-bearing script (`secret=True`) arrives wrapped so a page exception is answered in-page,
 and any failure on that path is reported with fixed text, so your exception never reaches the model.
@@ -63237,6 +63283,19 @@ These have sensible defaults in the ABC. Override as needed:
 | `select_context(request_messages, *, conversation_messages, incoming_message, budget_tokens)` | Returns `None` (no-op) | You select/route which context enters **this** request (retrieval, topic routing) — see below |
 | `on_turn_complete(messages, usage=None, **kwargs)` | No-op | You ingest/index/observe the finished turn — see below |
 | `clone_for_agent()` | `copy.deepcopy(self)` | Your engine holds uncopyable state (locks, SQLite/DB connections) — see [Via general plugin system](#via-general-plugin-system) |
+| `bind_host(host)` | No-op | You need to know which agent you serve, or want to reuse the built-in compressor — see below |
+| `on_compaction_started(event)` / `on_compaction_ended(event)` | No-op | You need to know whether Hermes kept the rows your `compress()` returned — see below |
+
+### Owner, stock compressor and compaction outcome
+
+Hermes calls `bind_host(host)` once on each agent's engine instance, after construction and before `on_session_start()`. The `EngineHost` it receives carries two callables:
+
+- `host.owner()` returns a frozen `ContextOwner`: `session_id`, `parent_session_id`, `role` (`OwnerRole.PRIMARY`, `SUBAGENT` or `BACKGROUND_REVIEW`) and `delegate_depth`. It reads the agent at the moment you call it, because a background review fork is marked after it is built. Use it instead of inspecting the call stack.
+- `host.stock_compressor()` builds a new built-in compressor configured from the user's `compression.*` section for the agent's current model. Delegate to it (for example, prepare tool results yourself and then call its `compress()`) instead of subclassing `ContextCompressor`. Request a new compressor after a model switch. Isolated engines get one active compressor per binding: creating a new one retires the previous handle. Its usage, threshold and compression calls execute in Hermes.
+
+`on_turn_snapshot(turn)` receives a finalized `TurnSnapshot` with message rows, usage, turn and task IDs, call count, and exit information. This hook is independent of the existing `on_turn_complete`. Both turn and compaction snapshots freeze nested lists as tuples and dictionaries as read-only mappings. Opaque runtime objects become `None`.
+
+When an agent starts a compaction attempt, Hermes calls `on_compaction_started(CompactionStarted)` before it calls your `compress()`: the attempt id, the owner, the trigger (`"auto"`, `"manual"`, `"overflow"`, ...), the approximate token count, the focus topic and the input rows as read-only mappings. Exactly one `on_compaction_ended(CompactionEnded)` follows for that attempt; match them by `attempt_id`, because a timed-out attempt can end after its retry has started. `committed` is `True` when the agent kept your rows as `session_id`'s history and `False` when it discarded them (your `compress()` raised, made no progress, the attempt was cancelled or superseded). For a manual `/compress` whose host commits its own history transaction, the event waits until that transaction commits or rolls back. Hermes logs and ignores an exception from either hook.
 
 ### Session storage
 
@@ -70163,6 +70222,18 @@ providers, change an existing Honcho session identity, or invalidate the cached
 system prompt. Provider initialization still receives the construction-time
 workspace; absent or empty cwd remains unpinned.
 
+## Session history
+
+Implement `bind_store(self, store: MemoryStore)` to receive a read-only session reader
+before `initialize` on a primary agent. Import `MemoryStore` from `agent.memory_provider`.
+`store.recent(20)` looks at the most recent 20 active rows of the current session and returns
+user and assistant text in chronological order. Each `MemoryMessage` has `role` and `text`.
+Tool output, structured content and display-only rows are excluded. The host applies the same
+redaction as for other memory callbacks. The limit must be between 1 and 100.
+
+The reader follows session switches. A missing store, a different profile or a closed
+manager yields no rows. Do not keep the reader across initializations.
+
 ## Required Methods
 
 ### Core Lifecycle
@@ -71351,6 +71422,40 @@ plugins/model-providers/my-provider/
 ```
 
 The only required file is `__init__.py`. `plugin.yaml` is used by `hermes plugins` for introspection and by the general PluginManager to route the plugin to the right loader; without it, the general loader falls back to a source-text heuristic.
+
+## Typed model declarations
+
+Use `ModelProvider` for an OpenAI-compatible endpoint or a command-line provider.
+The declaration registers with the same discovery and alias rules as `register_provider`.
+Existing `ProviderProfile` plugins do not need to change.
+
+```python
+from providers import ApiEndpoint, ExternalProcess, ModelProvider
+
+ModelProvider(
+    name="example-http",
+    transport=ApiEndpoint("https://api.example.com/v1", env_vars=("EXAMPLE_API_KEY",)),
+).register()
+
+cli = ModelProvider(
+    name="example-cli",
+    transport=ExternalProcess(command="example", args=("--stdio",), login_args=("login",)),
+)
+cli.register()
+```
+
+Hermes resolves endpoint keys and command overrides. The default process transport uses
+`ACPClient` and its existing subprocess environment policy. For a different wire protocol,
+supply `client=` on `ExternalProcess`. Isolated discovery accepts the built-in ACP
+transport. A plugin-supplied client factory requires in-process loading.
+
+The default ACP client uses the CLI's own login. Pooled accounts require a `client=`
+factory that applies the selected login reference. To sign in from Desktop, also
+declare `login_dir_env_var`, `login_args` and an `auth_handler`.
+In that handler, `cli.logins()` opens the current profile's account list. `add()` accepts
+a login reference, label, kind and optional directory and priority. `logins()` and `find()`
+return account metadata without the reference. `sign_out()` takes a row out of rotation;
+`reinstate()` makes it eligible again. Reopen the handle after a profile change.
 
 ## Minimal example — a simple API-key provider
 
@@ -75228,6 +75333,62 @@ def register(ctx):
 - `ctx.dispatch_tool(tool_name, args)` — call any other tool (built-in or from another plugin) with the parent agent's context (approvals, credentials, task_id) wired up automatically. Useful from slash-command handlers that need to invoke `terminal`, `read_file`, or any other tool as if the model had called it directly.
 - `ctx.get_config()` / `ctx.set_config()` access only this plugin's settings namespace; `ctx.state` stores plugin-owned runtime data under the active agent.
 - If this function crashes, the plugin is disabled but Hermes continues fine
+
+### Inspect a profile and follow delegated work
+
+`ctx.inventory()` returns a frozen `PluginInventory` with two tuples. `plugins` lists discovered
+plugins by registry key, including disabled ones. `tools` lists registered tools by name, with
+their toolset and description. This includes global tools and this profile's registrations,
+not a session's temporary tools. The inventory does not run availability checks or grant
+permission to call a tool. Use `ctx.dispatch_tool()` for a call.
+
+`ctx.register_subagent_observer()` delivers a `SubagentEvent` when Hermes announces a child
+and when it reports the result. The event contains IDs and the role, not the goal, summary
+or tool arguments. A stop also carries the status and elapsed milliseconds. Hermes removes
+both subscriptions on unload. The callback is synchronous and its return value is ignored.
+
+```python
+from hermes_cli.plugin_events import SubagentEvent
+
+
+def register(ctx):
+    def observe(event: SubagentEvent) -> None:
+        if event.phase == "stop":
+            ctx.state.set("last_status", event.status)
+
+    ctx.register_subagent_observer(observe)
+```
+
+`ctx.current_cron_execution()` returns the same frozen `CronExecution` in both isolation
+modes. Outside the firing profile, after the run, or in delegated work it returns `None`.
+
+### Use speech and media from a plugin
+
+`ctx.media` runs in the profile that owns the plugin, even under `plugins.isolation: host`.
+Hermes selects the provider and resolves credentials. Calls from a different profile fail
+rather than borrowing its credentials. The records returned by the service are immutable.
+
+```python
+def repeat_recording(ctx, path: str) -> tuple[str, ...]:
+    if not ctx.media.settings().transcription_enabled:
+        return ()
+    transcript = ctx.media.transcribe(path)
+    return ctx.media.synthesize(transcript.text).paths
+```
+
+- `settings()` reports the transcription provider and language, synthesis provider and voice,
+  and the wake phrase and eligible surfaces. It never opens a microphone.
+- `transcribe(path, model=...)` uses the configured speech recognizer. `transcribe_local(path)`
+  only tries installed local recognizers. Neither overrides disabled transcription.
+- `synthesize(text)` returns the provider, all output paths and whether the files can be sent
+  as voice messages. `stream_pcm(text, receive)` calls `receive(chunk, sample_rate)` with mono
+  signed 16-bit little-endian audio. Return `False` to stop. If the method returns `False`,
+  no audio was delivered. The plugin decides whether to request file synthesis instead.
+- `cache("image", url)` and `cache("video", url)` store generated media under the profile
+  cache with the same URL, redirect and size checks as the native providers.
+- `accepts_images()` checks the current model route. `await ctx.media.native_image(source, question)`
+  returns text, an image data URL and a summary for that route. A refused route never triggers
+  an auxiliary model call.
 
 **`dispatch_tool` example — a slash command that runs a tool:**
 
@@ -83207,6 +83368,30 @@ Declaring these flags on the provider closes the classic "new backend missed
 classification site N" bug class — the core consults the registry at each
 site instead of a hardcoded list of names.
 
+## Choose a shell contract
+
+Import these types from `agent.terminal_env_provider`. `create_environment()`
+returns a `TerminalEnvironment`. Existing providers can keep their environments.
+
+- For a host sandbox, implement `HostSandbox.prefix(launch)`. Return a nonempty
+  tuple of argv words to run before the host command, or raise to refuse the
+  launch. Hermes applies it to login shells, commands and long-lived services.
+  `launch.cwd` is the host spawn directory. When `launch.secret_handoff` is
+  true, the launcher must preserve inherited descriptors through to Bash.
+  Hermes owns those pipes, shell snapshots, timeouts and process cleanup.
+- For Bash on a separate filesystem, implement `ScriptBackend.start(request)`.
+  Run `request.script` as written, honor `login`, `timeout` and `stdin`, and
+  return a `ProcessHandle` with merged text output. Provide private scratch
+  storage and clean it up in `close()`. Local handoff pipes do not cross a
+  remote transport.
+
+Return `backend.open(cwd=cwd, timeout=timeout, scratch=directory)` from the
+factory. Host scratch must already exist at the same absolute path on both
+sides. Use `prepare(command, cwd)` to change the command body that runs after
+shell state loads. `accept_cwd(path)` may reject a directory as the next default
+without changing the directory reported for this command. `close()` must be
+safe to repeat. Neither adapter grants permission to bypass command approval.
+
 ## Minimal provider
 
 ```python title="~/.hermes/plugins/acmebox/__init__.py"
@@ -83214,14 +83399,17 @@ from agent.terminal_env_provider import TerminalEnvironmentProvider
 
 
 class AcmeBoxEnvironment:
-    """Must satisfy the BaseEnvironment duck-typed contract."""
+    """A provider with its own command runner."""
 
     def __init__(self, cwd, timeout, task_id):
         self.cwd, self.timeout, self.task_id = cwd, timeout, task_id
 
-    def execute(self, command, timeout=None, **kwargs):
+    def get_temp_dir(self):
+        return "/sandbox/scratch"  # inside the remote sandbox
+
+    def execute(self, command, cwd="", *, timeout=None, **kwargs):
         ...  # run the command in the sandbox
-        return {"output": "...", "exit_code": 0}
+        return {"output": "...", "returncode": 0}
 
     def cleanup(self):
         ...  # tear down / detach
@@ -83296,16 +83484,15 @@ hermes config set terminal.backend acmebox
 
 ## Environment object contract
 
-`create_environment()` returns an object satisfying the same duck-typed
-interface as `BaseEnvironment` (`from tools.environments.base import BaseEnvironment`,
-part of the published plugin API):
+`create_environment()` returns a session with the `TerminalEnvironment` interface:
 
-- `execute(command, timeout=None, ...)` → `{"output": str, "exit_code": int}`
+- `cwd` and `get_temp_dir()` refer to paths inside the environment.
+- `execute(command, cwd="", timeout=None, ...)` returns `{"output": str, "returncode": int}`.
 - `cleanup()` — release resources; called on session teardown / idle reaping
 - Optional: persistence hooks mirroring the built-in cloud backends
 
-Subclassing `BaseEnvironment` is recommended (you inherit the shared file-sync
-and background-process plumbing) but not required.
+Existing subclasses of `BaseEnvironment` remain supported. New providers can
+use the shell contracts above without subclassing core implementations.
 
 ## Background processes and `cleanup()`
 
@@ -93002,7 +93189,7 @@ Source: https://hermesagent.com/docs/reference/package-management
 **Settings ▸ Backup & Transfer** in Hermes Desktop (and the Webapp) does two things:
 
 - **Back up** saves your whole agent to one file.
-- **Transfer to Hermes Cloud** replaces one of your Hermes Cloud agents with this agent. You can undo it.
+- **Transfer to Hermes Cloud** copies this computer's agents into your Hermes Cloud machine, beside the agents already there. You can undo it.
 
 On a Webapp that Hermes Cloud itself serves, the section is called **Backup** and has only the backup. That tab already is a cloud agent.
 
@@ -93012,41 +93199,57 @@ On a Webapp that Hermes Cloud itself serves, the section is called **Backup** an
 
 ## Transfer to Hermes Cloud
 
-1. Sign in to Nous Portal if the section asks you to. It then lists your Hermes Cloud agents.
-2. Pick the agent to replace.
-3. Read what gets replaced and what the agent keeps, tick **I understand this replaces &lt;agent&gt;**, and click **Replace &lt;agent&gt;**.
+**Why move to Hermes Cloud?** The section opens with the short answer:
 
-Hermes checks that the cloud agent can receive a transfer (one older than this feature says it needs a Hermes update), backs up this agent, copies the backup to the cloud agent a few megabytes at a time, and the cloud agent restores it with `hermes import --keep-host --messaging-off --routines-paused`. Once its gateway has finished what it was doing, and before it changes anything, the cloud agent backs itself up. That backup is the undo point. **Cancel** is there while backing up and copying; once the restore has started it cannot be stopped, so the button goes away.
+- Always on: your agents keep working, answering and running scheduled jobs when this computer is asleep or off.
+- Seamless on the mobile app: chat with the same agents, history included, from your phone.
+- Same agents everywhere: Desktop, web and mobile all talk to one place.
+- Your computer stays as it is: the transfer copies your agents, it doesn't move them away.
 
-**What comes over:** memory, persona (SOUL.md), skills, conversations, scheduled jobs, every agent, settings, and your API keys and logins (other than Nous Portal). It replaces the agent: what the backup does not have is removed. An agent that only exists on the cloud side stays as it is. Never removed: the cloud agent's workspace and its own dotfiles (`.ssh`, `.gitconfig`, `.config`).
+1. Sign in to Nous Portal if the section asks you to. It then lists your Hermes Cloud machines.
+2. Pick the cloud machine.
+3. **Agents to copy** lists every agent (profile) on this computer, by its display name, all ticked. Untick any you want to leave here.
+4. An agent whose name the cloud machine already uses gets a rename field, filled in with a free name: `<name>-<this computer>`, and for your default agent its display name (the cloud machine always has its own `default`). **Copy** stays off until every chosen name is free on the cloud machine and used only once.
+5. Click **Copy N agents to &lt;cloud&gt;**.
 
-**What the cloud agent keeps:** its Nous Portal sign-in, its model and provider, its Hermes Cloud tools (web, images, voice), its dashboard sign-in, and its scheduler settings. Hermes Cloud set these up, and they already work there.
+Hermes checks the cloud machine can receive agents side by side (an older one says it needs a Hermes update, and is never replaced instead), packs the chosen agents on this computer, copies the pack a few megabytes at a time, and the cloud machine adds each one as a **new** agent under the name you chose. Nothing on the cloud machine is replaced or merged into, and nothing on this computer changes. The cloud machine checks each name again as it adds it: if another agent took the name meanwhile, that one agent is not added (nothing of it is written) and the done screen says so; the others still arrive.
 
-**Messaging bots** (Telegram, Discord, Slack…) come over with their tokens, allowlists and settings, but switched off on the cloud agent: a bot token can only be used by one running Hermes at a time, so this computer keeps answering. The done screen names the bots that came over switched off. When you're ready, switch each one over on the **Messaging** page: off on this computer, on for the cloud agent. Undo puts the cloud agent's own bots back as they were.
+**What comes with each agent:** its memory, persona (SOUL.md), skills, chats (its own `state.db`, copied consistently even while it is in use), scheduled jobs, settings and its API keys (`.env`). The cloud machine's own Nous sign-in, Tool Gateway and Hermes settings are never overwritten: those `.env` names are dropped from the copy.
 
-**Routines** (scheduled jobs) come over paused on the cloud agent, before it can run them, so each one keeps running on this computer only. The done screen says how many it paused, when there were any. When you're ready, move each one on the **Routines** page: pause it on this computer, resume it on the cloud agent. A routine the transfer paused starts at its next scheduled time when you resume it there; runs it missed while paused are not caught up. Jobs that were already paused stay paused and resume the way they always have.
+**What stays here:** sign-ins (`auth.json`, OAuth logins). A sign-in's refresh token can be used only once, so a copy would break the sign-in on this computer. The done screen lists the providers each copied agent was signed in to, so you can sign in again on the cloud machine. Logs, caches and this computer's own machine state never come either.
 
-**Undo** on the done screen restores the cloud agent from its undo point, and removes what the transfer added. If a transfer fails part-way, the error screen offers **Undo** as well as **Retry**; Undo always uses the first undo point, taken before anything changed. **Start again** goes back to the agent list.
+**Messaging bots** (Telegram, Discord, Slack…) come with their tokens and settings, but switched off on the new agents: a bot token can only be used by one running Hermes at a time, so this computer keeps answering. When you're ready, switch each one over on the **Messaging** page: off here, on there.
 
-**One restore at a time:** the cloud agent keeps a record of its own imports in its `backups/` folder. While an import runs on it, a transfer from any computer or the Webapp, or one started on its own command line, it refuses another transfer or undo, so two never replace it at once; a transfer retried after a lost answer finds the restore it already started instead of starting a second one. Only the latest transfer's undo applies: once a later transfer, an undo or any other import has replaced the agent, an older undo point is refused, since going back to it would also throw away everything after it. On the cloud agent itself, `hermes import <undo point> --force --keep-host` still restores any undo point. A cloud agent older than this check says nothing about it, and Hermes handles it as before.
+**Scheduled jobs** arrive paused on the new agents, so each keeps running on this computer only. When you're ready, pause it here and resume it on the cloud machine. The cloud machine's own agents keep their bots and jobs as they are.
 
-**Signing in from the Webapp:** the Webapp uses this install's own Nous Portal sign-in (Settings ▸ Providers). If the browser is on another computer, the sign-in to the cloud agent ends on an address that computer can't open; paste that address into the field the section shows to finish.
+The cloud machine's running gateway starts serving each new agent as soon as it is added; it is not restarted.
+
+**Undo** on the done screen removes exactly the agents this transfer added, and nothing else on the cloud machine. An agent you deleted and made again under the same name since is kept.
+
+**One import at a time:** the cloud machine keeps a record of its own imports in its `backups/` folder. While one runs (a copy of agents, a whole-agent replace from `hermes cloud transfer --replace`, or an undo), it refuses another. A request retried after a lost answer finds the copy it already started instead of starting a second one.
+
+**Signing in from the Webapp:** the Webapp uses this install's own Nous Portal sign-in (Settings ▸ Providers). If the browser is on another computer, the sign-in to the cloud machine ends on an address that computer can't open; paste that address into the field the section shows to finish.
 
 **New cloud agent** opens Nous Portal, where you create one. Hermes Desktop cannot create agents yet; `hermes cloud transfer --new` can (below).
 
 ## From the command line
 
-On a computer with no screen, such as a VPS, `hermes cloud` does the same transfer over SSH. It uses this install's Nous Portal sign-in. If you signed in before this command existed, sign in once more with `hermes auth add nous` and keep **Open, create and start your Hermes Cloud machines** ticked on the Connect screen.
+On a computer with no screen, such as a VPS, `hermes cloud` does the same over SSH. It uses this install's Nous Portal sign-in. If you signed in before this command existed, sign in once more with `hermes auth add nous` and keep **Open, create and start your Hermes Cloud machines** ticked on the Connect screen.
 
 ```bash
-hermes cloud list                          # your Hermes Cloud agents
-hermes cloud transfer                      # pick one to replace, or create a new one
-hermes cloud transfer --agent my-agent     # replace this cloud agent
-hermes cloud transfer --new my-agent       # create a cloud agent and move into it
-hermes cloud undo --agent my-agent --archive <undo point>
+hermes cloud list                                   # your Hermes Cloud agents
+hermes cloud transfer                               # pick a cloud machine, copy every agent into it
+hermes cloud transfer --agent my-cloud              # copy every agent into this one
+hermes cloud transfer --agent my-cloud --only work --only default=laptop   # only these, default renamed
+hermes cloud transfer --new my-cloud                # create a cloud agent and copy into it
+hermes cloud undo --agent my-cloud --transfer <id>  # remove the agents that transfer added
 ```
 
-What comes over and what the cloud agent keeps are the same as above: bots arrive switched off, routines arrive paused, and the cloud agent backs itself up first. The command prints that undo point and the exact `hermes cloud undo` line when it finishes, or when a restore fails part-way. A stopped or sleeping cloud agent is started first. `--new` checks with Nous Portal that your team can create an agent, says what it costs a day, and waits for the new agent to be running before it copies anything. `--yes` skips the confirmation, for scripts.
+It lists each agent and the name it gets, and asks before copying. In a terminal, an agent whose name the cloud machine already uses is asked for a new name, with a free suggestion as the default. With `--yes` (or without a terminal) such a collision is refused until you name it with `--only NAME=NEWNAME`. When it finishes it prints where the agents went, which bots it switched off and jobs it paused, the sign-ins to redo on the cloud machine, and the exact `hermes cloud undo --transfer` line. If the cloud machine stops answering after the copy was sent, it prints `The transfer stopped: ... It may still have added agents.` and the same undo line all the same: the command chose the run's id before sending, so the undo finds that copy (and does nothing if it never arrived).
+
+### Replacing the whole cloud agent
+
+`hermes cloud transfer --replace` is the older transfer: it replaces the whole cloud agent with this Hermes ([`hermes import --keep-host`](https://hermesagent.com/docs/reference/cli-commands#--keep-host-replace-an-agent-but-keep-its-hosts-setup)), keeping the cloud agent's Nous sign-in, model and provider, Hermes Cloud tools and scheduler settings. The cloud agent backs itself up first and the command prints `hermes cloud undo --agent <agent> --archive <undo point>`. Desktop no longer offers it.
 
 To do it by hand instead:
 ```bash
@@ -93055,8 +93258,6 @@ hermes backup -o my-agent.zip                 # on this computer
 hermes import my-agent.zip --keep-host        # prints the undo point
 hermes import <undo point> --force --keep-host   # undo
 ```
-
-[`hermes import --keep-host`](https://hermesagent.com/docs/reference/cli-commands#--keep-host-replace-an-agent-but-keep-its-hosts-setup) lists exactly what it keeps.
 
 Source: https://hermesagent.com/docs/user-guide/backup-and-transfer
 
@@ -98662,6 +98863,29 @@ When `tab.hidden: true`, the plugin registers its component (for direct URL visi
 The bundle still calls `register()` with a placeholder component (good practice in case someone hits the URL directly) and then `registerSlot()` to do the real work.
 
 ### Backend API routes
+
+For request-scoped session summaries, export `dashboard_backend` instead of `router`.
+Its `build_router(services)` method returns a FastAPI `APIRouter` in either isolation mode.
+Call `recent_sessions` inside a request handler so the selected profile supplies the rows.
+The result includes session IDs, titles, sources and message counts, not message text.
+
+```python
+from fastapi import APIRouter
+from hermes_cli.plugin_events import DashboardServices
+
+class Panel:
+    def build_router(self, services: DashboardServices) -> APIRouter:
+        routes = APIRouter()
+
+        @routes.get("/recent")
+        def recent():
+            return services.recent_sessions(10)
+
+        return routes
+
+dashboard_backend = Panel()
+```
+
 
 Plugins can register FastAPI routes by setting `api` in the manifest. Create the file and export a `router`:
 
