@@ -11596,6 +11596,16 @@ The full set of keys:
 
 Setting `approvals.mode: off` disables all safety prompts. Use only in trusted environments (CI/CD, containers, etc.).
 
+### Preapproved-only chats (`/approvals preapproved`)
+
+`/approvals preapproved` makes **one chat** run only what is already authorized, without changing the profile's `approvals.mode`. Anything that would ask you is refused at once instead of waiting: a flagged shell command, an `execute_code` script, a protected or approval-required file write, a plugin-flagged action (for example a domain a plugin has not approved), and every MCP consent request (a write on a `trust: untrusted` server, connection changes, server elicitations). The agent is told the item was skipped and must not retry it another way.
+
+Things that run without a prompt keep running: ordinary reads, commands that match your allowlist, and patterns you approved earlier for this session or always. Every stricter rule (hardline blocklist, `approvals.deny`, unattended deny modes) still applies first, so the mode can only turn a prompt into a refusal.
+
+`/approvals` shows how many items were skipped so far; repeating `/approvals preapproved` keeps the list. Choosing a mode turns it off, lists the skipped items (secrets in them are masked; past the latest 50 the reply says how many more were skipped), and prompts return for the next action. Choosing the mode the profile already has (for example `/approvals smart` on a Smart profile) ends it without changing `config.yaml`, so it works on a managed or read-only profile too; choosing a different mode also saves that mode as usual. Ending the chat clears it; a compression or `/branch` continuation keeps it.
+
+It cannot be turned on while approvals are bypassed (`--yolo`, `/yolo` or `approvals.mode: off`); turn the bypass off first. A bypass turned on afterwards does not lift it: the chat keeps refusing until you end preapproved-only. It is available from the classic CLI and messaging chats (including turns a managed worker runs, whose skipped items join the chat's list); the TUI and Desktop approval picker refuse it.
+
 ### YOLO Mode
 
 YOLO mode bypasses **all** dangerous command approval prompts for the current session. It can be activated three ways:
@@ -11724,13 +11734,33 @@ Details:
 - User-defined deny rules apply to all terminal backends, including isolated containers, before any backend-specific approval shortcut.
 - A pre-confirmed internal command (`terminal(force=True)`) skips the approval layer (the prompt, smart approval, the allowlist, and the `cron_mode` / `single_query_mode` / `unattended_mode` deny) but not the floor: deny rules, the hardline blocklist and the `sudo -S` guard still apply, and a command too long or complex for the hardline scan to read to the end is refused, as it is under YOLO and `approvals.mode: off`. In an isolated container only the deny rules apply, as for any other command there.
 - A denied command returns a BLOCKED error to the agent telling it not to retry or rephrase. Nothing runs.
-- A `config.yaml` that cannot be read or parsed keeps its rules through the last-known-good copy. When there is none (typically a file that has never loaded on this machine) and the file might declare a `deny` key, or cannot be read at all, **every** terminal command is blocked until the file is fixed (`hermes config check`): rules that could not be read are not treated as an empty list. A file that isn't UTF-8 text (for example UTF-16, which Windows PowerShell 5.1's `>` writes) counts as unreadable. A broken file that never mentions `deny` keeps working as before.
+- A `config.yaml` that cannot be read or parsed keeps its rules through the last-known-good copy. When there is none (typically a file that has never loaded on this machine) and the file might declare a `deny` or `tools` key, or cannot be read at all, **every** terminal command is blocked until the file is fixed (`hermes config check`): rules that could not be read are not treated as an empty list. A file that isn't UTF-8 text (for example UTF-16, which Windows PowerShell 5.1's `>` writes) counts as unreadable. A broken file that never mentions `deny` or `tools` keeps working as before.
 
 Like the rest of the approval config, changes take effect immediately (the config cache is mtime-keyed) — no session restart needed.
 
 **Note — Threat model**
 
 Deny rules are a shell-command policy, not a complete shell interpreter or an OS capability sandbox. Normalization does not resolve arbitrary variables (including GNU `env -S` `${NAME}` expansion), aliases, functions, renamed binaries, scripts, interpreter programs, or every shell/launcher grammar (for example, case-pattern syntax, clustered launcher options, or options embedded inside an `env -S` string). Do not use a basename deny rule as a guarantee that a capability cannot be reached by other means. For containment, use OS permissions and an isolated backend with appropriately restricted mounts, credentials, and network access. This matching behavior does not change the configured approval mode or the empty-deny-list default.
+
+### Per-Tool Approval Policy (`approvals.tools`)
+
+Command globs cover the terminal, but the agent has many other tools: `send_message`, `write_file`, browser automation, every connected MCP tool. `approvals.tools` sets a permission level per tool: **allow** (default), **ask** (pause for your approval before every run), or **deny** (never).
+
+```yaml
+approvals:
+  tools:
+    send_message: ask       # confirm before messages leave your account
+    "mcp__gmail__*": ask    # globs work: gate a whole MCP server at once
+    browser_navigate: deny  # never allow, even under yolo
+```
+
+Details:
+
+- Keys are tool names or [fnmatch](https://docs.python.org/3/library/fnmatch.html) globs, matched case-insensitively. An exact name beats a glob; globs are checked in the order they appear.
+- Values are exactly `allow`, `ask` or `deny`. An unknown value, a blank or non-string key, or a non-mapping `approvals.tools` **blocks** the call, so a policy you wrote is never silently skipped. A `config.yaml` that fails to parse keeps enforcing the last-known-good copy's rules; with no such copy, every tool call is blocked when the file might declare a `tools` key or cannot be read at all, while a broken file that never mentions `tools` (or `deny`) leaves tools running as if no policy were set. The model sees only a generic "could not be evaluated" message; the specific problem is logged as a warning (`hermes logs`).
+- **`ask`** uses the same approval prompt as dangerous commands (CLI prompt, native buttons on messaging platforms). The prompt shows the tool's arguments (secrets redacted), and a `session` / `always` answer covers only that exact call: approving `send_message` to Alice does not approve a message to Bob.
+- An ask rule names the tool explicitly, so it fires **even under `--yolo` / `/yolo` / `approvals.mode: off`**, and it is never auto-approved: cron jobs, `-q` runs and other contexts with nobody to answer block the call (`cron_mode: approve` does not cover it), and so do subagents under `delegation.subagent_auto_approve: true`. `deny` beats every bypass too.
+- Both tool dispatch paths enforce the policy on the final arguments (after plugin hooks and `tool_execution` middleware): the agent loop, and direct calls from `execute_code` scripts, Tool Search `tool_call`, and connector batches. Built-in, MCP and plugin tools are all covered. The terminal tool keeps its own command-level pipeline; use `approvals.deny` for command granularity, and `terminal: ask` only if you want every shell command gated.
 
 ### Approval Timeout
 
@@ -57442,7 +57472,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/statusbar` (alias: `/sb`) | Toggle the context/model status bar on or off. `/statusbar battery [on\|off\|status]` toggles a color-coded battery read-out as the first status-bar element (off by default; no-op without a battery). `/statusbar indicator [kaomoji\|emoji\|unicode\|ascii]` (CLI-only) picks the TUI busy-indicator style. |
 | `/voice [on\|off\|tts\|status]` | Toggle CLI voice mode and spoken playback. Recording uses `voice.record_key` (default: `Ctrl+B`). |
 | `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. |
-| `/approvals [manual\|smart\|off]` | Show or set the persistent dangerous-command approval mode. |
+| `/approvals [manual\|smart\|off\|preapproved]` | Show or set the persistent dangerous-command approval mode. `preapproved` applies to this chat only: prompts are refused at once and listed (see [Preapproved-only chats](https://hermesagent.com/docs/user-guide/security#preapproved-only-chats-approvals-preapproved)). |
 | `/footer [on\|off\|status]` | Toggle the gateway runtime-metadata footer on final replies (shows model, context %, and cwd). |
 | `/busy [queue\|steer\|interrupt\|status]` | Control what happens when you message while Hermes is working — queue the new message, steer mid-turn, or interrupt immediately. Works in the CLI and messaging gateway. |
 | `/autoprune [on\|off\|later\|status]` | Decide automatic pruning of old ended sessions (off by default). Hermes asks once when the disk holding `state.db` runs low; `on`/`off` save `sessions.auto_prune` and end the question, `later` reminds you in a week. Works in the CLI, TUI, Desktop and messaging gateway (on Slack: `/hermes autoprune`). |
@@ -60497,7 +60527,7 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 |-------|-------------|------|
 | [`claude-code`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-claude-code) | Delegate coding to Claude Code CLI (features, PRs). | `autonomous-ai-agents/claude-code` |
 | [`codex`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-codex) | Delegate coding to OpenAI Codex CLI (features, PRs). | `autonomous-ai-agents/codex` |
-| [`computer-use`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use) | Drive the desktop background-first; escalate on signal. | `autonomous-ai-agents/computer-use` |
+| [`computer-use`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use) | Drive desktop apps using screenshots and UI controls. | `autonomous-ai-agents/computer-use` |
 | [`hermes-agent`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent) | Use, configure, theme, extend, and orchestrate Hermes Agent. | `autonomous-ai-agents/hermes-agent` |
 
 ## creative
@@ -97104,11 +97134,10 @@ Source: https://hermesagent.com/docs/user-guide/features/codex-app-server-runtim
 <!-- source: apps/docs/content/en/user-guide/features/computer-use.md -->
 # Computer Use
 
-Hermes Agent can drive your desktop — clicking, typing, scrolling,
-dragging — in the **background** on **macOS, Windows, and Linux**. Your
-cursor doesn't move, keyboard focus doesn't change, and your virtual
-desktops / Spaces don't switch on you. You and the agent co-work on the
-same machine.
+Hermes Agent can click, type, scroll and drag on **macOS, Windows and Linux**.
+Notebook programs use the foreground by default and can move your pointer
+or change focus. Individual actions try background delivery first, which
+lets you keep working when the application supports it.
 
 Unlike most computer-use integrations, this works with **any tool-capable
 model** — Claude, GPT, Gemini, or an open model on a local
@@ -97137,6 +97166,97 @@ real OS cursor.
 For the underlying contract — *why* background mode matters, the
 no-foreground invariant, click-dispatch internals — see
 **[cua.ai/docs/explanation/the-no-foreground-contract](https://cua.ai/docs/explanation/the-no-foreground-contract)**.
+
+## Working through a sequence
+
+Hermes can group up to 16 ordinary inputs on one captured window with
+`action: "run_steps"`. Each step has an `action` and its normal arguments.
+The device, window and delivery mode belong to the whole call. Hermes checks
+all the steps and requests the usual permissions **before** the first input.
+A refusal or failed input stops the sequence. Earlier inputs are not rolled
+back. Check the screen before continuing; never replay the whole sequence
+just because the last step failed.
+
+### Desktop notebook
+
+For a dedicated local session, start `hermes chat -t computer_use`. In a fresh
+interactive session with one unambiguous device, Hermes can include the first
+window image with your first message. If you do not want an opening screenshot,
+use a regular chat instead. Mixed sessions, resumed chats, and one-shot queries
+wait for an explicit tool call. On supported drivers the model gets the
+notebook directly in a dedicated session, without searching for tools first.
+In that mode the model sends each group of inputs as one JavaScript program.
+Program inputs use the foreground by default, so they can move focus or the
+pointer. Binding a window requests permission to raise it. Regular chats keep
+both individual actions (background first) and the notebook. An explicit
+background request stays in the background; Hermes never escalates it silently.
+You don't need a special launch flag. In a regular chat, Hermes loads the
+computer-use tool on demand and can use the same notebook alongside other tools.
+Local sessions with notebook support skip the driver's window-change wait after
+each input, including individual inputs. Check the fresh observation after each
+cell and allow for loading screens. Connected devices and the shared macOS
+daemon retain their own timing. An explicit
+`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` takes precedence.
+
+On supported installations `computer_use` can run short JavaScript programs.
+The notebook starts with `shot()` and returns an updated screenshot, window
+list and current target after each program by default. Each group of actions uses one observation and goes through the same checks.
+A live program can read updated controls on the same window between groups:
+
+```js
+live(function* () {
+  const more = find(/^Show details$/)
+  if (more.length !== 1) return
+  press(more[0].index)
+  yield refresh()
+  emit(find(/^Status/).map(row => row.label))
+})
+```
+
+Each `yield refresh()` runs the preceding inputs, then refreshes `ax`, `tree`
+and `find` without a model round trip. Use at most four refreshes and 16 inputs
+in total. If a later group stops, earlier actions still count. Never replay them.
+
+Keep a window reference with `var editor = bindApp()`. In a later cell,
+`editor.press("Save")` by itself looks up a unique exact label in that same
+window. Use `parent_index` and `depth` when supplied to understand groups.
+Do not keep numeric indices across reads, even if nothing appears to change.
+
+On Linux X11 and supported local Windows installations, a directly owned
+dialog can become the next observation. Windows requires the original window
+to be disabled and its modal dialog active on the same application thread.
+When it closes and focus returns to the verified parent, the notebook observes
+that parent again without discarding committed variables. Queued input is
+never redirected into a new window. Inspect the new observation before acting.
+
+For example, the model can define a helper in one call and reuse it in another:
+
+```js
+function buttons() { return find(/button/i).map(e => [e.index, e.label]) }
+emit(buttons())
+```
+
+```js
+emit(buttons().filter(([index, label]) => label.includes("Save")))
+```
+
+- `windows` lists native windows. `target` identifies the captured window.
+  Use `bind(pid, window_id)` alone to select a listed window and see it
+  before acting. Foreground binding also requests permission to raise it.
+- `elements` (also `ax`) and `tree` describe the last capture. Missing
+  controls may just mean an incomplete accessibility tree. Use `click(x,y)`
+  on the screenshot when needed. `press(index)` must be the first input
+  because indices are valid only for that capture.
+- `key`, `type`, `double`, `drag`, `scroll`, `wait(ms)` and `step` queue
+  actions. `verify(/saved/i)` looks for matches on the **next** capture.
+  Check the resulting app state; matching text alone does not prove delivery.
+- Functions and `var` declarations live in this notebook. Keep small JSON
+  notes in `state` across successful calls. A script failure discards pending
+  inputs and can reset the JavaScript environment. Human takeover or a
+  backend restart invalidates the old notebook. Never store secrets in it.
+- JavaScript has no host bindings for files, network, processes or driver
+  access. Each queued input still uses Hermes permissions. Existing single
+  actions work without the JavaScript runtime.
 
 ## Which machine it drives
 
@@ -97206,13 +97326,10 @@ platform-appropriate prereqs:
 | **Windows** | None at install time. If you're driving over SSH (not RDP / console), you need the autostart pattern — see [cua.ai/docs/how-to-guides/driver/windows-ssh](https://cua.ai/docs/how-to-guides/driver/windows-ssh) for the Session 0 ↔ Session 1+ proxy. |
 | **Linux** | A reachable display server: `DISPLAY` set for X11, or `XDG_SESSION_TYPE=wayland`. Wayland sessions need an XWayland bridge for capture. AT-SPI must be on (default on GNOME/KDE/Xfce). |
 
-Then start a session with the toolset enabled:
-
-```
-hermes -t computer_use chat
-```
-
-or add `computer_use` to your enabled toolsets in `~/.hermes/config.yaml`.
+In a regular chat with `computer_use` enabled, ask Hermes to use the desktop.
+If your profile excludes it, add `computer_use` to your enabled toolsets in
+`~/.hermes/config.yaml`. Only use `hermes chat -t computer_use` if you want
+a dedicated desktop session without the other toolsets.
 
 ## Permission modes and logged-in browser profiles
 
@@ -98327,6 +98444,13 @@ shared code-review agent on Hermes Cloud, say), switch that agent **Off**; your 
 own setting. Updating from a build where agents were **On** by default (or had **Ask every time** /
 **Always allow**) resets every agent to not asked yet, so each asks once; an agent you had switched
 **Off** stays Off.
+
+A command approval card says which side of that line it is on. A command for your computer
+carries **Runs on your computer**: it runs through the app, outside the computer or sandbox the agent
+runs in, so approving it never means "inside the sandbox". A command for an agent on an SSH host, in
+a Docker container or in a cloud sandbox names that place instead (**Runs on the agent's SSH host**,
+and so on). A command on the agent's own machine shows no extra line. Tool rows that acted on your
+computer carry a **Your computer** badge.
 
 The setting is stored by the Desktop app on this computer, never on the agent's machine, so an agent
 cannot change it. It only appears in the Desktop app (never in the web dashboard) and only for an
