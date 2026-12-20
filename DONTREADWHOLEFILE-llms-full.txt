@@ -20879,6 +20879,8 @@ The model only ever sees the names and descriptions you configured, never raw pr
 
 **Failures are explicit, never a silent switch.** If the selected backend is missing (plugin not installed or disabled) or reports it cannot run, `delegate_task` returns a tool error naming the backend and the fix, and no subagent starts; it never quietly runs the children on the default route. Within a batch, a task its backend cannot route (an unknown option, a parameter the selected backend does not take, an agent that does not exist, a `service_tier` the route does not offer, an unknown `reasoning_effort`, missing credentials) is refused alone: its result entry has `status: "error"`, the reason, and `route.refused: true`, while the other tasks run. A model route without its own `fallback_providers` uses `delegation.fallback_providers`; `fallback_providers: []` on the route disables fallback for it. An agent route uses that agent's own fallback chain.
 
+If a named provider has no usable sign-in when a child starts, Hermes tries the route's configured backups in order, using the backup's model and endpoint. With no usable backup, the task reports the error. Having an OpenRouter key in the environment does not make it a backup for a named subscription. Leave the child route unset to follow the parent's active provider.
+
 **Switching back.** `/delegation default` (from the `advanced-delegation` plugin) saves `delegation.backend` to `config.yaml` and applies from the next session (`/new`): a running chat keeps routing on the backend it started with, because the per-task choices the model sees (option or agent names) are part of the cached tool list and the two switch together. A hand edit of `delegation.backend` behaves the same. `/delegation <backend> --now` also rebuilds the current chat's tools at its next turn, so it routes on and offers the new backend from there, at the cost of one prompt-cache miss (context compression, which rebuilds the tools anyway, picks up the saved backend too). A task that sends a parameter its chat's backend does not take is refused with a message naming the backend, the parameter and the fix (`/delegation <backend> --now`, or `/new`); it never runs on the backend's default route. Without the plugin, `hermes config set delegation.backend default` restores the default.
 
 **Note — Agent routes share credentials**
@@ -23335,7 +23337,7 @@ What you'll see:
 | `/goal show` | Print the active goal's completion contract. |
 | `/goal` or `/goal status` | Show the current goal, its status, and turns used. |
 | `/goal pause` | Stop the auto-continuation loop without clearing the goal. |
-| `/goal resume [N]` or `/goal continue [N]` | Resume a paused goal with a fresh turn counter. Omit `N` to reuse its budget, or give a positive integer for the new round. |
+| `/goal resume [N]` or `/goal continue [N]` | Keep the current turn count and remaining turns. An exhausted budget renews automatically. Give a positive `N` to start a fresh round of `N` turns. |
 | `/goal clear` | Drop the goal entirely. |
 | `/goal wait <pid> [reason]` | Park the loop on a background process — it stops re-poking the agent every turn while the process runs, and auto-resumes when it exits. |
 | `/goal unwait` | Drop the wait barrier and resume the loop immediately. |
@@ -23346,6 +23348,8 @@ What you'll see:
 | `/goal gate clear` | Remove all gates. |
 
 The classic CLI, TUI, Desktop, dashboard chat, and messaging gateway use one shared `/goal` command handler. This includes draft/show, inline contracts, wait/unwait, quality gates, and the clear/stop/done aliases. Desktop goal controls use the same handler, too. ACP does not currently advertise or implement `/goal`.
+
+On Desktop, expand the goal card to copy the full goal text. Use the pencil to edit the objective in place. Saving changes the next continuation, not the turn already running. The turn count, completion criteria and quality gates stay intact. Editing a paused goal leaves it paused. Pause, resume and stop are available directly in the card header.
 
 On Desktop, a finished goal's card gets a **✕ Dismiss goal** button right away. So does a goal that has had no turn for 6 hours while nothing is running and it is not waiting on a timer, process, or session; its card also shows how long it has been idle (`Goal paused · Turn 3/250 · idle 2d`). Dismissing is the same as `/goal clear`, without the "this cannot be undone" confirmation a live goal asks for.
 
@@ -23490,7 +23494,7 @@ Default is 250 continuation turns (`goals.max_turns` in `config.yaml`). When the
 ⏸ Goal paused — 250/250 turns used. Use /goal resume to keep going, or /goal clear to stop.
 ```
 
-`/goal resume` resets the counter to zero, so you can keep going in measured chunks.
+If you pause at 8/12, `/goal resume` keeps you at 8/12 with four turns left. At 12/12, resuming gives you another 12 turns. `/goal resume 5` explicitly starts a new five-turn round.
 
 ### User messages always preempt
 
@@ -80469,9 +80473,9 @@ switch has been read, and the switch is re-read whenever a window regains focus
 (so an opt-out from the CLI or another window takes effect there). After turning
 **Redesigned interface** off in Settings, users can optionally choose a fixed
 reason; there is no required rating or free-text feedback.
-Every value is a closed id defined in the app's code (area, action, notice, flow,
-toggle, step), a published config key, or a bucket. Message text, toast text,
-session/agent names, paths and setting values never leave.
+Every value is a closed id defined in the app's code (including the appearance
+and layout choices below), a published config key, or a bucket. Message text,
+toast text, session/agent names, paths and other setting values never leave.
 
 | Metric | Dimensions | Question it answers |
 |---|---|---|
@@ -80481,6 +80485,7 @@ session/agent names, paths and setting values never leave.
 | `hermes.desktop.friction` | kind (`notice_dismissed`, `error_toast`, `renderer_crash`, `backend_disconnect`, `slow_frame`), detail (notice id, error category, crash reason, drop reason, frame-duration bucket) | What gets in the way. Error toasts carry only their code-defined category; renderer crashes are recorded by the app shell only when the crashed window's own agent collects, and reported by a window of that agent after it comes back; slow frames are long frames while the window is visible, capped per day. |
 | `hermes.desktop.long_frames.sum` | frame bucket (`50ms_to_100ms`, `100ms_to_250ms`, `250ms_to_1s`, `1s_to_5s`, `gte_5s`, or `none`), visible-minutes bucket, desktop OS (`windows`, `macos`, `linux`; left off when the app cannot tell) | How often the Desktop window stutters. Every long animation frame (50 ms or more, as the browser reports them) while the window is visible is counted in the app per agent and reported once per finished day on its own call, so a backend that predates it still takes the day's other reports (same once-per-agent-per-day latch as `action_use`, kept separately). The value is the day's frame count in that bucket, never capped; each row carries the day's visible time so a rate is computable, and a visible day with no long frames reports one `none` row. The desktop OS is the one the window ran on, read in the app: the package's OS family is the backend's, which differs when the app drives a remote, SSH or cloud backend. It is the same three values the OS family already takes, so it adds no new kind of data. |
 | `hermes.desktop.connections` | saved-connection count buckets (total including the local one, SSH, remote URL, Hermes Cloud), distinct-backends bucket (saved connections that report the same backend install count once), connections-used bucket, used yes/no per type (`local`, `ssh`, `remote`, `cloud`), primary connection type, launch mode (`primary`/`last_used`), remote sign-in (`token`/`oauth`/`mixed`/`none`), Cloud source (`synced`/`manual`/`mixed`/`none`), access headers yes/no | How many machines a Desktop connects to and of which type, and which types it actually used that day (a connection counts as used when the user interacted with the app while bound to it with collection on; a window left open but untouched does not). Kept in the app as ONE record per Desktop (not per agent), so a Desktop on three machines is counted once. Each finished day is pinned to the first opted-in agent it is sent through and retried only there (a pin outlives that agent turning off; the day then expires), so a lost reply never reaches a second backend (that agent's per-day latch, kept separately from `action_use`, absorbs the retry). The saved counts describe the whole Desktop's saved connections and are read when the day is reported. A day keeps only the use and outcomes agents contributed while their collection was on; an agent reading or turning collection off, being renamed then turned off, or being deleted removes its part, and outcomes noted while the bound agent is off, undecided or unreadable are dropped. Never a connection label, host, URL, user, key path or id. |
+| `hermes.desktop.layout` | `sidebar_style` (`cards`/`slim`/`rows`), `portal_density` (`comfortable`/`compact`), `session_list_density` (`compact`/`comfortable`/`detailed`), `shell` (`redesign`/`classic`) | Which layouts people keep. One count per Desktop per finished active UTC day, with the active interface and the three saved preferences at the last interaction with collection on, including defaults. The preferences are reported even when the active interface does not display them. For adoption, split by `shell` first: use `redesign` for sidebar style and interface density, `classic` for session list density. |
 | `hermes.desktop.connection_switch` | connection type, trigger (`launch` = the saved connection restored at app start, `switch` = the user picked another), outcome (`ok`, `failed_dial`, `failed_sign_in`, `failed_activate`, `timed_out`), count bucket | Whether connecting to each type of machine works. The outcome names the stage that failed: `failed_dial` = opening the connection (an SSH or token sign-in rejection lands here, as does a launch restore the app gave up on because the machine was reported down), `failed_sign_in` = the sign-in check only OAuth remote and Cloud connections run, `failed_activate` = connected but never became the active machine, `timed_out` = any stage ran out of time. Counted in the app per finished day with `hermes.desktop.connections` and sent with it; a pick the user abandons or a newer pick supersedes is not counted. |
 | `hermes.desktop.dislike` | signal (`quick_close`, `cancelled`, `setting_off_default`, `rage_click`, `undo`, `feature_disabled`), target, setting, direction | Signals that a feature is unwanted: a pane closed within 5s of opening, a dialog/flow backed out of, a setting moved to or away from its default (the key only; the backend compares the saved value to the default itself), three clicks on one control within a second, an undo, a shipped feature switched off. Capped per signal per day. |
 | `hermes.desktop.onboarding` | step (first-run steps: provider picker, sign-in, API key, local endpoint, model pick, choose later, free-tier screen, guided setup cards, consent, first message, first message with no earlier first-run step), event (`reached`/`completed`/`abandoned`) | Where first run stops. Each step event once per agent: the agent's metrics store records the row and its once-only claim in one write, and the app keeps resending a step until that write is confirmed, so a backend restart or timeout no longer loses it (a resend is counted once). `abandoned` is a step still open when the app next starts. First run happens before the consent question, so until it is answered the app holds the step events in memory only (never on disk, never sent) and records them if the user opts in during that app session; a "no" or quitting first discards them. `consent` only ever reports a yes, so it is not a rate. A first message counts as `first_message` only when an earlier first-run step is on record; otherwise (a later opt-in, or an agent set up elsewhere) it is `first_message_unattributed`, kept apart so it never inflates the funnel. Steps are separate counters, not a per-install join: compare them only within one cohort. Switching collection off in the Desktop deletes the claims with the app's own copy. Older clients latched in a per-agent file and marked a step sent before delivery; those files are still honoured (never re-counted) and deleted with the claims. |
@@ -81288,6 +81293,24 @@ by older clients may lack steps lost to a failed emit and may count
 late opt-ins as `first_message`; they are not re-labelled. Nothing new
 is persisted before the consent answer, and the unacknowledged list is
 purged with the rest of the scope's local record on withdrawal.
+
+### A.11 Desktop layout preferences
+
+`hermes.desktop.layout` reports the last layout of an active day, not a history
+of changes. Counting only changes would miss people who keep the defaults.
+An open but untouched window contributes nothing. The existing
+`shared_metrics.desktop_connections` report carries the finished UTC day’s snapshot,
+so switching agents or machines does not add another count. It shares that
+report's consent checks, withdrawal handling and retry rules. Older clients
+may report connections without a layout; absence does not mean defaults.
+
+Only the four fields listed for `hermes.desktop.layout` and their fixed sets
+of values are allowed on this counter. It adds
+no raw settings, interaction timestamps, identifiers or other setting values.
+For each layout share, divide by layout reports for the same day and shell,
+not by all connection reports or all active agents. Two apps reporting through
+the same agent on the same day can count only once, so these are reporting
+app-days, not distinct people.
 
 Source: https://hermesagent.com/docs/developer-guide/relay-shared-metrics
 
@@ -94319,7 +94342,7 @@ The center of the app. You get:
 - **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.)
 - **Task progress above the composer** — expand the Tasks header to inspect each phase. Long lists stay bounded above the input; scroll inside the expanded list to reach the final tasks without moving the conversation.
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
-- **Reading-position memory** — returning to a session restores its saved distance from the bottom instead of always jumping to the latest message. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
+- **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
 - **Find in page** — press **Cmd/Ctrl+F** to open a find bar that searches the rendered chat transcript. Enter / Shift+Enter (or Cmd/Ctrl+G / Cmd/Ctrl+Shift+G while the bar is open) step through matches; Esc closes it.
 - **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, all of it folds into one **Worked for 1m 3s** line above the answer. Click that line to bring the steps back, and click a step to see the command it ran and its output. Generated images and setup cards stay outside the fold, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
 
@@ -95002,6 +95025,10 @@ here.
 ## Troubleshooting
 
 ### Reconnect without restarting the app
+
+If the connection drops while you’re reading a chat, you can keep reading and editing your draft. A notice above the composer tells you when updates and sending are paused. Pressing Enter then keeps your text and attachments in the draft; nothing sends automatically. Once the chat reconnects, press Enter to send. If the notice stays up, select **Retry**.
+
+If a send fails after you’ve started another draft, Desktop keeps the newer draft in the editor. Once the editor is empty, reopen the chat to recover the failed message for review. It won’t be sent automatically. While a dropped file is being added, wait for its attachment to appear before sending. After restarting the app, reattach missing files and select the original quote again if needed.
 
 If a Desktop chat or agent stops responding while the connection still shows **Connected**, select that agent or machine, open the status bar's machine menu, and click **Reconnect machine**. Reconnect stays available for open, connecting, and disconnected transports. It redials the active route without restarting Desktop or deliberately closing other routes' sockets. In-flight requests on the selected socket can be interrupted; this is an explicit recovery action, not a backend or model restart.
 
@@ -105791,6 +105818,24 @@ requests go to the same prefix the model list came from. For manual setups (Olla
 builds, headless CLI machines), see
 [Run Hermes Locally with Ollama](https://hermesagent.com/docs/guides/local-ollama-setup) and
 [Run Local LLMs on Mac](https://hermesagent.com/docs/guides/local-llm-on-mac).
+
+### Comparing two local servers
+
+Wondering whether another server (an MLX server on a Mac, say) beats the
+managed llama-server on your machine? The repository ships an opt-in
+comparison harness in
+[`evals/local_inference_compare`](https://github.com/NousResearch/hermes-agent/tree/main/evals/local_inference_compare).
+It sends the same vision, tool-call and text cases to each local server with
+matched model, quantization and sampling settings, and records first-token
+time for cold and warm runs, the server's peak memory, and every failed case.
+Memory and restart readiness count only for a PID that itself owns the
+server's loopback listener; any other PID leaves that evidence missing.
+It refuses mismatched setups, non-local addresses, proxies and redirects,
+sends nothing until you pass `--run`, and never changes your Hermes settings.
+A candidate is only reported as clearing the bar when memory, cold timings and
+the servers' context windows were all measured; missing evidence counts as
+insufficient, not as a pass. No Apple hardware
+results have been published from it yet.
 
 ## Configuration
 
