@@ -3316,6 +3316,8 @@ On macOS, `F6`/`F7` mean the physical function keys, not the media/system contro
 | `Tab` / `→` on an empty prompt | **Accept the suggested next prompt.** After a turn finishes, the empty prompt can show a dim guess at your next message followed by `Tab`. `Tab` or `→` turns it into an editable draft (it is never sent for you; `Enter` on an empty prompt does not send it). Typing hides it, and the first `Esc` hides it until the next turn. The guess is one extra request on the session's own model that reuses the turn's prompt cache. Providers that report no cache reads, models on a local server (llama.cpp, Ollama, vLLM), cron and delegated runs get none. After 20 guesses in a row go unused it guesses only every 10th turn until you take one. On GPT-6 models through the OpenAI Responses API the guess asks for low reasoning effort in the one way that keeps the cache; every other model keeps the turn's effort. Turn it off with `hermes config set display.prompt_suggestions false` |
 | `!<command>` | **Shell mode** — run a shell command yourself without spending a model turn (e.g. `!git status`, `!pytest -x`). See below. |
 
+**Typing before the prompt is ready.** You can type your first message as soon as you have launched `hermes chat`. One line followed by a single Enter is sent once the prompt is up. Anything Hermes cannot be sure you finished waits in the input box for your own Enter: several lines, a line you corrected or were still typing while the CLI started, a `!` shell command, text typed around a startup question or with `-q`, and lines longer than about 1,000 characters (the terminal can cut those).
+
 **Multiline paste preview.** When you paste a multi-line block, the CLI echoes a compact single-line preview (`[pasted: 47 lines, 1,842 chars — press Enter to send]`) instead of dumping the whole payload into the scrollback. The full content is still what gets sent; this is just display polish.
 
 ### `!` Shell Mode
@@ -6668,7 +6670,6 @@ display:
     fields: ["model", "context_pct", "cwd"]
   status_bar:             # CLI/TUI: choose which status-bar fields are visible
     fields: []            # empty = show the default set; see below
-  file_mutation_verifier: true    # Append an advisory footer when write_file/patch calls failed this turn
   credits_notices: true   # Nous credits status-bar notices (usage bands, grant-spent, depleted). false = silence them; /usage still works
   cli_rebuild_scrollback_on_redraw: false  # Classic CLI: also wipe terminal scrollback (CSI 3J) on /redraw / Ctrl+L / width-change resize recovery. Enable when a terminal/tmux stack stamps stale prompt chrome into scrollback on maximize/restore.
   language: en            # UI language for static messages (approval prompts, some gateway replies). en | zh | zh-hant | ja | de | es | fr | tr | uk | af | ko | it | ga | pt | ru | hu
@@ -6687,7 +6688,7 @@ The tally is observed from the tool-progress feed the CLI already receives, so i
 - Wall time is the turn's real duration (`2m05s` past the one-minute mark).
 - Tool calls are grouped by verb (`edited`, `read`, `ran`, `searched`, …) with correct pluralisation; plugin/MCP tools without a curated verb collapse into `called N tools`.
 - `+X -Y` line deltas appear only when the tool result already reports a diff (currently `patch`). Hermes never shells out to git to compute them, so a `write_file` edit is counted without a delta.
-- **Failed tool calls are not counted** — a denied write never renders as a successful edit (see the [file-mutation verifier](#file-mutation-verifier) for the complementary warning).
+- **Failed tool calls are not counted** — a denied write never renders as a successful edit.
 - Long turns cap at four verb segments plus a `+N more` tail so the line never wraps.
 - A fast turn with no tool calls prints nothing at all.
 
@@ -6700,37 +6701,6 @@ The tally is observed from the tool-progress feed the CLI already receives, so i
 The count is per-turn (session totals are baselined at turn start) and updates as each API call in the turn reports usage. Nothing renders before the first usage report lands, so you never see a misleading `↓ 0 tok`.
 
 Both keys are display-only and CLI-only: they are suppressed in quiet mode, when `display.tool_progress` is `off`, in single-query/`-Q` batch runs, and in gateway/messaging surfaces (those use `display.runtime_footer` instead). Set either key to `false` to turn it off.
-
-### File-mutation verifier
-
-When `display.file_mutation_verifier` is `true` (default), Hermes appends a one-line advisory to the assistant's final response whenever a `write_file` or `patch` call failed during the turn and the target file was neither written successfully afterwards (under any spelling of its path) nor otherwise changed on disk before the turn ended. This catches the "batch of parallel patches, half silently fail, model summarises success" class of over-claim without requiring you to manually run `git status` after every edit.
-
-Example footer:
-
-```
-⚠️ File-mutation verifier: 3 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.
-  • concepts/automatic-organization.md — [patch] Could not find match for old_string
-  • concepts/lora.md — [patch] Could not find match for old_string
-  • concepts/rag-pipeline.md — [patch] Could not find match for old_string
-```
-
-Set `file_mutation_verifier: false` (or `HERMES_FILE_MUTATION_VERIFIER=0`) to suppress the footer. The verifier only fires when real failures are outstanding at turn end — a model that retries a failed patch and succeeds within the same turn will not trigger it for that file.
-
-**Trust the verifier over the model's summary.** The footer means the listed edit calls **failed** and Hermes saw no later change to those files, even if the assistant's closing message says the task is done. It only tracks `write_file`/`patch` receipts plus a modification-time check at turn end, so run `git status` or `read_file` to confirm what actually landed. Common causes:
-
-- **Write denied** — path is on the credential denylist or outside `HERMES_WRITE_SAFE_ROOT` (see [File write safety](https://hermesagent.com/docs/user-guide/security#file-write-safety))
-- **Patch mismatch** — `old_string` did not match the file on disk
-- **Syntax gate** — candidate content failed JSON/YAML/TOML validation before write
-
-Example footer when writes are blocked:
-
-```
-⚠️ File-mutation verifier: 2 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.
-  • ~/.hermes/cron/jobs.json — [patch] Write denied: '…' is outside HERMES_WRITE_SAFE_ROOT (/path/to/project)
-  • ~/.hermes/scripts/monitor.py — [write_file] Write denied: '…' is outside HERMES_WRITE_SAFE_ROOT (/path/to/project)
-```
-
-If writes to Hermes state (cron jobs, skills, scripts under `~/.hermes/`) are failing, check whether `HERMES_WRITE_SAFE_ROOT` is set in your environment. For cron changes, use the `cronjob_manage` tool or `hermes cron edit` instead of patching `jobs.json` directly.
 
 ### UI language for static messages
 
@@ -7535,7 +7505,7 @@ delegation:
   #       sort: throughput
   max_iterations: null                      # Tool-calling turns per child; null = unlimited (default), same values as agent.max_turns, a positive int caps.
   max_concurrent_children: 10               # Parallel children per batch and concurrent background units (floor 1, no ceiling).
-  prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when the first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
+  prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when their cache group's first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
   worktree_isolation: false                 # Give each child its own git worktree branched from HEAD (local backend + git repos only; inspired by Muse Code). See Subagent Delegation → Worktree Isolation.
   max_spawn_depth: 1                        # Delegation tree depth cap (floor 1, no ceiling). 1 = flat (default): parent spawns leaves that cannot delegate. 2 = orchestrator children can spawn leaf grandchildren. 3 = three levels.
   orchestrator_enabled: true                # Global kill switch. When false, every child is a leaf regardless of max_spawn_depth.
@@ -7579,7 +7549,7 @@ The delegation provider uses the same credential resolution as CLI/gateway start
 
 **Child process notifications:** background processes started by subagents route their completion/watch notifications to the parent conversation, but those are **suppressed** there by default — the child's consolidated result is the deliverable. Set `delegation.surface_child_process_notifications: true` to deliver them (with subagent attribution). Delegation results themselves are never suppressed. See [Subagent Delegation → Child background-process notifications](https://hermesagent.com/docs/user-guide/features/delegation#child-background-process-notifications).
 
-**Prompt-cache warm-up for batches:** siblings in one `tasks` batch send the same tools and system-prompt scaffold; only the first user message differs (it carries each task's `context` and goal). Started together, each child's first request misses the provider's prompt cache and pays the full prefix. With `prefix_stagger_seconds: N` the first child starts at once and the siblings on its provider/model wait until its first response starts streaming (by then its request has written the cache), until it finishes, or N seconds, whichever comes first. N is a cap on that one wait, not a spacing between children: siblings normally start about one time-to-first-token after the leader, whatever N is. The cost is roughly one time-to-first-token added to the batch; routes Hermes does not prompt-cache (most non-Anthropic models) and siblings routed to a different model start without waiting. The leader is always the batch's first task: when task 0 is on an uncached or different route, the batch is not gated even if later tasks share a cached route, and a one-task unit (e.g. under `independent_completions`) never waits. Off (`0`) by default.
+**Prompt-cache warm-up for batches:** siblings in one `tasks` batch send the same tools and system-prompt scaffold; only the first user message differs (it carries each task's `context` and goal). Started together, each child's first request misses the provider's prompt cache and pays the full prefix. With `prefix_stagger_seconds: N` the batch is split into cache-sharing groups: children with the same provider, endpoint, model, API mode, profile, credential, system prompt and tool names (a scheduling heuristic, not a guarantee that two requests hit one cache entry). A token-provider credential (`key_cmd`, MiniMax OAuth) is compared by its stable identity (the command, or the profile's MiniMax login), never by minting a token; any other callable credential groups only children that hold the same one. A child whose credential pool has more than one entry joins no group, because which key it uses is decided only when it starts. The first child of each group starts at once, and the rest of that group wait until its first response starts streaming (by then its request has written the cache), until it finishes, or N seconds, whichever comes first. Each group waits only on its own first child, so two groups on different models start together, an uncached first task no longer switches gating off for the others, and a child on another profile never waits on this one. N is a cap on that one wait, not a spacing between children: followers normally start about one time-to-first-token after their group's first child, whatever N is. Routes Hermes does not prompt-cache (most non-Anthropic models) and groups of one start without waiting; a one-task unit (e.g. under `independent_completions`) never waits. Requests are unchanged; only their start time moves. Off (`0`) by default.
 
 ## Clarify
 
@@ -12185,7 +12155,7 @@ Useful flags: `--days N` (history window, default 90), `--min-count N`
 
 ## File Write Safety
 
-Before `write_file` or `patch` touches disk, Hermes checks the target path against a denylist and an optional sandbox. Blocked writes return an error to the agent immediately — **there is no approval prompt** and no way to override from the chat UI. The model may still claim the edit succeeded; when `display.file_mutation_verifier` is on (default), trust the [file-mutation verifier footer](https://hermesagent.com/docs/user-guide/configuration#file-mutation-verifier) over the assistant's closing summary.
+Before `write_file` or `patch` touches disk, Hermes checks the target path against a denylist and an optional sandbox. Blocked writes return an error to the agent immediately — **there is no approval prompt** and no way to override from the chat UI. The agent sees the refusal in the tool result and reports it.
 
 ### Protected paths (always blocked)
 
@@ -20732,7 +20702,7 @@ Job definitions are plain JSON on disk: they survive `hermes update`, gateway re
 
 **Tip**
 
-Ask the agent to manage jobs through the `cronjob_manage` tool, `hermes cron edit`, or `/cron` — not by patching `jobs.json` directly. Direct edits can fail silently when [file write safety](https://hermesagent.com/docs/user-guide/security#file-write-safety) blocks the path (for example when `HERMES_WRITE_SAFE_ROOT` is set), and the [file-mutation verifier](https://hermesagent.com/docs/user-guide/configuration#file-mutation-verifier) footer is the authoritative signal that nothing was saved.
+Ask the agent to manage jobs through the `cronjob_manage` tool, `hermes cron edit`, or `/cron` — not by patching `jobs.json` directly. Direct edits can fail silently when [file write safety](https://hermesagent.com/docs/user-guide/security#file-write-safety) blocks the path (for example when `HERMES_WRITE_SAFE_ROOT` is set).
 
 If a hand edit leaves `jobs.json` malformed, the scheduler repairs it on the next load instead of stopping: entries in the `jobs` list that are not JSON objects are dropped, and a `repeat.completed` that is not a non-negative integer is reset to a valid count (0 when it can't be read). Each repair is logged as a warning (value types only, never contents).
 
@@ -42744,7 +42714,9 @@ this recovery control does not promise global exactly-once execution.
 Interrupt a running agent turn. The endpoint returns immediately with `{"status": "stopping"}` while Hermes asks the active agent to stop at the next safe interruption point.
 The run stays tracked as `stopping` until the executor-backed work exits, then
 settles as `cancelled`; requesting stop never hides a worker that is still
-running.
+running. A Stop that arrives after the turn already finished does not answer
+`stopping`: it answers the run's current state (`running` while its answer is
+being saved, then `completed`).
 
 ### POST /v1/runs/\{run_id\}/approval
 
@@ -52997,7 +52969,7 @@ For diagnostics, `ctx.services.has_provider("transcription", "reader")` asks the
 
 Import provider base classes from `hermes_sdk.providers`. Pass an instance to `plugin.provider(instance)` for speech synthesis, transcription, image or video generation, browser, terminal, web search, delegation, context engines and references. A model package declares `kind: model-provider` and publishes `ModelProvider` or `ProviderProfile` instances. Use `plugin.memory(factory)` to give each memory manager a fresh instance. Memory selection and shutdown belong to the memory manager. If a package also needs general plugin discovery, declare `kind: standalone` explicitly and enable that package.
 
-`plugin.platform(Platform(name, label, available, create, cards=False))` registers a gateway transport.
+`plugin.platform(Platform(name="relay", label="Relay", available=available, create=create))` registers a gateway transport.
 The gateway calls `create(services)` for each adapter. Return a `PlatformAdapter` that
 sends `Outbound` messages and returns a `Receipt`. Its `connect` method receives
 `dispatch` and `report_failure`. Keep them for this connection only. Await
@@ -53063,7 +53035,7 @@ Keep integrations that require these operations on their existing native contrac
 
 ### Ship a model provider with another plugin
 
-List the direct child directory under `provides_model_providers: [route]` in the parent manifest. Give `route/plugin.yaml` its own `kind: model-provider` and declare the `ProviderProfile` in `route/__init__.py`. Hermes loads it in place. Disabling or removing the parent withdraws the profile from new lookups and removes its cached extraction. Do not copy the folder into another plugin directory.
+List the direct child directory under `provides_model_providers: [route]` in the parent manifest. Give `route/plugin.yaml` its own `kind: model-provider` and declare the `ProviderProfile` in `route/__init__.py`. Hermes loads it in place. Disabling or removing the parent withdraws the profile from new lookups and removes its cached extraction. Do not copy the folder into another plugin directory. The companion's data directory, login folder and `plugins.entries.<id>.settings` belong to `<plugin folder>/route`, not to the `name` in `route/plugin.yaml`.
 
 ## Add a CLI subcommand
 
@@ -55637,7 +55609,7 @@ The install also ships `hermes-agent`, a minimal runner that sends one query and
 | `hermes memory` | Configure external memory provider. Plugin-specific subcommands (e.g. `hermes honcho`) register automatically when their provider is active. |
 | `hermes acp` | Run Hermes as an ACP server for editor integration. |
 | `hermes mcp` | Manage MCP server configurations. Running Hermes as an MCP server is the [mcp-serve plugin](https://hermesagent.com/docs/user-guide/features/mcp#running-hermes-as-an-mcp-server). |
-| `hermes connectors` | List, connect, rename and disconnect hosted connector accounts, and turn apps on or off per agent. |
+| `hermes connectors` | List, connect, rename and disconnect hosted connector accounts, turn apps on or off per agent, and run read-only app calls from scripts. |
 | `hermes plugins` | Manage Hermes Agent plugins (install, enable, disable, remove). |
 | `hermes portal` | Nous Portal status, subscription link, and Tool Gateway routing. See [Tool Gateway](https://hermesagent.com/docs/user-guide/features/tool-gateway). |
 | `hermes tools` | Configure enabled tools per platform. |
@@ -57351,6 +57323,20 @@ Manage hosted connector accounts (apps such as Gmail reached through the Nous to
 | `enable <app>` / `disable <app>` | Turn an app on or off for this agent (profile) only; other agents keep it. Local setting, no sign-in needed. Use `hermes -p <agent> connectors disable gmail` for another agent. See [Choose which agents use an app](https://hermesagent.com/docs/user-guide/features/tool-gateway#choose-which-agents-use-an-app). |
 
 Rename needs a Nous Portal version that supports it. Until then it reports "This Nous Portal cannot rename connector accounts yet."
+
+### Read an app from a script
+
+`hermes connectors call <app> <tool> [--args JSON]` runs one read-only call and prints one JSON document. It uses no model, never prompts or opens a browser, and stops after 90 seconds.
+
+```bash
+hermes connectors call gmail GMAIL_FETCH_EMAILS --args '{"max_results": 5}'
+hermes connectors call mcp:docs search --args '{"query": "billing"}'
+```
+
+- A hosted app's tool runs only when Nous Portal classifies it as a read. A configured MCP server is named `mcp:<server>`, and its tool runs only when the server sets `readOnlyHint: true`, is not `trust: untrusted`, and charges nothing for the tool. Everything else is refused.
+- Success prints `{"connector", "tool", "data"}`, plus `account`, `data_use`, `untrusted` and `files` when they apply. `untrusted` marks text a stranger may have written; `data_use` lists what a model given the data must guarantee. Files are listed by name, not downloaded. Failure prints `{"error": {"code", "message"}}`.
+- Exit codes: `0` result, `1` failed or refused, `2` bad usage, `3` a person must sign in (to Nous, the app or the MCP server).
+- Plugin hooks and approval rules for agent tool calls do not run here, because no agent is involved.
 
 ## `hermes plugins`
 
@@ -59720,7 +59706,6 @@ Advanced per-platform knobs for throttling the outbound message batcher. Most us
 | `GATEWAY_RELAY_BOT_ID` | Optional bot identifier advertised in the relay capability descriptor. |
 | `GATEWAY_RELAY_ENDPOINT` | Optional gateway endpoint advertised for connector modes that need a callback/passthrough URL; not required for the default WS-only inbound relay path. Mirrors `gateway.relay_endpoint`. |
 | `GATEWAY_RELAY_ROUTE_KEYS` | Comma-separated relay route keys advertised to the connector. Mirrors `gateway.relay_route_keys`. |
-| `HERMES_FILE_MUTATION_VERIFIER` | Enable the per-turn file-mutation verifier footer (default: `true`). When enabled, Hermes appends an advisory listing any `write_file` / `patch` calls that failed during the turn and were not superseded by a successful write. Set to `0`, `false`, `no`, or `off` to suppress. Mirrors `display.file_mutation_verifier` in `config.yaml`; the env var wins when set. |
 | `HERMES_CRON_TIMEOUT` | Inactivity timeout for cron job agent runs in seconds (default: `600`). The agent can run indefinitely while actively calling tools or receiving stream tokens — this only triggers when idle. Set to `0` for unlimited. |
 | `HERMES_CRON_SCRIPT_TIMEOUT` | Timeout for pre-run scripts attached to cron jobs in seconds (default: `3600`). Bounds the script only — skill/agent jobs use the separate `HERMES_CRON_TIMEOUT` inactivity budget. Also configurable via `cron.script_timeout_seconds` in `config.yaml`. |
 | `HERMES_CRON_MEDIA_SEND_TIMEOUT` | Timeout for each media attachment send during cron delivery via a live gateway adapter, in seconds (default: `300`). Raise it if large attachments (long TTS audio, big exports) time out during upload. Also configurable via `cron.media_send_timeout_seconds` in `config.yaml`. |
@@ -62412,14 +62397,17 @@ Source: https://hermesagent.com/docs/reference/faq
 <!-- source: apps/docs/content/en/developer-guide/acp-internals.md -->
 # ACP Internals
 
-The ACP adapter wraps Hermes' synchronous `AIAgent` in an async JSON-RPC stdio server.
+`hermes acp` is an async JSON-RPC stdio server that shows an editor the sessions of the profile's gateway daemon. The daemon runs the agent, its tools and its MCP servers; the ACP process never builds an `AIAgent`.
 
 Key implementation files:
 
 - `acp_adapter/entry.py`
-- `acp_adapter/server.py`
-- `acp_adapter/session.py`
-- `acp_adapter/events.py`
+- `acp_adapter/gateway_server.py`
+- `acp_adapter/gateway_reply.py`
+- `acp_adapter/gateway_commands.py`
+- `acp_adapter/gateway_session_meta.py`
+- `acp_adapter/catalog.py`
+- `acp_adapter/history.py`
 - `acp_adapter/permissions.py`
 - `acp_adapter/tools.py`
 - `acp_adapter/auth.py`
@@ -62432,7 +62420,7 @@ hermes acp / hermes-acp / python -m acp_adapter
   -> parse --version / --check / --setup before server startup
   -> load ~/.hermes/.env
   -> configure stderr logging
-  -> construct HermesACPAgent
+  -> construct GatewayACPAgent
   -> acp.run_agent(agent, use_unstable_protocol=True)
 ```
 
@@ -62451,74 +62439,47 @@ session-wide cancellation flag.
 
 ## Major components
 
-### `HermesACPAgent`
+### `GatewayACPAgent`
 
-`acp_adapter/server.py` implements the ACP agent protocol.
+`acp_adapter/gateway_server.py` implements the ACP agent protocol as a gateway client.
 
 Responsibilities:
 
 - initialize / authenticate
 - new/load/resume/fork/list/cancel/close session methods
-- prompt execution
-- session model switching
-- wiring sync AIAgent callbacks into ACP async notifications
+- prompt submission, waiting for the submitted admission's result
+- session model, mode and config option changes
+- reconnecting to a restarted gateway and re-attaching the editor's sessions
 
-### `SessionManager`
+### Session listing and replay
 
-`acp_adapter/session.py` tracks live ACP sessions.
+`acp_adapter/catalog.py` lists stored ACP sessions read-only. On `session/load` and `session/resume`,
+`acp_adapter/history.py` turns the stored transcript into `session/update` notifications before the
+request is answered.
 
-Each session stores:
+### Event projection
 
-- `session_id`
-- `agent`
-- `cwd`
-- `model`
-- `history`
-- `cancel_event`
+`GatewayACPAgent` turns the gateway's session events into ACP `session/update` notifications;
+`acp_adapter/gateway_reply.py` groups reply text by `messageId` and shows each part once.
 
-The manager is thread-safe and supports:
-
-- create
-- get
-- remove
-- fork
-- list
-- cleanup
-- cwd updates
-
-### Event bridge
-
-`acp_adapter/events.py` converts AIAgent callbacks into ACP `session_update` events.
-
-Bridged callbacks:
-
-- `tool_progress_callback`
-- `thinking_callback` (currently set to `None` in the ACP bridge — reasoning is forwarded through `step_callback` instead)
-- `step_callback`
-
-Every ACP tool call reaches a terminal status: `tool.completed` closes the call with its own
-result (`completed` / `failed`), the `step_callback` `prev_tools` pass is only a fallback for
-runtimes that never project a completion, and anything still open when the turn ends —
-a denied or blocked call, an interrupted one — is marked `failed` before the response is
-returned.
-
-Because `AIAgent` runs in a worker thread while ACP I/O lives on the main event loop, the bridge uses:
-
-```python
-asyncio.run_coroutine_threadsafe(...)
-```
+Every ACP tool call reaches a terminal status: `tool.complete` closes the call with its own
+result (`completed` / `failed`), and anything still open when the turn ends (a denied or blocked
+call, an interrupted one) is marked `failed`. Calls are matched by their tool call id, so parallel
+calls to the same tool can finish in any order.
 
 ### Permission bridge
 
-`acp_adapter/permissions.py` adapts dangerous terminal approval prompts into ACP permission requests.
+`acp_adapter/permissions.py` builds the ACP permission request for a gateway approval prompt.
 
 Mapping:
 
 - `allow_once` -> Hermes `once`
+- `allow_session` -> Hermes `session`
 - `allow_always` -> Hermes `always`
 - reject options -> Hermes `deny`
 
-Timeouts and bridge failures deny by default.
+A dismissed card or a lost editor connection is not an answer: the prompt stays open in the gateway,
+where another client can still answer it.
 
 ### Tool rendering helpers
 
@@ -62535,20 +62496,14 @@ Examples:
 
 ```text
 new_session(cwd)
-  -> create SessionState
-  -> create AIAgent(platform="acp", enabled_toolsets=<_get_platform_tools(config, "acp"), as on the
-                   gateway: platform_toolsets.acp (default hermes-acp) plus the resolver's extras
-                   such as plugin toolsets, with its admitted MCP servers keyed mcp-<server>>,
-                   disabled_toolsets=<agent.disabled_toolsets>)
-  -> bind task_id/session_id to cwd override
+  -> gateway creates the session (source acp, editor cwd, editor MCP servers)
 
 prompt(..., session_id)
-  -> extract text from ACP content blocks
-  -> reset cancel event
-  -> install callbacks + approval bridge
-  -> run AIAgent in ThreadPoolExecutor
-  -> update session history
-  -> emit final agent message chunk
+  -> slash command? answer it through its gateway verb
+  -> otherwise convert the ACP content blocks and stage images
+  -> submit the prompt to the gateway
+  -> project the turn's events to the editor
+  -> return the admission's terminal outcome as stopReason
 ```
 
 A turn that ends in a terminal failure (provider refusal, non-retryable error, exhausted
@@ -62560,28 +62515,22 @@ repair is session rotation, not another row.
 
 ### Cancelation
 
-`cancel(session_id)`:
-
-- sets the session cancel event
-- calls `agent.interrupt()` when available
-- causes the prompt response to return `stop_reason="cancelled"`
+`cancel(session_id)` cancels the prompts this editor submitted, and their response returns
+`stop_reason="cancelled"`. A turn another client started keeps running.
 
 ### Closing
 
 `session/close` (advertised as `sessionCapabilities.close`) lets the editor close one thread while it
 keeps running:
 
-- **Gateway-backed (`GatewayACPAgent`)**: cancels this editor's work in the thread, detaches its
-  subscription, and cleans local state; the gateway releases the editor's MCP servers and ends the
-  session row once its queue is idle (`end_reason: acp_disconnect`). The transcript stays, and a
-  later `session/load` attaches again.
-- **In-process (`HermesACPAgent`)**: drops the session from memory, interrupts any active turn,
-  waits for active turns or mutating commands to release it, and commits memory providers via
-  `shutdown_memory_provider`.
+- cancels this editor's work in the thread, detaches its subscription, and cleans local state
+- the gateway releases the editor's MCP servers and ends the session row once its queue is idle
+  (`end_reason: acp_disconnect`)
+- the transcript stays, and a later `session/load` attaches again
 
 ### Forking
 
-`fork_session()` deep-copies message history into a new live session, preserving conversation state while giving the fork its own session ID and cwd.
+`fork_session()` asks the gateway to branch the session: the fork keeps the history and gets its own session ID and cwd.
 
 ## Provider/auth behavior
 
@@ -62598,25 +62547,11 @@ So ACP advertises and uses the currently configured Hermes provider/credentials.
 
 ACP sessions carry an editor cwd.
 
-The session manager binds that cwd to the ACP session ID via task-scoped terminal/file overrides, so file and terminal tools operate relative to the editor workspace.
-
-## Duplicate same-name tool calls
-
-The event bridge tracks tool IDs FIFO per tool name, not just one ID per name. This is important for:
-
-- parallel same-name calls
-- repeated same-name calls in one step
-
-Without FIFO queues, completion events would attach to the wrong tool invocation.
-
-## Approval callback restoration
-
-ACP temporarily installs an approval callback on the terminal tool during prompt execution, then restores the previous callback afterward. This avoids leaving ACP session-specific approval handlers installed globally forever.
+The gateway keeps that cwd on the session, so file and terminal tools operate relative to the editor workspace.
 
 ## Current limitations
 
-- ACP sessions are persisted to the shared `~/.hermes/state.db` (through `persistence_assembly.open_persistence`) and transparently restored across process restarts; they appear in `session_search`
-- non-text prompt blocks are currently ignored for request text extraction
+- ACP sessions live in the profile's `state.db`, survive restarts and appear in `session_search`
 - editor-specific UX varies by ACP client implementation
 
 ## Related files
