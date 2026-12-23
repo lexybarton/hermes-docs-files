@@ -4449,6 +4449,27 @@ the operating system account home. This setting only controls the environment
 passed to subprocesses that Hermes launches through tools such as `terminal`,
 background terminal processes, `execute_code`, and ACP helper processes.
 
+#### Agent commands yield the CPU to Hermes
+
+On Linux and macOS, commands the agent runs on this machine (`terminal`, background
+commands, `execute_code`, file search, and cron scripts) start with `nice -n 10`. When
+builds or tests keep every core busy, the gateway that answers your chats is scheduled
+first. This is a lower share, not a limit: a command still uses every idle core.
+
+- Other programs you run at normal priority also go ahead of agent commands while the
+  machine is saturated.
+- A command cannot raise its own priority again. A `terminal` command that runs a Hermes
+  server itself (`hermes gateway`, `update`, `serve`, `dashboard`, `proxy`, a profile alias
+  such as `worker dashboard`, or `python -m gateway.run`) therefore starts at normal
+  priority.
+- A gateway installed as a systemd or launchd service is started by the service manager, not
+  by the command, so it does not inherit the lower priority.
+- Without a service, a gateway started or restarted from inside a cron script, an
+  `execute_code` cell or a shell script (`bash start.sh`) keeps the lower priority until it is
+  next started another way. Install the service (`hermes gateway install`), or restart the
+  gateway from your own shell.
+- Containers and remote backends are not affected, and neither is Windows.
+
 #### Foreground command isolation (systemd gateways)
 
 On Linux, when the gateway runs as a systemd service and the gateway user has a
@@ -12582,7 +12603,7 @@ SSRF protection is always active for internet-facing use and DNS failures are tr
 
 When a proxy is configured in the environment (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`), a hostname this machine cannot resolve is allowed through and the proxy resolves it, because networks that only reach the internet through a proxy often block direct DNS. Hermes cannot see which address the proxy picks, so the proxy's own rules must keep internal destinations out of reach. Cloud metadata hostnames, private IP addresses written directly in the URL, and names that do resolve locally to a blocked address are still refused.
 
-The same guard covers fetches whose URL comes from a remote party rather than from you: image/video URLs returned by a generation provider, reference-image URLs a model supplies for edits, pet spritesheets and the petdex manifest, and skills.sh sitemap entries. A provider or index that points one of those at a private or metadata address is refused before any connection opens; the operator's own provider `base_url` is not affected — a download fetched directly from your configured `base_url` (the OpenRouter video content endpoint) skips only the private-address class check on that first hop, while the cloud-metadata floor still applies and any redirect it issues is re-validated in full — and an image-generation provider hosted on your LAN needs `security.allow_private_urls: true` (below) for the *result* URLs it returns to be cached locally.
+The same guard covers fetches whose URL comes from a remote party rather than from you: image/video URLs returned by a generation provider, reference-image URLs a model supplies for edits, pet spritesheets and the petdex manifest, and skills-hub index entries. A provider or index that points one of those at a private or metadata address is refused before any connection opens; the operator's own provider `base_url` is not affected — a download fetched directly from your configured `base_url` (the OpenRouter video content endpoint) skips only the private-address class check on that first hop, while the cloud-metadata floor still applies and any redirect it issues is re-validated in full — and an image-generation provider hosted on your LAN needs `security.allow_private_urls: true` (below) for the *result* URLs it returns to be cached locally.
 
 #### Intentionally allowing private URLs
 
@@ -13609,8 +13630,10 @@ See also:
 
 Skill cards on the [Hermes Marketplace](https://hermesagent.com/marketplace) have an **Install in Hermes**
 button that opens one of these links. Hermes Desktop accepts install links with a URL-encoded, source-qualified skill
-target: `official/...` for optional skills, `clawhub/...` for ClawHub, and an
+target: `official/...` for optional skills and an
 explicit repository path for bundled skills rather than an ambiguous bare name.
+(`clawhub/...` targets are no longer accepted — Hermes refuses to source from
+ClawHub; use a GitHub `owner/repo/skill` identifier instead.)
 Use the same target with `hermes skills install <identifier>`:
 
 ```text
@@ -14301,22 +14324,26 @@ all refuse to change it, in every kind of session; your own edits still work. Se
 
 ## Skills Hub
 
-Browse, search, install, and manage skills from online registries, `skills.sh`, direct well-known skill endpoints, and official optional skills.
+Browse, search, install, and manage skills from online registries, direct well-known skill endpoints, and official optional skills.
 
-Unfiltered searches (CLI, TUI, and the dashboard) are answered from a cached centralized index that covers the external registries. That index is rebuilt periodically, so when it has no match for your query Hermes also asks `skills.sh`, ClawHub, LobeHub and well-known endpoints directly — a skill published minutes ago still shows up. That extra pass gets at most 8 seconds of the search budget, so a slow registry cannot turn a miss into a long wait. Custom GitHub taps are not part of that fallback (search them with `--source github`, or via the index once it catches up), and provider filters such as `--source nvidia` do not trigger it (those registries carry no provider data).
+Hermes does not source skills from the `skills.sh` directory or ClawHub. Search, browse, install, inspect, snapshot import, agent lookup, and update checks all refuse those registries with a notice, whether the request is default, explicit (`--source skills-sh` / `--source clawhub`), or a full `skills-sh/...` / `clawhub/...` identifier. Skills already installed from them keep working; only new sourcing is refused.
+
+Unfiltered searches (CLI, TUI, and the dashboard) are answered from a cached centralized index that covers the external registries Hermes still supports. That index is rebuilt periodically, so when it has no match for your query Hermes also asks LobeHub and well-known endpoints directly — a skill published minutes ago still shows up. That extra pass gets at most 8 seconds of the search budget, so a slow registry cannot turn a miss into a long wait. Custom GitHub taps are not part of that fallback (search them with `--source github`, or via the index once it catches up), and provider filters such as `--source nvidia` do not trigger it (those registries carry no provider data).
 
 ### Common commands
+
+The `skills.sh` directory and ClawHub are excluded: Hermes refuses to search, browse, install, inspect, or update from them. To install a skill that used to live there, find its GitHub repository and install the plain GitHub identifier instead (for example, a skills.sh skill from `vercel-labs/agent-skills` installs as `github`-style `vercel-labs/agent-skills/<skill>`). Skills installed from those registries before the exclusion keep working — `list`, `audit`, `uninstall`, and `diff` still see them; only new sourcing and update checks against them are refused.
 
 ```bash
 hermes skills browse                              # Browse all hub skills (official first)
 hermes skills browse --source official            # Browse only official optional skills
-hermes skills search kubernetes                   # Search all sources
-hermes skills search react --source skills-sh     # Search the skills.sh directory
+hermes skills search kubernetes                   # Search default sources
+hermes skills search react                        # Default search (skills.sh and ClawHub are refused)
 hermes skills search https://mintlify.com/docs --source well-known
 hermes skills inspect openai/skills/k8s           # Preview before installing
 hermes skills install openai/skills/k8s           # Install with security scan
 hermes skills install official/security/1password
-hermes skills install skills-sh/vercel-labs/json-render/json-render-react --force
+hermes skills install vercel-labs/json-render/json-render-react --force
 hermes skills install well-known:https://mintlify.com/docs/.well-known/skills/mintlify
 hermes skills install https://sharethis.chat/SKILL.md              # Direct URL (+ referenced support files)
 hermes skills install https://example.com/SKILL.md --name my-skill # Override name when frontmatter has none
@@ -14339,11 +14366,11 @@ hermes skills tap add myorg/skills-repo           # Add a custom GitHub source
 | Source | Example | Notes |
 |--------|---------|-------|
 | `official` | `official/security/1password` | Optional skills shipped with Hermes. |
-| `skills-sh` | `skills-sh/vercel-labs/agent-skills/vercel-react-best-practices` | Searchable via `hermes skills search <query> --source skills-sh`. Hermes resolves alias-style skills when the skills.sh slug differs from the repo folder. |
+| `skills-sh` | `skills-sh/...` | Excluded. Hermes refuses to search or install from the skills.sh directory; use the underlying GitHub repo with the plain `owner/repo/skill` identifier instead (e.g. `vercel-labs/agent-skills/vercel-react-best-practices`). |
 | `well-known` | `well-known:https://mintlify.com/docs/.well-known/skills/mintlify` | Skills served directly from `/.well-known/skills/index.json` on a website. Search using the site or docs URL. |
 | `url` | `https://sharethis.chat/SKILL.md` | Direct HTTP(S) URL to `SKILL.md` plus explicitly referenced support files. Name resolution: frontmatter → URL slug → interactive prompt → `--name` flag. |
-| `github` | `openai/skills/k8s` | Direct GitHub repo/path installs and custom taps. |
-| `clawhub`, `lobehub`, `browse-sh` | Source-specific identifiers | Community or marketplace integrations. |
+| `github` | `openai/skills/k8s` | Direct GitHub repo/path installs and custom taps. The replacement for retired skills.sh and ClawHub skills. |
+| `clawhub`, `lobehub`, `browse-sh` | Source-specific identifiers | `clawhub` is excluded (refused with a notice); `lobehub` and `browse-sh` are community/marketplace integrations. |
 
 ### Integrated hubs and registries
 
@@ -14362,20 +14389,16 @@ hermes skills browse --source official
 hermes skills install official/security/1password
 ```
 
-#### 2. skills.sh (`skills-sh`)
+#### 2. skills.sh (`skills-sh`) — excluded
 
-This is Vercel's public skills directory. Hermes can search it directly, inspect skill detail pages, resolve alias-style slugs, and install from the underlying source repo.
-
-- Directory: [skills.sh](https://skills.sh/)
-- CLI/tooling repo: [vercel-labs/skills](https://github.com/vercel-labs/skills)
-- Official Vercel skills repo: [vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills)
-- Example:
+Hermes no longer sources skills from Vercel's public skills directory. Searching it, browsing it, and installing `skills-sh/...` identifiers (including full `@owner/slug` forms) are refused with a notice. To install one of its skills, use the underlying GitHub repository with a plain `owner/repo/skill` identifier:
 
 ```bash
-hermes skills search react --source skills-sh
-hermes skills inspect skills-sh/vercel-labs/json-render/json-render-react
-hermes skills install skills-sh/vercel-labs/json-render/json-render-react --force
+hermes skills search react                        # default sources only
+hermes skills install vercel-labs/json-render/json-render-react --force
 ```
+
+Skills installed from skills.sh before the exclusion remain installed and usable; they simply no longer receive update checks against the directory.
 
 #### 3. Well-known skill endpoints (`well-known`)
 
@@ -14430,12 +14453,9 @@ categorization, no Hermes-side changes required.
 }
 ```
 
-#### 5. ClawHub (`clawhub`)
+#### 5. ClawHub (`clawhub`) — excluded
 
-A third-party skills marketplace integrated as a community source.
-
-- Site: [clawhub.ai](https://clawhub.ai/)
-- Hermes source id: `clawhub`
+Hermes no longer sources skills from the ClawHub marketplace. Searching it, browsing it, and installing `clawhub/...` identifiers are refused with a notice. Previously installed ClawHub skills remain installed and usable.
 
 #### 6. LobeHub (`lobehub`)
 
@@ -14498,7 +14518,7 @@ All hub-installed skills go through a **security scanner** that checks for data 
 
 `hermes skills inspect ...` now also surfaces upstream metadata when available:
 - repo URL
-- skills.sh detail page URL
+- GitHub detail page URL
 - install command
 - weekly installs
 - upstream security audit statuses
@@ -14507,7 +14527,7 @@ All hub-installed skills go through a **security scanner** that checks for data 
 Use `--force` when you have reviewed a third-party skill and want to override a non-dangerous policy block:
 
 ```bash
-hermes skills install skills-sh/anthropics/skills/pdf --force
+hermes skills install anthropics/skills/pdf --force
 ```
 
 Important behavior:
@@ -14516,6 +14536,44 @@ Important behavior:
 - `--force` does **not** override a `dangerous` scan verdict.
 - Official optional skills (`official/...`) are treated as built-in trust and do not show the third-party warning panel.
 
+### Revoked skills
+
+Hermes keeps a reviewed list of skills it refuses to install, update or load, for example after a
+malware campaign. An entry matches the GitHub repository a skill came from, whichever registry led to it,
+or the exact content of the skill. It never matches on the name alone, so an unrelated skill with the same
+name still works.
+
+- **Installing or updating** a listed skill fails with the reason. `--force` and `--yes` do not override it.
+- **A listed skill you already have** is disabled, not deleted. The agent cannot load it, even if you edited
+  its files. New sessions show a notice with the reason and what to do, and so do `hermes skills list`, `check`,
+  `update` and `audit` and the Skills page.
+- **An open conversation** keeps its prompt. Loading the skill is refused from then on.
+
+Remove a revoked skill with:
+
+```bash
+hermes skills uninstall <name>
+```
+
+The list ships with Hermes and is also published online, so a new entry reaches you without an update.
+Installs and update checks fetch it first, unless the saved copy is under five minutes old. Once you have used `hermes skills`, new sessions and skill loads also
+refresh it in the background when the saved copy is over an hour old; they never wait for it. Offline, the shipped list
+and the last saved copy (`~/.hermes/cache/revoked-skills.json`) both apply. After a failed fetch Hermes waits a minute
+before it tries again, and an install in that minute uses the saved list.
+
+Skills you wrote and skills bundled with Hermes have no recorded source, so a repository entry never matches
+them. A skill you copied in by hand is refused only when its files are identical to a listed hash. It stays
+in the skill listing until you delete it.
+A ClawHub skill has no GitHub repository on record, so only its content hash can match.
+
+**Warning — A revoked skill may already have run**
+
+The notice warns you; it does not clean anything up, and removing the skill does not undo what it did. If a revoked
+skill ever ran, treat the computer as compromised: from a clean device, change your passwords and replace your API keys.
+
+Seeing no notice does not prove a computer is clean. Malware that already ran could have deleted Hermes's install
+records, which the notice depends on.
+
 ### Trust levels
 
 | Level | Source | Policy |
@@ -14523,7 +14581,7 @@ Important behavior:
 | `builtin` | Ships with Hermes | Always trusted |
 | `official` | `optional-skills/` in the repo | Built-in trust, no third-party warning |
 | `trusted` | Trusted registries/repos such as `openai/skills`, `anthropics/skills`, `huggingface/skills`, `NVIDIA/skills`, `wandb/skills`, `qdrant/skills`, `pinecone-io/skills`, `makenotion/skills`, `Airtable/skills`, `Shopify/Shopify-AI-Toolkit` | More permissive policy than community sources |
-| `community` | Everything else (`skills.sh`, well-known endpoints, custom GitHub repos, most marketplaces) | Non-dangerous findings can be overridden with `--force`; `dangerous` verdicts stay blocked |
+| `community` | Everything else (well-known endpoints, custom GitHub repos, most marketplaces) | Non-dangerous findings can be overridden with `--force`; `dangerous` verdicts stay blocked |
 
 ### Update lifecycle
 
@@ -14726,9 +14784,9 @@ All the same commands work with `/skills`:
 
 ```text
 /skills browse
-/skills search react --source skills-sh
+/skills search react
 /skills search https://mintlify.com/docs --source well-known
-/skills inspect skills-sh/vercel-labs/json-render/json-render-react
+/skills inspect openai/skills/skill-creator
 /skills install openai/skills/skill-creator --force
 /skills check
 /skills update
@@ -15538,16 +15596,16 @@ The inverse configuration advertises only `memory` and rejects `USER.md` writes.
 ### External recall size
 
 External memory providers return their full prefetched context by default,
-up to a safety ceiling of 10× `hooks.output_spill.max_chars` (at least 100,000
-characters); recall above that still spills so a runaway provider can't overflow
+up to a safety ceiling of 100,000 characters, or 10× `hooks.output_spill.max_chars`
+when you set that and it is more; recall above that still spills so a runaway provider can't overflow
 the context window.
 `memory.prefetch_spill_enabled: true` opts the active agent into replacing
 oversized recall with a head/tail preview and a file path. This can reduce
 replayed context, but the relevance-ranked middle is no longer immediately
 visible to the model. Prefer your provider's own recall budget when available.
 
-The opt-in uses the shared `hooks.output_spill` threshold, preview lengths, and
-directory; `hooks.output_spill.enabled: false` still disables it. Normal plugin
+The opt-in spills recall over 10,000 characters, or over `hooks.output_spill.max_chars`
+when you set it, and shares that block's preview lengths and directory; `hooks.output_spill.enabled: false` still disables it. Normal plugin
 hooks continue to spill by default, independently of the memory opt-in. Settings
 are captured at provider registration: restart Hermes after changing them.
 See [oversized prefetch results](https://hermesagent.com/docs/developer-guide/memory-provider-plugin#oversized-prefetch-results)
@@ -17504,6 +17562,9 @@ plugins:
   # stuck thread is abandoned. Default 10; set 0 to disable; values above 600
   # are clamped.
   load_timeout_seconds: 10
+  # Optional: characters all plugin system-prompt sections share in one prompt.
+  # Default 0: the limit a context file such as AGENTS.md gets for the session's model.
+  system_prompt_sections_max_chars: 0
 ```
 
 Three ways to flip state:
@@ -18716,7 +18777,7 @@ else:
 
 **Signature:** `ctx.call_mcp(server: str, tool: str, arguments: dict | None = None, timeout: float = 30) -> dict`
 
-Returns a stable envelope: `{"ok": True, "result": ...}` (plus `structuredContent` when the server provides it) or `{"ok": False, "error": "..."}`. Results over ~64 KB are truncated and flagged with `"truncated": True`.
+Returns a stable envelope: `{"ok": True, "result": ...}` (plus `structuredContent` when the server provides it) or `{"ok": False, "error": "..."}`. A JSON result or `structuredContent` always arrives whole and parseable. A text result or error over 100,000 characters is cut with a visible marker and flagged with `"truncated": True`.
 
 ### Security: default-off, per-server allowlist
 
@@ -20394,6 +20455,8 @@ cronjob_manage(
 ```
 
 The first run has no previous output, so the prompt runs as-is. Silent monitor ticks (`no_change`), empty output, and `wakeAgent=false` audit records are skipped when selecting context, so a quiet period preserves the latest substantive output. Audit files remain on disk. Error documents remain eligible to give the next run recovery context; this is not a success-only history filter. On later runs the previous output is prepended with continuity framing ("avoid repeating what was already reported"). It combines freely with upstream jobs (`context_from=["<other_job_id>"]` plus `continuity=true`), and `continuity=false` on update turns it off while preserving other `context_from` entries. Internally the flag is stored as the reserved `self` entry in `context_from`.
+
+**Long text:** a source job's output, a pre-check script's output and a monitor's change block reach the prompt whole up to 100,000 characters (`context_from` sources share that, with at least 8,000 each). Beyond it the prompt keeps part of the text and names the file that holds all of it. Script output stays whole when the job has neither the `file` nor the `terminal` toolset.
 
 From the CLI: `hermes cron create "every 6h" "Scan for news" --continuity`, and `hermes cron edit <job_id> --continuity` / `--no-continuity` to toggle it on an existing job. The same toggle appears in the dashboard's cron editor and the routine dialog in the desktop Agents pane.
 
@@ -22265,7 +22328,7 @@ does exist, such as source URLs, issue ids, or manual review steps.
 
 Every agent that works kanban tasks automatically gets the worker lifecycle — it's injected into the worker's system prompt at spawn (the `KANBAN_GUIDANCE` block), so there is **nothing to install or configure**. It teaches the worker the full lifecycle in **tool calls**, not CLI commands:
 
-1. On spawn, call `kanban_show()` to read title + body + parent handoffs + prior attempts + full comment thread.
+1. On spawn, call `kanban_show()` to read title + body + parent handoffs + prior attempts + full comment thread. The `worker_context` in it is complete up to 100,000 characters; on a larger task each field is shortened and says which `kanban_show` call returns the full text.
 2. `cd $HERMES_KANBAN_WORKSPACE` (via the terminal tool) and do the work there.
 3. Call `kanban_heartbeat(note="...")` every few minutes during long operations. **If your work may run longer than 1 hour, call `kanban_heartbeat` at least once an hour** — the dispatcher reclaims tasks that have been running past `kanban.dispatch_stale_timeout_seconds` (default 4 h) with no heartbeat in the last hour, on the assumption the worker crashed without cleanup. A reclaim is benign (the task goes back to `ready` for re-dispatch without a failure-counter tick) but you lose your current run's progress.
 4. Complete with `kanban_complete(summary="...", metadata={...})`, hand a code change off for same-card review with `kanban_request_review(summary="...")`, or `kanban_block(reason="...")` if stuck.
@@ -24050,7 +24113,7 @@ setting is no longer a separate switch.
 |----------|-------|-------|
 | **Timeout** | 5 minutes (300s) | Script is killed with SIGTERM, then SIGKILL after 5s grace |
 | **Stdout** | 50 KB | Shown head-and-tail inline; the full output is saved to `~/.hermes/cache/exec/` and the path is included in the result |
-| **Stderr** | 10 KB | Included in output on non-zero exit for debugging |
+| **Stderr** | 10 KB from subprocesses | Included in the output. Past the limit, the start is kept with a notice of how much is missing |
 | **Tool calls** | 50 per execution | Error returned when limit reached |
 
 The table shows defaults. The tool description shows the limits in effect when Hermes builds it. After editing the limits, start a new session to refresh that description. Execution uses the current configuration. Use a positive integer for the timeout because local and remote kernels handle zero differently. Set both limits in `config.yaml`:
@@ -24088,7 +24151,7 @@ code_execution:
 
 **Remote backends** (Docker, SSH, Modal) run a remote session kernel with the same contract. If the kernel cannot be spawned on the backend, Hermes falls back to running each call as a standalone script and says so in the result.
 
-**Large output.** Stdout over 50 KB is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
+**Large output.** Stdout over 50 KB, including what subprocesses print, is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
 
 ## How Tool Calls Work Inside Scripts
 
@@ -24615,7 +24678,7 @@ def register(ctx):
 
 ### Cache-safe system prompt sections
 
-Plugins that need durable, always-on guidance can register a bounded system
+Plugins that need durable, always-on guidance can register a system
 prompt section instead of injecting the same text through `pre_llm_call` on
 every turn:
 
@@ -24628,7 +24691,6 @@ def register(ctx):
         "kanban-advanced.worker-rules",
         board_rules,                       # a string is also accepted
         position="after_memory",
-        max_chars=4000,
     )
 ```
 
@@ -24647,10 +24709,14 @@ The contract is deliberately narrow:
   session**. Its rendered bytes are frozen on compression and recovered from
   the already-persisted full system prompt after a process restart/resume;
   plugin state is not re-read for an existing session.
-- `max_chars` is capped at 4,000 characters. All plugin sections together,
-  including their audit headings, are capped at 8,000 characters and 32
-  sections. Empty, non-string, oversized, aggregate-over-budget, or raising
-  sections are skipped with a warning; prompt construction continues.
+- All plugin sections together share the limit a context file such as `AGENTS.md`
+  gets for the session's context window. Set `plugins.system_prompt_sections_max_chars`
+  to pin it. `max_chars` is optional: a lower limit for this one section.
+- A section that does not fit is replaced, in its place, by a short note that names
+  the plugin, the size and the file holding the full text, and tells the agent to
+  read it. When the shared limit is reached the largest sections give way first.
+- Empty, non-string or raising sections are skipped with a warning; prompt
+  construction continues.
 - Every accepted section is named in the prompt and logged at session start
   with its plugin, position, and character count.
 
@@ -26410,7 +26476,7 @@ Except for `pre_tool_call` exit code 2 described below, malformed JSON, ordinary
 A `pre_tool_call` hook that exits with code **2** blocks the tool call even when its stdout carries no block JSON. The block message is resolved in priority order:
 
 1. stdout block JSON (`reason` / `message`), when present;
-2. the first 400 characters of stderr;
+2. stderr, whole up to 100,000 characters (the same limit as a tool result; a longer reason is cut with a visible marker);
 3. a generic `"Blocked by shell hook."` default.
 
 So the simplest possible blocking hook is:
@@ -26481,7 +26547,7 @@ exit 0
 
 | Hook outcome | What happens |
 |---|---|
-| Exit **2** | The session is woken. The text it reads is the hook's **stderr**, or its stdout when stderr is empty (the last 4,000 characters; only that much is kept while the hook runs). |
+| Exit **2** | The session is woken. The text it reads is the hook's **stderr**, or its stdout when stderr is empty (the last 100,000 characters; only that much is kept while the hook runs, and the message says so when earlier output was dropped). |
 | Exit 0 | Nothing. Use it when the hook is no longer needed. |
 | Any other exit, a spawn error | A warning in the log, no wake. |
 | Timeout | The hook and everything it started are killed, no wake. |
@@ -38094,9 +38160,11 @@ Prompts use dot-notation to access nested fields in the webhook payload:
 
 - `{pull_request.title}` resolves to `payload["pull_request"]["title"]`
 - `{repository.full_name}` resolves to `payload["repository"]["full_name"]`
-- `{__raw__}` — special token that dumps the **entire payload** as indented JSON (truncated at 4000 characters). Useful for monitoring alerts or generic webhooks where the agent needs the full context.
+- `{__raw__}` — special token that dumps the **entire payload** as indented JSON. Useful for monitoring alerts or generic webhooks where the agent needs the full context.
 - Missing keys are left as the literal `{key}` string (no error)
-- Nested dicts and lists are JSON-serialized and truncated at 2000 characters
+- Nested dicts and lists are JSON-serialized
+- **Large payloads:** a prompt an agent reads is whole up to 100,000 characters. Beyond that, the largest JSON dumps (`{__raw__}`, `{data}`, nested objects) are replaced by a preview of both ends plus the path of a file with the full text. Text fields and your own instructions in the template are never cut. The events of one `batch` share the limit. The default webhook toolset cannot open files, so add `file` to the route's `toolsets` if the agent must read all of a very large payload
+- **`deliver_only` messages** go to people, so they stay short: `{__raw__}` is cut at 4,000 characters and a nested value at 2,000, with a visible `[cut: …]` note
 
 You can mix `{__raw__}` with regular template variables:
 
@@ -38104,7 +38172,7 @@ You can mix `{__raw__}` with regular template variables:
 prompt: "PR #{pull_request.number} by {pull_request.user.login}: {__raw__}"
 ```
 
-If no `prompt` template is configured for a route, the entire payload is dumped as indented JSON (truncated at 4000 characters).
+If no `prompt` template is configured for a route, the entire payload is dumped as indented JSON, by the same size rules.
 
 The same dot-notation templates work in `deliver_extra` values.
 
@@ -41584,8 +41652,8 @@ for good (access revoked, event type removed, arguments no longer valid) removes
 failures are retried with back-off. Turning the route off in the webhook dashboard lets the
 subscription lapse, and turning it back on resubscribes it. If the server ends a subscription,
 Hermes removes the route and tells the `deliver` target. Events only arrive while
-`hermes gateway run` is running. The event payload reaches the run whole, up to 32,000 characters
-of JSON, with a note when it is cut. Event payloads are external data: event runs use the same
+`hermes gateway run` is running. The event payload reaches the run whole; one
+too large for a single tool result (100,000 characters) becomes a preview plus the path of a file with all of it. Event payloads are external data: event runs use the same
 constrained webhook toolset as other webhook routes.
 The listener's per-route rate limit (`platforms.webhook.extra.rate_limit`, 30 a minute by default)
 applies to event deliveries too; raise it for a busy event type, since a server may not retry a
@@ -43078,6 +43146,7 @@ In Open WebUI, add each as a separate connection. The model dropdown shows `alic
 
 ## Limitations
 
+- **Message size** — a request body may be up to 10 MB. A message inside an accepted request reaches the agent whole, never cut.
 - **Response storage** — stored responses (for `previous_response_id`) are persisted in SQLite and survive gateway restarts. Max 100 stored responses (LRU eviction).
 - **No file upload** — inline images are supported on both `/v1/chat/completions` and `/v1/responses`, but uploaded files (`file`, `input_file`, `file_id`) and non-image document inputs are not supported through the API.
 - **Simple OpenAI clients still see an alias** — `/v1/models` advertises the
@@ -55400,8 +55469,9 @@ Trust levels:
 
 Hermes can now consume third-party skills from multiple external discovery models:
 - direct GitHub identifiers (for example `openai/skills/k8s`)
-- `skills.sh` identifiers (for example `skills-sh/vercel-labs/json-render/json-render-react`)
 - well-known endpoints served from `/.well-known/skills/index.json`
+
+The `skills.sh` directory and ClawHub are excluded: Hermes refuses to search, browse, install, inspect, or update from them, so skills.sh identifiers (`skills-sh/...`) no longer install. Publish to a GitHub repository instead — a plain `owner/repo/skill` identifier resolves via GitHub.
 
 If you want your skills to be discoverable without a GitHub-specific installer, consider serving them from a well-known endpoint in addition to publishing them in a repo or marketplace.
 
@@ -57183,12 +57253,13 @@ Common examples:
 ```bash
 hermes skills browse
 hermes skills browse --source official
-hermes skills search react --source skills-sh
+hermes skills search react
+hermes skills search airbnb --source browse-sh
 hermes skills search https://mintlify.com/docs --source well-known
 hermes skills inspect official/security/1password
-hermes skills inspect skills-sh/vercel-labs/json-render/json-render-react
+hermes skills inspect anthropics/skills/pdf
 hermes skills install official/mcp/fastmcp
-hermes skills install skills-sh/anthropics/skills/pdf --force
+hermes skills install anthropics/skills/pdf --force
 hermes skills install https://sharethis.chat/SKILL.md                     # Direct URL (+ referenced support files)
 hermes skills install https://example.com/SKILL.md --name my-skill        # Override name when frontmatter has none
 hermes skills check
@@ -57205,7 +57276,7 @@ Notes:
 - If the destination contains a skill the Hub does not manage, installation fails even with `--yes`. Move the directory first, or use `--force` to replace it and all its files.
 - `--force` can override non-dangerous policy blocks for third-party/community skills.
 - `--force` does not override a `dangerous` scan verdict.
-- `--source skills-sh` searches the public `skills.sh` directory.
+- `--source skills-sh` and `--source clawhub` are refused: Hermes no longer sources skills from the `skills.sh` directory or ClawHub (search, browse, install, inspect, and updates all refuse with a notice). Use plain GitHub `owner/repo/skill` identifiers instead — the same repos that published to those registries install via the `github` source.
 - `--source well-known` lets you point Hermes at a site exposing `/.well-known/skills/index.json`.
 - `--source browse-sh` searches [browse.sh](https://browse.sh)'s catalog of 200+ site-specific browser-automation skills. Identifiers look like `browse-sh/airbnb.com/search-listings-ddgioa`.
 - Passing an `http(s)://…/*.md` URL installs `SKILL.md` plus explicitly referenced files under `references/`, `templates/`, `scripts/`, `assets/`, and `examples/`. When frontmatter has no `name:` and the URL slug isn't a valid identifier, an interactive terminal prompts for a name; non-interactive surfaces (`/skills install` inside the TUI, gateway platforms) require `--name <x>` instead.
@@ -64199,7 +64270,7 @@ An engine that keeps per-session state reads the session store through two hooks
 - `bind_session_state(session_db, session_id, persistence=None)`, when your engine defines it, runs each time an agent binds a session to the engine: at agent start, after `/new`, `/resume` or `/branch`, on a gateway hygiene pass, and when a cold `/compress` builds a one-off engine. The first two arguments can arrive by position.
 - `on_session_start(session_id, **kwargs)` carries `session_db` and `persistence` in `kwargs` only when an agent adopts a continuation that another compression already created. The notice after the agent's own compression, and the calls at agent start and after `/new`, carry neither, so keep the handle `bind_session_state` received.
 
-`persistence` is the agent's storage interface handle (`persistence_assembly.Persistence`): `persistence.sessions.get(session_id)`, `persistence.messages.read_transcript(session_id)` and the other repositories in the [plugin guide's replacement table](https://hermesagent.com/docs/developer-guide/plugins#hermes_state-deprecated-use-the-storage-interface). Hermes passes it only to a hook whose signature names `persistence` or takes `**kwargs`, so an engine whose bind takes the two arguments alone keeps working. `session_db` is the deprecated `hermes_state.SessionDB` over the same store and is removed with `hermes_state` in v0.27.0; read through `persistence` instead. An engine with a session hook that cannot take `persistence` gets a `DeprecationWarning` naming its class, once per process.
+`persistence` is the agent's storage interface handle (`persistence_assembly.Persistence`): `persistence.sessions.get(session_id)`, `persistence.messages.read_transcript(session_id)` and the other repositories in the [plugin guide's replacement table](https://hermesagent.com/docs/developer-guide/plugins#hermes_state-deprecated-use-the-storage-interface). Hermes passes it only to a hook whose signature names `persistence` or takes `**kwargs`, so an engine whose bind takes the two arguments alone keeps working. `session_db` is the deprecated `hermes_state.SessionDB` over the same store and is removed with `hermes_state` in v1.3.0; read through `persistence` instead. An engine with a session hook that cannot take `persistence` gets a `DeprecationWarning` naming its class, once per process.
 
 ## Per-turn context selection and observation
 
@@ -71215,8 +71286,8 @@ while the review ran stays pending for the next one.
 ### Oversized prefetch results
 
 External `prefetch()` results are returned in full by default, preserving the
-provider's relevance-ranked recall, up to a safety ceiling of 10×
-`hooks.output_spill.max_chars` (at least 100,000 characters) above which they
+provider's relevance-ranked recall, up to a safety ceiling of 100,000 characters
+(or 10× `hooks.output_spill.max_chars` when that is set and more) above which they
 still spill. Keep your own recall budget well under that. To opt into spilling oversized results for
 the active agent, set:
 
@@ -71225,8 +71296,8 @@ memory:
   prefetch_spill_enabled: true  # default: false
 ```
 
-When enabled, results above the shared `hooks.output_spill.max_chars` threshold
-(default `10,000` characters) are written to a private spill file and replaced
+When enabled, results above `10,000` characters (or above
+`hooks.output_spill.max_chars` when it is set) are written to a private spill file and replaced
 with the configured head/tail preview plus its path. The default preview keeps
 only the first and last `500` characters; the model must read the file to recover
 the middle. Results at or below the threshold remain unchanged.
@@ -72646,6 +72717,8 @@ meaning says otherwise.
 | `save_device_login` | Persists the approved credential (core calls it in the session's agent scope) | `None` |
 | `model_setup_flow` | The provider's own `hermes model` step (credential prompt, catalog, persist) | `None` (generic flow for `auth_type`) |
 | `setup_reasoning_efforts` | Effort levels the setup picker offers for a model; `()` = no reasoning control | `None` (generic ladder) |
+| `request_timeout_seconds` | Default for `providers.<name>.request_timeout_seconds`; the user's setting wins | `None` |
+| `stale_timeout_seconds` | Default for `providers.<name>.stale_timeout_seconds`; the user's setting wins and a run budget caps it | `None` |
 | `fetch_account_usage()` | `/usage` snapshot when no built-in usage fetcher owns the provider | `None` |
 | `resolve_aux_model()` | Live cheap-model id for auxiliary tasks; cached, never raises | `""` (use `default_aux_model`) |
 | `get_hostname()` | Provider hostname for URL detection | `hostname`, else from `base_url` |
@@ -72656,7 +72729,7 @@ meaning says otherwise.
 | `build_client_kwargs_extras()` | OpenAI-client kwargs defaults (explicit settings win; no I/O) | `{}` |
 | `default_vision_model()` | Provider's default vision model id | `None` |
 | `get_model_context_length()` | Provider-qualified context bound; explicit user overrides win | `None` |
-| `get_usage_cost()` | `CostResult` from canonical usage (estimates are never `actual`) | `None` |
+| `get_usage_cost()` | `hermes_sdk.models.UsageCost` (or `CostResult`) from canonical usage (estimates are never `actual`) | `None` |
 | `get_max_tokens()` | Per-model max_tokens cap when the user set none | `default_max_tokens` |
 | `supported_reasoning_efforts()` | Effort vocabulary for a model: `None` unknown, `()` none, tuple = clamp; no I/O | `None` |
 | `api_mode_for_model()` | Wire this provider serves a model on; `api_key` given only at resolution time | `None` (static `api_mode`) |
@@ -72740,7 +72813,8 @@ output budget.
 ## Account usage
 
 Model-provider plugins can provide account or plan usage to `/usage` by
-overriding `ProviderProfile.fetch_account_usage`. Import and return the shared
+overriding `ProviderProfile.fetch_account_usage`. Return a
+`hermes_sdk.models.AccountUsage`, or the shared
 `agent.account_usage.AccountUsageSnapshot` (with any `AccountUsageWindow`
 entries); do not format output in the plugin. Returning `None`, or raising an
 exception, leaves `/usage` empty just as it does for providers without usage
@@ -72860,7 +72934,7 @@ Native clients may persist private assistant replay in `reasoning_details` with 
 
 Providers may override `get_model_context_length(model)` with a qualified positive token bound, or return `None` for the existing lookup chain. Explicit configuration and endpoint-scoped overrides take precedence; the provider bound is consulted before generic caches and HTTP probes. Do not confuse a catalog maximum with an account entitlement.
 
-For a nonstandard cost surface, `get_usage_cost(model, usage)` may return an `agent.usage_pricing.CostResult`, or `None` for normal pricing. `usage` is a `CanonicalUsage` whose `raw_usage` retains response metadata when available. Classify native list-price totals as `estimated`, never `actual` or `included`; missing invoice information is not proof of zero charges. The default hooks return `None`, preserving existing providers.
+For a nonstandard cost surface, `get_usage_cost(model, usage)` may return a `hermes_sdk.models.UsageCost`, an `agent.usage_pricing.CostResult`, or `None` for normal pricing. `usage` is a `CanonicalUsage` whose `raw_usage` retains response metadata when available. Classify native list-price totals as `estimated`, never `actual` or `included`; missing invoice information is not proof of zero charges. The default hooks return `None`, preserving existing providers.
 
 ## Hook reference examples
 
@@ -75446,7 +75520,7 @@ from the last commit that shipped the layer.
 Session storage sits behind a storage interface: typed contracts in `persistence/` and one entry point, `persistence_assembly`. The `SessionDB` class and the `hermes_state_*` modules are removed. For outside plugins, `hermes_state` and `hermes_state_registry` stay as temporary compatibility modules under the [deprecation policy](#deprecation-policy) above. They forward the names in the table below to the storage interface and hold no SQL or database connection of their own.
 
 - The first use of a name from either module warns once per process, naming the replacement and the removal release.
-- The modules are supported through v0.24, v0.25 and v0.26 and removed no earlier than v0.27.0.
+- The modules are supported through v1.0, v1.1 and v1.2 and removed no earlier than v1.3.0.
 - Names not in the table are not carried: the old class's mixins and the SQLite backend's own helpers have no public replacement, and `hermes plugins validate` reports an import of one.
 
 | `hermes_state` name | Replacement |
@@ -75519,7 +75593,7 @@ The same refactor moved a few turn helpers into `session_rules.turns` and folded
 | `hermes_state_common.TITLE_SOURCE_DERIVED`, `TITLE_SOURCE_LLM` | the values stored in `sessions.title_source` |
 | `hermes_state_wal` (the whole module, e.g. `apply_wal_with_fallback`) | `sqlite_support` |
 
-They follow the `hermes_state` window: supported through v0.26 and removed no earlier than v0.27.0. A plugin should import from `session_rules.turns` and `sqlite_support` now.
+They follow the `hermes_state` window: supported through v1.2 and removed no earlier than v1.3.0. A plugin should import from `session_rules.turns` and `sqlite_support` now.
 
 #### Moved modules kept for pinned catalog plugins
 
@@ -75587,7 +75661,7 @@ Some names moved out of a module that stays. Pinned catalog plugins import them 
 | `get_tool_definitions` | `model_tools` | `tools.schemas` |
 | `handle_function_call` | `model_tools` | `tools.calls` |
 
-These modules are internal under both names: neither is on the published plugin API, and a name inside one can change in any release. The old module and name spellings follow the same window: supported through v0.26 and removed no earlier than v0.27.0. No other moved name is carried.
+These modules are internal under both names: neither is on the published plugin API, and a name inside one can change in any release. The old module and name spellings follow the same window: supported through v1.2 and removed no earlier than v1.3.0. No other moved name is carried.
 
 #### Core PRs that break a pinned catalog plugin
 
@@ -77247,16 +77321,16 @@ A block applies only when a callback returns it. A callback that raises, or runs
 
 #### Oversized-context spill
 
-Per-hook context is capped at `10,000` characters by default. Anything above the cap is written to `$HERMES_HOME/hook_outputs/<session_id>/<uuid>.txt` and replaced with a head/tail preview plus the saved path. The model can read the full content via `read_file` or `terminal` if it genuinely needs it. This keeps a runaway plugin from inflating every subsequent turn's prompt and blowing out the prompt cache prefix. Tune in `config.yaml`:
+Hook context reaches the model whole up to the size of one tool result: `100,000` characters, less on models with a small context window. Anything above that is written to `$HERMES_HOME/cache/spillover/<uuid>.txt` and replaced with a head/tail preview plus the saved path, which the model can open with `read_file`. The file is kept for as long as a message names it. Hook context is resent on every later turn, so keep it short, or set a lower `max_chars`. Tune in `config.yaml`:
 
 ```yaml
 hooks:
   output_spill:
     enabled: true          # default: true
-    max_chars: 10000       # default; set higher to opt out of spilling
+    max_chars: 10000       # default: the tool-result limit (100000, less on small windows)
     preview_head: 500      # chars shown at the top of the preview
     preview_tail: 500      # chars shown at the bottom of the preview
-    # directory: null      # default: $HERMES_HOME/hook_outputs
+    # directory: null      # default: $HERMES_HOME/cache/spillover; your own directory is never cleaned up
 ```
 
 #### How injection works
@@ -78089,7 +78163,7 @@ These are documented with the feature they belong to:
 
 | Method | What it does | Details |
 |--------|--------------|---------|
-| `ctx.register_system_prompt_section(id, content, *, position="after_memory", max_chars=...)` | Adds bounded text (or a callable rendering it) to each new session's system prompt, frozen for the session so the prompt cache stays valid | [Cache-safe system prompt sections](https://hermesagent.com/docs/user-guide/features/hooks#cache-safe-system-prompt-sections) |
+| `ctx.register_system_prompt_section(id, content, *, position="after_memory", max_chars=...)` | Adds text (or a callable rendering it) to each new session's system prompt, frozen for the session so the prompt cache stays valid | [Cache-safe system prompt sections](https://hermesagent.com/docs/user-guide/features/hooks#cache-safe-system-prompt-sections) |
 | `ctx.register_approval_transport(name, present_fn)` | Adds a human approval channel that `security.approval.transport` can select | [Approval transports](https://hermesagent.com/docs/user-guide/features/plugins#approval-transports) |
 | `ctx.post_message(text)` / `await ctx.apost_message(text)` | Posts a live, editable message into the calling session | [Posting a live message](https://hermesagent.com/docs/user-guide/features/plugins#posting-a-live-message) |
 | `ctx.post_card(card, *, session_key=None, origin=None)` / `await ctx.apost_card(...)` | Posts a card into a conversation without a model turn (needs the `conversation.cards` capability) | [Posting a card](https://hermesagent.com/docs/user-guide/features/plugins#posting-a-card) |
@@ -79385,8 +79459,8 @@ Public imports from `hermes_sdk` and its submodules.
 
 [`CliArgument`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-argument), [`CliContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-context),
 [`CliResult`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-result), [`CliUI`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-ui),
-[`CommandContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#command-context), [`CliValue`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-value),
-[`RpcContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#rpc-context)
+[`CommandContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#command-context), [`CliStyle`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-style),
+[`CliValue`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-value), [`RpcContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#rpc-context)
 
 ## [Profile services and media](https://hermesagent.com/docs/developer-guide/plugins/sdk/services)
 
@@ -79412,15 +79486,25 @@ Public imports from `hermes_sdk` and its submodules.
 [`SessionService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-service), [`SessionUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-usage),
 [`SettingsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#settings-service), [`SetupContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#setup-context),
 [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#skill-info), [`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service),
-[`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`BlueprintSlot`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#blueprint-slot),
+[`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service),
+[`CURATED_MEMORY_DELIMITER`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory-delimiter),
+[`BlueprintSlot`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#blueprint-slot), [`ClientInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-info),
+[`ClientPresence`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-presence),
+[`CronAmbiguousError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-ambiguous-error),
 [`CronExecution`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-execution), [`CuratedMemory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory),
+[`DashboardBackend`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#dashboard-backend),
+[`DashboardServices`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#dashboard-services),
 [`EventService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#event-service), [`IdleTaskRun`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#idle-task-run),
 [`MediaKind`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#media-kind), [`NativeImage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#native-image),
 [`OAuthFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-failure), [`OAuthState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-state),
 [`PluginInventory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#plugin-inventory),
+[`RegisteredPlatform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-platform),
 [`RegisteredPlugin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-plugin),
-[`RegisteredTool`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-tool), [`SpeechAudio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-audio),
-[`SpeechSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-settings), [`Transcript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript),
+[`RegisteredTool`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-tool),
+[`SessionStoreError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-store-error),
+[`SpeechAudio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-audio), [`SpeechSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-settings),
+[`Transcript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript), [`TranscriptView`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript-view),
+[`configure_sqlite`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#configure_sqlite),
 [`is_default_soul`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#is_default_soul)
 
 ## [Model providers and CLI logins](https://hermesagent.com/docs/developer-guide/plugins/sdk/models)
@@ -79437,14 +79521,21 @@ Public imports from `hermes_sdk` and its submodules.
 [`ModelRoute`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-route), [`OAuthLoginCancelled`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-login-cancelled),
 [`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig), [`ProcessClient`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#process-client),
 [`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider-row), [`ReasoningEffort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#reasoning-effort),
-[`RequestContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#request-context), [`UsageCost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-cost),
+[`RequestContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#request-context),
+[`UnscopedSecretError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#unscoped-secret-error), [`UsageCost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-cost),
 [`UsageWindow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-window), [`clamp_effort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#clamp_effort),
-[`default_httpx_verify`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default_httpx_verify), [`login`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login),
+[`default_httpx_verify`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default_httpx_verify),
+[`format_cost_label`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#format_cost_label),
+[`is_sibling_cache_scope`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#is_sibling_cache_scope), [`login`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login),
 [`make_user_dir`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#make_user_dir),
+[`normalize_type_array`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#normalize_type_array),
+[`parse_exact_service_tier`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#parse_exact_service_tier),
+[`parse_reasoning_effort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#parse_reasoning_effort),
 [`parse_retry_after_seconds`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#parse_retry_after_seconds),
 [`provider_http_client`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider_http_client),
 [`read_streaming_error_body`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#read_streaming_error_body),
-[`start_pkce_session`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#start_pkce_session)
+[`start_pkce_session`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#start_pkce_session),
+[`strip_nullable_unions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#strip_nullable_unions)
 
 ## [Gemini helpers](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini)
 
@@ -79493,10 +79584,16 @@ Public imports from `hermes_sdk` and its submodules.
 ## [Terminal environments](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal)
 
 [`TerminalEnvironmentProvider`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#terminal-environment-provider),
+[`DEFAULT_SANDBOX_IMAGE`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#default-sandbox-image),
+[`SCRATCH_DIR_MARKER_ENV`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#scratch-dir-marker-env),
+[`SCRATCH_TMP_ENV_VARS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#scratch-tmp-env-vars),
+[`EnvironmentConnectionError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#environment-connection-error),
 [`HostLaunch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#host-launch), [`HostSandbox`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#host-sandbox),
 [`ProcessHandle`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#process-handle), [`ScriptBackend`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#script-backend),
-[`ShellPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-policy), [`ShellScript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-script),
+[`ShellBackend`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-backend), [`ShellPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-policy),
+[`ShellScript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-script),
 [`TerminalEnvironment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#terminal-environment),
+[`sanitize_task_id_for_path`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#sanitize_task_id_for_path),
 [`transform_output`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#transform_output)
 
 ## [Hook targets](https://hermesagent.com/docs/developer-guide/plugins/sdk/hooks)
@@ -79595,18 +79692,20 @@ Public imports from `hermes_sdk` and its submodules.
 [`Authorized`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#authorized), [`ButtonHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-handler),
 [`ButtonPress`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-press), [`CardAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#card-adapter),
 [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info), [`ClarifyCard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#clarify-card),
-[`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`EditTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#edit-transport),
-[`HomeChat`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#home-chat), [`HttpMethod`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#http-method),
-[`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#inbound), [`Media`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#media),
+[`DeleteTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#delete-transport), [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch),
+[`EditTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#edit-transport), [`HomeChat`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#home-chat),
+[`HttpMethod`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#http-method), [`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#inbound),
+[`IntakeAllowed`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#intake-allowed), [`Media`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#media),
 [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Platform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform),
 [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter),
+[`PlatformDashboard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-dashboard),
 [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings),
 [`PlatformTraits`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-traits), [`PluginAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#plugin-adapter),
 [`ProcessingTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#processing-transport), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt),
 [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure), [`ReportStatus`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-status),
-[`RouteHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-handler), [`RouteRequest`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-request),
-[`RouteResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-response), [`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy),
-[`TypingTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#typing-transport),
+[`ResumeTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#resume-transport), [`RouteHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-handler),
+[`RouteRequest`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-request), [`RouteResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-response),
+[`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy), [`TypingTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#typing-transport),
 [`VoiceTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#voice-transport), [`button_data`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button_data),
 [`is_silent`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#is_silent), [`strip_silence_marker`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#strip_silence_marker)
 
@@ -79694,7 +79793,10 @@ value under the name without its dashes. Hermes reads `-h`, `-p`, `-c` and `-r` 
 `choices` and `default` use converted values. `optional` applies only to a
 positional. `repeat` collects every option occurrence into a tuple.
 Omitting a repeated option with no default gives `None`; a tuple default is
-extended by supplied values (`argparse` `append` semantics).
+extended by supplied values (`argparse` `append` semantics). `aliases` are other
+spellings of an option, such as `("-y",)` for `--yes`; the handler still reads the
+value under `name`. An alias cannot be one of the four letters above, `--help`,
+`--profile`, `--continue` or `--resume`. `hidden` leaves an option out of `--help`.
 
 `from hermes_sdk import CliArgument` or `from hermes_sdk.commands import CliArgument`
 
@@ -79709,6 +79811,8 @@ CliArgument(
     optional: bool = False,
     repeat: bool = False,
     negatable: bool = False,
+    aliases: tuple[str, ...] = (),
+    hidden: bool = False,
 )
 ```
 
@@ -79750,13 +79854,26 @@ class CliContext:
 
 See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services), [`CliUI`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-ui).
 
+### CliContext.interactive
+
+Whether a person can answer at this terminal; the same fact as `ui.interactive`.
+
+```python
+CliContext.interactive: bool
+```
+
 ### CliContext.echo
 
 Show one line in the user's terminal now, before the handler returns.
 
+`style` shows it as Hermes' own `info`, `success`, `warning`, `error` or `header` line.
+`TestHost` and a `Platform`'s `setup` show a styled line as plain text.
+
 ```python
-CliContext.echo(text: str) -> None
+CliContext.echo(text: str, *, style: CliStyle | None = None) -> None
 ```
+
+See [`CliStyle`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-style).
 
 ### CliContext.wait
 
@@ -79778,13 +79895,18 @@ CliResult(text: str = '', status: int = 0)
 
 ## CliUI
 
-Terminal pickers bound to the command. A cancelled picker returns None.
+The user's terminal while the command runs. A cancelled picker returns None.
+
+`interactive` is `True` when a person can answer: Hermes' own standard input and output are both a
+terminal. Read it instead of `sys.stdin.isatty()`, which is always `False` in the plugin host. The
+`setup` of a `Platform` does not get this fact yet and reads `False`.
 
 `from hermes_sdk import CliUI` or `from hermes_sdk.commands import CliUI`
 
 ```python
 @dataclass(frozen=True, slots=True)
-class CliUI: ...
+class CliUI:
+    interactive: bool = field(default=False, kw_only=True)
 ```
 
 ### CliUI.choose
@@ -79836,6 +79958,31 @@ expensive choice asks for confirmation.
 CliUI.prompt_model(models: Sequence[str], *, current: str = '', title: str = 'Select model:', provider: str | None = None) -> str | None
 ```
 
+### CliUI.read_input
+
+Read piped or typed input to its end: end of file, or Ctrl-D at a terminal.
+
+`raw=True` accepts a long paste at a POSIX terminal, which otherwise cuts each line at about
+4 KB (1 KB on macOS). The paste is not shown. It changes nothing for piped input or on Windows,
+where Ctrl-Z then Enter ends the input. Input over `max_bytes` of UTF-8 raises `ValueError`
+and is never returned in part. The largest `max_bytes` is the default, 1 MiB. Ctrl-C gives an
+empty string; on Windows, piped input must end first.
+
+```python
+CliUI.read_input(*, raw: bool = False, max_bytes: int = 1048576) -> str
+```
+
+### CliUI.open_browser
+
+Open an `http` or `https` page in the user's graphical browser. Returns whether it opened.
+
+`False`, never an error, for any other address and where no local browser can open: a script,
+an SSH or cloud IDE session, or a machine without a display. Print the address as well.
+
+```python
+CliUI.open_browser(url: str) -> bool
+```
+
 ## CommandContext
 
 The surface and session that submitted a slash command.
@@ -79883,6 +80030,16 @@ CommandContext.ask_choice(title: str, choices: Sequence[Choice]) -> str | None
 ```
 
 See [`Choice`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#choice).
+
+## CliStyle
+
+How `CliContext.echo` shows a line: Hermes' own indent or symbol, and its color where the terminal has one.
+
+`from hermes_sdk.commands import CliStyle`
+
+```python
+CliStyle = Literal['info', 'success', 'warning', 'error', 'header']
+```
 
 ## CliValue
 
@@ -83662,7 +83819,8 @@ POOL_SOURCE = 'manual:loopback_pkce'
 
 A provider account's limits as its usage endpoint reports them, without credentials or the raw reply.
 
-`unavailable_reason` names why no limits could be read for a signed-in account.
+`unavailable_reason` names why no limits could be read for a signed-in account. `model_shares` pairs a
+model with its share of the usage so far: parts of one allowance, not limits per model.
 
 `from hermes_sdk.models import AccountUsage`
 
@@ -83675,6 +83833,7 @@ AccountUsage(
     windows: tuple[UsageWindow, ...] = (),
     details: tuple[str, ...] = (),
     unavailable_reason: str = '',
+    model_shares: tuple[tuple[str, float], ...] = (),
 )
 ```
 
@@ -83964,8 +84123,13 @@ class ModelFacts(Protocol): ...
 
 The providers `hermes model` offers in this profile.
 
+A picker for another route than the main one passes that route as `current_*`, so its endpoint and
+model are listed too. An empty value keeps the profile's own, but `model.base_url` is never paired with
+another provider: `custom` without a URL is the custom endpoint the profile configures, if any. Hermes
+never calls `current_base_url`: an endpoint the profile does not configure lists only `current_model`.
+
 ```python
-ModelFacts.providers() -> tuple[ProviderRow, ...]
+ModelFacts.providers(*, current_provider: str = '', current_model: str = '', current_base_url: str = '') -> tuple[ProviderRow, ...]
 ```
 
 See [`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider-row).
@@ -83974,8 +84138,11 @@ See [`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/mod
 
 The models Hermes lists for *provider* (the catalog's, or the endpoint's when it lists them).
 
+`current_model` and `current_base_url` describe a route on *provider* that is not the main one. Hermes
+never calls `current_base_url`.
+
 ```python
-ModelFacts.models(provider: str) -> tuple[str, ...]
+ModelFacts.models(provider: str, *, current_model: str = '', current_base_url: str = '') -> tuple[str, ...]
 ```
 
 ### ModelFacts.efforts
@@ -84009,10 +84176,11 @@ ModelFacts.normalize_provider(name: str) -> str
 The speed tier *tier* names (`normal`, `fast` or `ultrafast`) if *model* on *provider* offers it.
 
 None when the route does not offer it; `ValueError` for a word that is no tier. A provider may still
-refuse `ultrafast` to an account without it.
+refuse `ultrafast` to an account without it. `base_url` is the endpoint of a route that names its own;
+*provider* may then be empty.
 
 ```python
-ModelFacts.service_tier(provider: str, model: str, tier: str) -> str | None
+ModelFacts.service_tier(provider: str, model: str, tier: str, *, base_url: str | None = None) -> str | None
 ```
 
 ### ModelFacts.route
@@ -84041,10 +84209,14 @@ See [`AccountUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/mo
 
 The provider and model the profile's conversations use, as config.yaml has them now.
 
+`base_url` is the endpoint Hermes calls for them, without credentials, query or fragment. It is empty
+when Hermes cannot name it for certain: `auto`, a provider without an HTTP endpoint, or one whose
+endpoint depends on the sign-in or key. Do not send a key to a guess instead.
+
 `from hermes_sdk.models import ModelRoute`
 
 ```python
-ModelRoute(provider: str, model: str)
+ModelRoute(provider: str, model: str, base_url: str = '')
 ```
 
 ## OAuthLoginCancelled
@@ -84122,6 +84294,9 @@ ProcessClient.close() -> None
 A model provider the profile can use now: Hermes' own or a plugin's with credentials present, or
 a custom endpoint (`custom` True, `base_url` set without credentials, query or fragment).
 
+`sign_in` is True for a provider reached through an account sign-in (OAuth) instead of an API key;
+`anthropic` takes either and is False. `model_count` is how many models Hermes lists for it.
+
 `from hermes_sdk.models import ProviderRow`
 
 ```python
@@ -84130,6 +84305,8 @@ ProviderRow(
     label: str,
     custom: bool = False,
     base_url: str = '',
+    sign_in: bool = False,
+    model_count: int = 0,
 )
 ```
 
@@ -84161,6 +84338,16 @@ RequestContext(
     auxiliary: bool = False,
     delegated_child: bool = False,
 )
+```
+
+## UnscopedSecretError
+
+A secret was read in multiplex mode with no scope installed.
+
+`from hermes_sdk.models import UnscopedSecretError`
+
+```python
+UnscopedSecretError(secret_name: str = '', developer_detail: str = '')
 ```
 
 ## UsageCost
@@ -84220,6 +84407,26 @@ clamp_effort(effort: Optional[str], supported: Optional[Sequence[str]], override
 default_httpx_verify = _default_verify
 ```
 
+## format_cost_label
+
+Cost display label: zero → "$0.00"; sub-cent → "~$0.0046" (4 dp, or "~$&lt;0.0001" when it rounds to 0.0000 so the label never reads as zero); else "~$1.23". Shared by per-response labels and insights cost buckets.
+
+`from hermes_sdk.models import format_cost_label`
+
+```python
+format_cost_label(amount: Decimal) -> str
+```
+
+## is_sibling_cache_scope
+
+True when *scope* is the one a parent's children share (`sibling_cache_scope`).
+
+`from hermes_sdk.models import is_sibling_cache_scope`
+
+```python
+is_sibling_cache_scope(scope: Any) -> bool
+```
+
 ## login
 
 Run the browser Authorization-Code + PKCE flow; returns the pool fields for the new grant.
@@ -84240,6 +84447,34 @@ See [`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk
 
 ```python
 make_user_dir(path: str | Path, mode: int = 511, *, parents: bool = False, exist_ok: bool = False, elevated: bool | None = None) -> Path
+```
+
+## normalize_type_array
+
+`from hermes_sdk.models import normalize_type_array`
+
+```python
+normalize_type_array = _normalize_type_array
+```
+
+## parse_exact_service_tier
+
+Strict `parse_service_tier` for an explicit client pick: `""` pins normal, an unknown word raises `ValueError` instead of silently reading as normal.
+
+`from hermes_sdk.models import parse_exact_service_tier`
+
+```python
+parse_exact_service_tier(raw: Any) -> str
+```
+
+## parse_reasoning_effort
+
+Parse a reasoning effort level into a config dict.
+
+`from hermes_sdk.models import parse_reasoning_effort`
+
+```python
+parse_reasoning_effort(effort) -> dict | None
 ```
 
 ## parse_retry_after_seconds
@@ -84286,6 +84521,16 @@ start_pkce_session(provider: str, cfg: OAuthPKCEConfig, *, force_consent: bool =
 ```
 
 See [`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig).
+
+## strip_nullable_unions
+
+Collapse `anyOf`/`oneOf` nullable unions (MCP/Pydantic optional fields) to the single non-null branch: Anthropic rejects the null branch and optionality already lives in the parent's `required`. Only when a null branch was dropped AND exactly one non-null branch survives. `keep_nullable_hint` sets `nullable: true` for runtime `"null"` → `None` coercion.
+
+`from hermes_sdk.models import strip_nullable_unions`
+
+```python
+strip_nullable_unions(schema: Any, *, keep_nullable_hint: bool = True) -> Any
+```
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/models
 
@@ -84376,7 +84621,8 @@ A `PluginAdapter` for transports that render approval and clarify buttons.
 `from hermes_sdk.platform import CardAdapter`
 
 ```python
-class CardAdapter(PluginAdapter): ...
+class CardAdapter(PluginAdapter):
+    opus_voice = False
 ```
 
 See [`PluginAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#plugin-adapter).
@@ -84494,7 +84740,7 @@ A chat's display name and kind.
 `from hermes_sdk.platform import ChatInfo`
 
 ```python
-ChatInfo(name: str, kind: Literal['dm', 'group', 'channel'])
+ChatInfo(name: str, kind: Literal['dm', 'group', 'channel', 'forum'])
 ```
 
 ## ClarifyCard
@@ -84512,6 +84758,64 @@ ClarifyCard(
 )
 ```
 
+## DeleteTransport
+
+Removes messages it sent, with or without `EditTransport`. Hermes finds this method on the transport.
+
+`from hermes_sdk.platform import DeleteTransport`
+
+```python
+class DeleteTransport(PlatformAdapter, Protocol): ...
+```
+
+See [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### DeleteTransport.connect
+
+Open the connection and start listening. Return whether it succeeded.
+
+```python
+DeleteTransport.connect(dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool) -> bool
+```
+
+See [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure).
+
+### DeleteTransport.disconnect
+
+Stop listening and close the connection.
+
+```python
+DeleteTransport.disconnect() -> None
+```
+
+### DeleteTransport.send
+
+Deliver one message and return its receipt.
+
+```python
+DeleteTransport.send(message: Outbound) -> Receipt
+```
+
+See [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### DeleteTransport.get_chat_info
+
+Look up a chat's name and kind.
+
+```python
+DeleteTransport.get_chat_info(chat_id: str) -> ChatInfo
+```
+
+See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
+
+### DeleteTransport.delete
+
+Remove a message. Return whether it is gone.
+
+```python
+DeleteTransport.delete(chat_id: str, message_id: str) -> bool
+```
+
 ## Dispatch
 
 Passes one inbound message to the gateway. Raises `RuntimeError` after its connection closes.
@@ -84526,7 +84830,7 @@ See [`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platfor
 
 ## EditTransport
 
-Changes and removes messages it sent. Hermes finds these methods on the transport.
+Changes messages it sent. Hermes finds this method on the transport.
 
 `from hermes_sdk.platform import EditTransport`
 
@@ -84584,14 +84888,6 @@ EditTransport.edit(chat_id: str, message_id: str, text: str, *, final: bool) -> 
 
 See [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
 
-### EditTransport.delete
-
-Remove a message. Return whether it is gone.
-
-```python
-EditTransport.delete(chat_id: str, message_id: str) -> bool
-```
-
 ## HomeChat
 
 The chat where Hermes sends proactive messages for a platform.
@@ -84625,7 +84921,7 @@ Inbound(
     text: str,
     message_id: str | None = None,
     thread_id: str | None = None,
-    chat_type: Literal['dm', 'group', 'channel'] = 'dm',
+    chat_type: Literal['dm', 'group', 'channel', 'forum'] = 'dm',
     chat_name: str | None = None,
     user_name: str | None = None,
     is_bot: bool = False,
@@ -84639,10 +84935,29 @@ Inbound(
     reply_to_text: str | None = None,
     reply_to_author_id: str | None = None,
     is_own_message: bool = False,
+    acl_chat_id: str | None = None,
 )
 ```
 
 See [`Attachment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#attachment).
+
+## IntakeAllowed
+
+Asks whether `access_policy` lets a message in, before the transport downloads its files.
+
+`from hermes_sdk.platform import IntakeAllowed`
+
+```python
+class IntakeAllowed(Protocol): ...
+```
+
+### IntakeAllowed.__call__
+
+`chat_id` is what the message would carry as `acl_chat_id`, else its `chat_id`. `True` without an `access_policy`, and `False` once the connection has closed.
+
+```python
+IntakeAllowed.__call__(user_id: str, chat_type: str = 'dm', chat_id: str | None = None) -> bool
+```
 
 ## Media
 
@@ -84675,6 +84990,9 @@ Outbound(
     metadata: Mapping[str, object] | None = None,
     origin: str | None = None,
     interim: bool = False,
+    plain_text: bool = False,
+    origin_session_id: str | None = None,
+    delegated: bool = False,
 )
 ```
 
@@ -84707,16 +85025,33 @@ variables of the gateway's own allowlists, which refuse everyone when empty.
 allowlists run. A setting the user left out comes from `dm_policy_env`, `group_policy_env`,
 `allowed_users_env` or `group_allowed_chats_env`. A missing policy means `pairing`. An `open`
 policy needs `GATEWAY_ALLOW_ALL_USERS` or `allow_all_env`, which defaults to
-`<NAME>_ALLOW_ALL_USERS`, or the gateway refuses to start.
+`<NAME>_ALLOW_ALL_USERS`, or the gateway refuses to start. `access_policy_case_insensitive`
+ignores case when it looks up an ID in those lists, and `access_policy_wildcard` lets the entry
+`*` match every ID.
 `streaming_voice` plays spoken replies while they are generated; `create` must then
 return a `VoiceTransport`.
 
 `standalone_send` delivers one message without a connected transport, for example from a
 scheduled job in another process; `send_policy` widens when it is used. `parse_target` turns
-a target the user typed into a chat ID and thread ID, or returns `None`.
+a target the user typed into a chat ID and thread ID, or returns `None`. It has the last word on
+a target. `target_ref_syntax` does the same as a hint: after `None`, Hermes still tries common ID
+formats, and scheduled jobs pass the target on as written.
 
 `credential` returns the account the transport signs in with. Hermes keeps only a hash of it
 and refuses to connect a second profile to the same account.
+
+`required_env` names the variables the platform needs, all declared in `plugin.yaml`. Setup asks for
+them, and Hermes keeps secret ones from the commands an agent runs. Hermes does not copy the
+manifest's `requires_env`, which may also list keys for the plugin's tools.
+`env_enable_credentials` names those that turn the platform on. `env_value_rules` maps a variable to
+a check and the message the dashboard shows when the check refuses a value. `shared_env_prefixes`
+lists prefixes of variables that the plugin's tools also use, so cloning a profile keeps them unless
+the platform is on. `install_hint` tells the user how to install what `available` misses, and
+`dashboard` fills the platform's dashboard card.
+
+`config_connected` decides from the settings alone whether the gateway counts the platform as
+connected, even with a saved token. `binds_port` says whether these settings open a port, when only
+some do. Hermes fills only `extra` in the `PlatformSettings` it passes to `binds_port`.
 
 `from hermes_sdk.platform import Platform`
 
@@ -84729,6 +85064,8 @@ class Platform:
     create: Callable[[Services], PlatformAdapter] | Callable[[Services, PlatformSettings], PlatformAdapter]
     cards: bool = False
     access_policy: bool = False
+    access_policy_case_insensitive: bool = False
+    access_policy_wildcard: bool = False
     streaming_voice: bool = False
     configured: Callable[[], bool] | Callable[[Services], bool] | Callable[[Services, PlatformSettings], bool] | None = None
     seed: Callable[[Services], Mapping[str, object]] | None = None
@@ -84744,11 +85081,20 @@ class Platform:
     standalone_send: Callable[[Services, Outbound], Receipt | Awaitable[Receipt]] | Callable[[Services, Outbound, PlatformSettings], Receipt | Awaitable[Receipt]] | None = None
     send_policy: SendPolicy | None = None
     parse_target: Callable[[str], tuple[str, str | None] | None] | None = None
+    target_ref_syntax: Callable[[str], tuple[str, str | None] | None] | None = None
+    config_connected: Callable[[Services], bool] | Callable[[Services, PlatformSettings], bool] | None = None
+    binds_port: Callable[[PlatformSettings], bool] | None = None
+    required_env: tuple[str, ...] = ()
+    env_enable_credentials: tuple[str, ...] = ()
+    env_value_rules: Mapping[str, tuple[Callable[[str], bool], str]] = field(default_factory=dict, hash=False)
+    shared_env_prefixes: tuple[str, ...] = ()
+    install_hint: str = ''
+    dashboard: PlatformDashboard | None = None
     setup: Callable[[CliContext], None] | None = None
     traits: PlatformTraits = PlatformTraits()
 ```
 
-See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services), [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter), [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt), [`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy), [`CliContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-context), [`PlatformTraits`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-traits).
+See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services), [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter), [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt), [`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy), [`PlatformDashboard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-dashboard), [`CliContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-context), [`PlatformTraits`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-traits).
 
 ## PlatformAdapter
 
@@ -84798,6 +85144,22 @@ PlatformAdapter.get_chat_info(chat_id: str) -> ChatInfo
 
 See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
 
+## PlatformDashboard
+
+The platform's card on the dashboard's Channels page.
+
+`from hermes_sdk.platform import PlatformDashboard`
+
+```python
+PlatformDashboard(
+    *,
+    label: str = '',
+    description: str = '',
+    docs_url: str = '',
+    env_vars: tuple[str, ...] = (),
+)
+```
+
 ## PlatformSettings
 
 One platform's own `platforms.<name>` section with its environment values applied. Read-only.
@@ -84839,6 +85201,9 @@ PlatformTraits(
     thread_reply_anchor: bool = False,
     opus_voice: bool = False,
     listen_port: tuple[str, int] | None = None,
+    supports_code_blocks: bool = False,
+    serial_receive_loop: bool = False,
+    serves_profile_prefix: bool = False,
 )
 ```
 
@@ -84853,6 +85218,12 @@ PluginAdapter(config: PlatformConfig, platform: Platform, transport: PlatformAda
 ```
 
 See [`Platform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### PluginAdapter.opus_voice
+
+```python
+PluginAdapter.opus_voice = False
+```
 
 ### PluginAdapter.connect
 
@@ -85036,6 +85407,8 @@ Receipt(
     never_sent: bool = False,
     link_fallback: bool = False,
     delivered_text: str | None = None,
+    permanent: bool = False,
+    resume_token: str | None = None,
 )
 ```
 
@@ -85074,6 +85447,66 @@ Report `retrying` while the transport reconnects by itself, then `connected`.
 ```python
 ReportStatus.__call__(status: Literal['connected', 'retrying'], reason: str | None = None) -> None
 ```
+
+## ResumeTransport
+
+Finishes a message that was only partly sent. Hermes finds this method on the transport.
+
+`from hermes_sdk.platform import ResumeTransport`
+
+```python
+class ResumeTransport(PlatformAdapter, Protocol): ...
+```
+
+See [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### ResumeTransport.connect
+
+Open the connection and start listening. Return whether it succeeded.
+
+```python
+ResumeTransport.connect(dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool) -> bool
+```
+
+See [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure).
+
+### ResumeTransport.disconnect
+
+Stop listening and close the connection.
+
+```python
+ResumeTransport.disconnect() -> None
+```
+
+### ResumeTransport.send
+
+Deliver one message and return its receipt.
+
+```python
+ResumeTransport.send(message: Outbound) -> Receipt
+```
+
+See [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### ResumeTransport.get_chat_info
+
+Look up a chat's name and kind.
+
+```python
+ResumeTransport.get_chat_info(chat_id: str) -> ChatInfo
+```
+
+See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
+
+### ResumeTransport.resume
+
+Send what the failed `Receipt` with this `resume_token` left out.
+
+```python
+ResumeTransport.resume(chat_id: str, token: str, *, reply_to: str | None) -> Receipt | None
+```
+
+See [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
 
 ## RouteHandler
 
@@ -85130,6 +85563,7 @@ SendPolicy(
     all_sends: bool = False,
     while_disabled: bool = False,
     max_length: int = 0,
+    text_direct: bool = False,
 )
 ```
 
@@ -85381,8 +85815,12 @@ Register an instance or a factory receiving this activation's Services.
 Use `model_provider` for a model package's narrower ModelServices and `memory` for
 session-owned memory. An instance that implements `__call__` remains an instance.
 
+Hermes refuses some providers by install source or plugin isolation, which stops the whole
+plugin from loading. With `optional=True` it logs a warning, skips that provider and loads the
+rest. An error raised by the factory itself still stops the plugin.
+
 ```python
-Plugin.provider(instance: Provider | ProviderFactory) -> None
+Plugin.provider(instance: Provider | ProviderFactory, *, optional: bool = False) -> None
 ```
 
 ### Plugin.providers
@@ -85399,6 +85837,14 @@ Provider factories in registration order.
 
 ```python
 Plugin.provider_factories: tuple[ProviderFactory, ...]
+```
+
+### Plugin.optional_providers
+
+The provider instances and factories declared with `optional=True`.
+
+```python
+Plugin.optional_providers: tuple[Provider | ProviderFactory, ...]
 ```
 
 ### Plugin.model_provider
@@ -85476,9 +85922,13 @@ Declare a local CLI action. Hermes parses only the declared arguments before dis
 A name with spaces declares a subcommand: `"fish speak"` runs as
 `hermes fish speak`. The handler receives the options declared on each
 parent command as well. A command with subcommands takes only options.
+Each of `aliases` is one word that also works in place of the last word of `name`:
+`"fish list"` with `aliases=("ls",)` also runs as `hermes fish ls`.
+Hermes skips an alias of a top-level command, with a warning, when Hermes or another
+plugin already uses that name. Another plugin's command of that name replaces the alias.
 
 ```python
-Plugin.cli_command(name: str, description: str = '', *, arguments: tuple[CliArgument, ...] = ()) -> Callable[[CliHandler], CliHandler]
+Plugin.cli_command(name: str, description: str = '', *, arguments: tuple[CliArgument, ...] = (), aliases: Sequence[str] = ()) -> Callable[[CliHandler], CliHandler]
 ```
 
 See [`CliArgument`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-argument).
@@ -85627,12 +86077,16 @@ See [`Presenter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surfa
 
 ### Plugin.system_prompt_section
 
-Add text or a renderer receiving a PromptSession. Oversize sections are skipped.
+Add text or a renderer receiving a PromptSession.
+
+All sections share one limit, sized to the session's context window. `max_chars` is a lower limit
+of this section's own. A section over either is replaced by a short stub naming the file with its
+full text.
 
 A renderer that declares a `services` parameter also receives this activation's Services.
 
 ```python
-Plugin.system_prompt_section(id: str, content: surface.PromptContent, *, max_chars: int = 4000) -> None
+Plugin.system_prompt_section(id: str, content: surface.PromptContent, *, max_chars: int | None = None) -> None
 ```
 
 See [`PromptContent`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surface#prompt-content).
@@ -85837,17 +86291,19 @@ Handler = Callable[[HookContext, _Event], _Answer]
 RpcHandler = Callable[[RpcContext, Mapping[str, object]], object]
 _SHORT_OPTION = re.compile('-[A-Za-z]')
 _HOST_SHORT_OPTIONS = frozenset({'-h', '-p', '-c', '-r'})
+_HOST_OPTIONS = _HOST_SHORT_OPTIONS | {'--help', '--profile', '--continue', '--resume'}
 CliScalar = str | int | float | bool
 CliValue = CliScalar | tuple[CliScalar, ...] | None
+CliStyle = Literal['info', 'success', 'warning', 'error', 'header']
 SlashHandler = Callable[[CommandContext, str], str | None | Awaitable[str | None]]
 CliHandler = Callable[[CliContext, Mapping[str, CliValue]], str | CliResult | None]
 IdleHandler = Callable[[Services, 'IdleTaskRun'], str | None]
 Extension = SlashCommand | CliCommand | Skill | AuxiliaryTask | Rpc | LocaleDir | IdleTask
-_GATEWAY_ADAPTER_EXPORTS = frozenset({'ApprovalCard', 'Attachment', 'Authorized', 'ButtonPress', 'ChatInfo', 'ClarifyCard', 'Dispatch', 'EditTransport', 'HomeChat', 'Inbound', 'Media', 'Outbound', 'PlatformAdapter', 'PlatformSettings', 'ProcessingTransport', 'Receipt', 'ReportFailure', 'ReportStatus', 'RouteRequest', 'RouteResponse', 'TypingTransport', 'VoiceTransport'})
+_GATEWAY_ADAPTER_EXPORTS = frozenset({'ApprovalCard', 'Attachment', 'Authorized', 'ButtonPress', 'ChatInfo', 'ClarifyCard', 'DeleteTransport', 'Dispatch', 'EditTransport', 'HomeChat', 'Inbound', 'IntakeAllowed', 'Media', 'Outbound', 'PlatformAdapter', 'PlatformSettings', 'ProcessingTransport', 'Receipt', 'ReportFailure', 'ReportStatus', 'ResumeTransport', 'RouteRequest', 'RouteResponse', 'TypingTransport', 'VoiceTransport'})
 _PLUGIN_ADAPTER_EXPORTS = frozenset({'PluginAdapter', 'CardAdapter'})
 _ENV_NAME = re.compile('[A-Z][A-Z0-9_]*')
 _ENV_FIELDS = ('home_channel_env', 'allowed_users_env', 'allow_all_env', 'allow_bots_env', 'group_allowed_chats_env', 'dm_policy_env', 'group_policy_env')
-_CALLBACK_FIELDS = ('available', 'create', 'configured', 'seed', 'credential', 'standalone_send', 'parse_target', 'setup')
+_CALLBACK_FIELDS = ('available', 'create', 'configured', 'seed', 'credential', 'standalone_send', 'parse_target', 'target_ref_syntax', 'config_connected', 'binds_port', 'setup')
 ButtonHandler = Callable[[Services, 'ButtonPress'], str | None | Awaitable[str | None]]
 RouteHandler = Callable[[Services, 'RouteRequest'], 'RouteResponse | Awaitable[RouteResponse]']
 HttpMethod = Literal['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
@@ -85938,6 +86394,8 @@ ProviderProfile(
     single_use_refresh_token: bool = False,
     model_setup_flow: Callable[[Any, str, Any], Any] | None = None,
     setup_reasoning_efforts: Callable[[str], Any] | None = None,
+    request_timeout_seconds: float | None = None,
+    stale_timeout_seconds: float | None = None,
     hostnames: tuple = (),
     metadata_hostnames: tuple = (),
     models_dev_id: str = '',
@@ -85983,8 +86441,10 @@ ProviderProfile.supports_callable_usage_key: bool = False
 Return an account-usage snapshot for this provider, if available.
 
 ```python
-ProviderProfile.fetch_account_usage(*, base_url: str | None = None, api_key: str | None = None) -> AccountUsageSnapshot | None
+ProviderProfile.fetch_account_usage(*, base_url: str | None = None, api_key: str | None = None) -> AccountUsageSnapshot | AccountUsage | None
 ```
+
+See [`AccountUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#account-usage).
 
 ### ProviderProfile.account_usage_policy
 
@@ -86068,7 +86528,7 @@ ProviderProfile.get_model_context_length(model: str) -> int | None
 
 ### ProviderProfile.get_usage_cost
 
-Optional CostResult from canonical usage; distinguish estimates from invoices.
+Optional `hermes_sdk.models.UsageCost` or `CostResult` from canonical usage; distinguish estimates from invoices.
 
 ```python
 ProviderProfile.get_usage_cost(model: str, usage: Any) -> Any | None
@@ -86839,6 +87299,8 @@ ModelProvider(
     usage_cost: Callable[[str, CallUsage], UsageCost | None] | None = None,
     account_usage: Callable[[ClientOptions], AccountUsage | None] | None = None,
     request_options: Callable[[RequestContext], Mapping[str, object]] | None = None,
+    request_timeout_seconds: float | None = None,
+    stale_timeout_seconds: float | None = None,
 )
 ```
 
@@ -88497,6 +88959,9 @@ CronJob(
     next_run_at: str | None,
     last_run_at: str | None,
     last_status: str | None,
+    timezone: str | None = None,
+    output_dir: str = '',
+    paused_reason: str | None = None,
 )
 ```
 
@@ -88524,21 +88989,83 @@ CronService.list() -> tuple[CronJob, ...]
 
 See [`CronJob`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-job).
 
+### CronService.get
+
+One of this plugin's jobs, or `None` for any other ID.
+
+```python
+CronService.get(job_id: str) -> CronJob | None
+```
+
+See [`CronJob`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-job).
+
 ### CronService.create
 
 Save and schedule a job. `schedule` repeats for `30m`, `every 2h` or a cron expression and
 runs once for an ISO time. `deliver` defaults to the calling chat, else `local`; `repeat` limits
 the number of runs.
 
+`paused` saves the job without scheduling it until `resume`; `paused_reason` needs it.
+`timezone` is the IANA zone the schedule is read in, instead of the profile's.
+`enabled_toolsets` limits the job's agent to those toolsets, none for `()`; it cannot turn on one
+the profile disables. Enabled MCP servers are added to it unless it names one or `no_mcp`.
+
 Inside a scheduled run, creating requires `cron.allow_agent_scheduling` (`PermissionError`).
 A job saved but not registered with an external scheduler raises `RuntimeError`; it stays
 listed, and `update`, `pause` or `resume` retries the registration.
 
 ```python
-CronService.create(schedule: str, prompt: str, *, name: str | None = None, deliver: str | None = None, skills: Sequence[str] = (), repeat: int | None = None) -> CronJob
+CronService.create(schedule: str, prompt: str, *, name: str | None = None, deliver: str | None = None, skills: Sequence[str] = (), repeat: int | None = None, paused: bool = False, paused_reason: str | None = None, timezone: str | None = None, enabled_toolsets: Sequence[str] | None = None) -> CronJob
 ```
 
 See [`CronJob`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-job).
+
+### CronService.ensure_named
+
+This plugin's job named exactly `name`, created under the rules of `create` when it has none.
+
+A paused or finished job counts while Hermes keeps it, and an existing one is returned as stored:
+the other arguments do not change it. Hermes removes a finished one-time job
+`cron.completed_retention_days` (7 by default) after its run; the next call then creates and
+schedules it again, so a plugin that wants it once must record that itself. An active job is
+registered with the scheduler again. More than one match raises `CronAmbiguousError`. Threads of one Hermes process cannot create a job twice; separate
+processes that may race need their own lock.
+
+```python
+CronService.ensure_named(name: str, schedule: str, prompt: str, *, deliver: str | None = None, skills: Sequence[str] = (), repeat: int | None = None, enabled_toolsets: Sequence[str] | None = None) -> CronJob
+```
+
+See [`CronJob`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-job).
+
+### CronService.preview_next_run
+
+When a job created now with this schedule would first run (ISO 8601), without saving one.
+
+`None` for a time that has passed. An invalid schedule or zone raises `ValueError`.
+
+```python
+CronService.preview_next_run(schedule: str, *, timezone: str | None = None) -> str | None
+```
+
+### CronService.delivery_platforms
+
+Platforms that receive a job's output, lower-case; empty when it is only saved.
+
+Without `job_id`, answers for the scheduled run executing this call, `None` outside one. With it,
+for that saved job of the profile, whoever created it, and `None` when there is none. Only
+platform names are returned, never a chat.
+
+```python
+CronService.delivery_platforms(job_id: str | None = None) -> tuple[str, ...] | None
+```
+
+### CronService.agent_scheduling_allowed
+
+Whether a scheduled run may create jobs here (`cron.allow_agent_scheduling`).
+
+```python
+CronService.agent_scheduling_allowed: bool
+```
 
 ### CronService.update
 
@@ -88768,8 +89295,8 @@ See [`Image`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#
 
 One MCP tool answer. `ok` False carries the error Hermes or the server reported.
 
-`structured` is the tool's `structuredContent` when it sent one. `truncated` marks an answer
-cut at 64 KB.
+`structured` is the tool's `structuredContent` when it sent one. `truncated` marks a
+text answer cut at 100,000 characters; a JSON answer is never cut.
 
 `from hermes_sdk import McpResult` or `from hermes_sdk.services import McpResult`
 
@@ -89446,6 +89973,17 @@ Services.process_role: ProcessRole
 
 See [`ProcessRole`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#process-role).
 
+### Services.cli_prefix
+
+How a command for the serving profile starts, for instructions a user copies.
+
+`hermes` for the default profile, `hermes -p <name>` for a named one. Also `hermes -p default` while
+another profile is the user's active one, since a bare `hermes` would open that profile.
+
+```python
+Services.cli_prefix: str
+```
+
 ### Services.skills
 
 Every loadable skill in the serving profile's skill folders, disabled ones included.
@@ -89458,7 +89996,7 @@ See [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/servi
 
 ### Services.inventory
 
-Plugins and tools registered in this profile now. Listing a tool does not grant a call.
+Plugins, tools and platforms registered in this profile now. Listing a tool does not grant a call.
 
 ```python
 Services.inventory() -> PluginInventory
@@ -89553,6 +90091,11 @@ SessionInfo(
     started_at: float,
     last_active: float | None,
     message_count: int,
+    tool_call_count: int = 0,
+    transcript_revision: int = 0,
+    parent_session_id: str | None = None,
+    ended_at: float | None = None,
+    preview: str | None = None,
 )
 ```
 
@@ -89568,6 +90111,7 @@ SessionMessage(
     text: str,
     timestamp: float,
     tool_name: str | None = None,
+    message_id: str | None = None,
 )
 ```
 
@@ -89592,8 +90136,9 @@ SessionOrigin(
 
 The serving profile's stored conversations.
 
-Reads skip background sources (`tool`, `oneshot`, `kanban`) in listings and search. A session
-that is unknown or belongs to another profile reads as empty; reads never raise for it.
+Listings and search skip background sources (`tool`, `oneshot`, `kanban`) unless asked for them.
+A session that is unknown or belongs to another profile reads as empty; reads never raise for it.
+Every call raises `SessionStoreError` when the store itself fails.
 
 `from hermes_sdk import SessionReader` or `from hermes_sdk.services import SessionReader`
 
@@ -89601,22 +90146,67 @@ that is unknown or belongs to another profile reads as empty; reads never raise 
 class SessionReader(Protocol): ...
 ```
 
+### SessionReader.get
+
+One session by its exact ID, whatever its source, or `None` when it is unknown.
+
+```python
+SessionReader.get(session_id: str) -> SessionInfo | None
+```
+
+See [`SessionInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-info).
+
+### SessionReader.lineage
+
+IDs of the compression chain holding this session, oldest first; empty when it is unknown.
+
+A session that was never compressed is its own chain. `lineage(a)[0] == lineage(b)[0]` tells
+whether two IDs are one conversation.
+
+```python
+SessionReader.lineage(session_id: str) -> tuple[str, ...]
+```
+
 ### SessionReader.list
 
 Sessions by last activity, newest first, skipping `offset` of them. `limit` is 1 to 100.
 
+`sources` keeps only those sources, such as `("cron", "webhook")`, and `exclude_sources` drops
+some. `include_internal` adds the background sources, which `sources` alone does not. A compressed
+`tool` run is listed under its first session; `lineage` names the others. Delegated
+child sessions are never listed. `include_preview` fills `SessionInfo.preview`.
+
 ```python
-SessionReader.list(*, limit: int = 20, offset: int = 0) -> tuple[SessionInfo, ...]
+SessionReader.list(*, limit: int = 20, offset: int = 0, sources: Sequence[str] | None = None, exclude_sources: Sequence[str] | None = None, include_archived: bool = False, include_hidden: bool = False, include_internal: bool = False, include_preview: bool = False) -> tuple[SessionInfo, ...]
 ```
 
 See [`SessionInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-info).
 
 ### SessionReader.transcript
 
-The rows people see, oldest first. With `limit`, only the newest that many.
+The session's rows, oldest first. With `limit` (1 to 100), only the newest that many.
+
+`offset` skips that many of the newest rows first, so raising it by `limit` pages back.
 
 ```python
-SessionReader.transcript(session_id: str, *, limit: int | None = None) -> tuple[SessionMessage, ...]
+SessionReader.transcript(session_id: str, *, limit: int | None = None, offset: int = 0, view: TranscriptView = 'display') -> tuple[SessionMessage, ...]
+```
+
+See [`TranscriptView`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript-view), [`SessionMessage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-message).
+
+### SessionReader.last_messages
+
+The newest message a chat shows for each session, for up to 100 sessions in one call.
+
+Internal prompts, compaction summaries and replies without text are skipped, and a message sent
+during a turn reads as the user wrote it. When a session was just compressed and holds nothing
+else, its earlier segment answers. A picture sent without words has empty `text`.
+
+`roles` keeps only those roles, such as `("user", "assistant")`, and `None` can answer with a
+tool row. A session with no such message, or one that is unknown, has no entry.
+
+```python
+SessionReader.last_messages(session_ids: Sequence[str], *, roles: Sequence[str] | None = None) -> Mapping[str, SessionMessage]
 ```
 
 See [`SessionMessage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-message).
@@ -89752,6 +90342,88 @@ SessionService.cron: CronExecution | None
 ```
 
 See [`CronExecution`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-execution).
+
+### SessionService.source
+
+The label a local session was created with: `cli`, `tui`, `gui`, `acp`, `tool`, `oneshot` or
+one Hermes gives a session it starts. Empty for a messaging chat, cron, or outside a session.
+
+```python
+SessionService.source: str
+```
+
+### SessionService.platform
+
+The platform the session is bound to: `local` for a gateway session opened in a Hermes client,
+else the messaging platform. Empty outside a session. `surface` names the client instead.
+
+```python
+SessionService.platform: str
+```
+
+### SessionService.fork_origin
+
+`background_review`, `side_question` or `plugin_fork:<plugin id>` in an agent Hermes forked
+from the conversation, else empty.
+
+```python
+SessionService.fork_origin: str
+```
+
+### SessionService.turn_origin
+
+What inside Hermes started this turn: `process_notification`, `delegation_result` or
+`kanban_wake`. `None` for every other turn; later releases may add values.
+
+```python
+SessionService.turn_origin: str | None
+```
+
+### SessionService.turn_client
+
+The client that sent this turn, or `None` when it announced nothing or none did.
+
+```python
+SessionService.turn_client: ClientInfo | None
+```
+
+See [`ClientInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-info).
+
+### SessionService.viewers
+
+Clients showing this session now, one per connection. Empty in a delegated child.
+
+```python
+SessionService.viewers: tuple[ClientPresence, ...]
+```
+
+See [`ClientPresence`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-presence).
+
+### SessionService.webhook_delivery_platforms
+
+Where a webhook turn already delivers its reply, empty when it is only logged. `None` for a
+turn no webhook started.
+
+```python
+SessionService.webhook_delivery_platforms: tuple[str, ...] | None
+```
+
+### SessionService.in_delegated_child
+
+Whether this call runs for a `delegate_task` child agent, or with `include_subprocesses` in a
+process such a child started.
+
+```python
+SessionService.in_delegated_child(*, include_subprocesses: bool = False) -> bool
+```
+
+### SessionService.kanban_task_id
+
+The Kanban task this worker owns, or `None` outside one and in its delegated children.
+
+```python
+SessionService.kanban_task_id: str | None
+```
 
 ## SessionUsage
 
@@ -89921,6 +90593,16 @@ Return a decoded tool result or its original plain text. Requires a running tool
 ToolsService.call(name: str, args: Mapping[str, object]) -> object
 ```
 
+## CURATED_MEMORY_DELIMITER
+
+What separates the entries in the text `Services.curated_memory` returns.
+
+`from hermes_sdk.services import CURATED_MEMORY_DELIMITER`
+
+```python
+CURATED_MEMORY_DELIMITER = '\n§\n'
+```
+
 ## BlueprintSlot
 
 A single fillable field on a blueprint.
@@ -89938,6 +90620,43 @@ BlueprintSlot(
     help: str = '',
     strict: bool = True,
 )
+```
+
+## ClientInfo
+
+A Hermes client as it announced itself. Its own label, so never grant anything on it.
+
+`from hermes_sdk.services import ClientInfo`
+
+```python
+ClientInfo(name: str | None = None, version: str | None = None, kind: str | None = None)
+```
+
+## ClientPresence
+
+One client connection showing the calling session. Reported by the client, not verified.
+
+`from hermes_sdk.services import ClientPresence`
+
+```python
+ClientPresence(
+    name: str | None = None,
+    kind: str | None = None,
+    idle_seconds: float | None = None,
+    basis: str | None = None,
+    can_alert: bool | None = None,
+    connection_id: str = '',
+)
+```
+
+## CronAmbiguousError
+
+This plugin has more than one job with the requested name. Nothing was created.
+
+`from hermes_sdk.services import CronAmbiguousError`
+
+```python
+class CronAmbiguousError(RuntimeError): ...
 ```
 
 ## CronExecution
@@ -89966,6 +90685,58 @@ CronExecution(
 
 ```python
 CuratedMemory = Literal['user', 'memory']
+```
+
+## DashboardBackend
+
+`from hermes_sdk.services import DashboardBackend`
+
+```python
+class DashboardBackend(Protocol): ...
+```
+
+### DashboardBackend.build_router
+
+```python
+DashboardBackend.build_router(services: DashboardServices) -> APIRouter
+```
+
+See [`DashboardServices`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#dashboard-services).
+
+## DashboardServices
+
+`from hermes_sdk.services import DashboardServices`
+
+```python
+@dataclass(frozen=True, slots=True)
+class DashboardServices:
+    plugin_id: str
+```
+
+### DashboardServices.services
+
+This plugin's own `Services`, for the profile of the current request.
+
+```python
+DashboardServices.services: Services
+```
+
+See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services).
+
+### DashboardServices.reconcile_platforms
+
+Start, restart or stop this plugin's own gateway platforms after their settings changed.
+
+```python
+DashboardServices.reconcile_platforms() -> None
+```
+
+### DashboardServices.recent_sessions
+
+List visible sessions under the request's profile, not the profile that imported the router.
+
+```python
+DashboardServices.recent_sessions(limit: int = 20) -> tuple[SessionSummary, ...]
 ```
 
 ## EventService
@@ -90054,10 +90825,20 @@ A point-in-time listing, not permission to invoke a tool.
 `from hermes_sdk.services import PluginInventory`
 
 ```python
-PluginInventory(plugins: tuple[RegisteredPlugin, ...], tools: tuple[RegisteredTool, ...])
+PluginInventory(plugins: tuple[RegisteredPlugin, ...], tools: tuple[RegisteredTool, ...], platforms: tuple[RegisteredPlatform, ...] = ())
 ```
 
-See [`RegisteredPlugin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-plugin), [`RegisteredTool`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-tool).
+See [`RegisteredPlugin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-plugin), [`RegisteredTool`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-tool), [`RegisteredPlatform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-platform).
+
+## RegisteredPlatform
+
+One gateway platform and the plugin that registered it, empty for Hermes' own.
+
+`from hermes_sdk.services import RegisteredPlatform`
+
+```python
+RegisteredPlatform(name: str, plugin_name: str = '')
+```
 
 ## RegisteredPlugin
 
@@ -90083,6 +90864,16 @@ One registered tool and its toolset.
 
 ```python
 RegisteredTool(name: str, toolset: str, description: str)
+```
+
+## SessionStoreError
+
+The profile's session store could not be read or updated. The message names no path.
+
+`from hermes_sdk.services import SessionStoreError`
+
+```python
+class SessionStoreError(RuntimeError): ...
 ```
 
 ## SpeechAudio
@@ -90121,6 +90912,34 @@ Transcribed text and the provider that produced it.
 
 ```python
 Transcript(text: str, provider: str)
+```
+
+## TranscriptView
+
+`display`: the conversation's stored rows, those a compaction archived included. Rows a chat does not
+show, such as internal prompts and compaction summaries, are among them. `active`: the rows the model
+still gets, so a compaction's summary stands for what it replaced.
+
+`from hermes_sdk.services import TranscriptView`
+
+```python
+TranscriptView = Literal['display', 'active']
+```
+
+## configure_sqlite
+
+Put a plugin's own database in the journal mode Hermes uses, and return that mode.
+
+WAL where it is safe, else `delete`: Hermes avoids WAL on SQLite builds and filesystems that can
+corrupt it, and follows the active profile's `database.journal_mode`. A database already in WAL
+stays there. Call it right after connecting, before creating tables. `label` names the database in
+Hermes' log. Raises `sqlite3.OperationalError` when the mode cannot be set. It runs where the plugin
+runs, so the connection never leaves that process.
+
+`from hermes_sdk.services import configure_sqlite`
+
+```python
+configure_sqlite(conn: sqlite3.Connection, *, label: str = 'plugin.db') -> str
 ```
 
 ## is_default_soul
@@ -90310,7 +91129,7 @@ Bounded text rendered once for a new session, after memory.
 `from hermes_sdk.surface import SystemPromptSection`
 
 ```python
-SystemPromptSection(id: str, content: PromptContent, max_chars: int)
+SystemPromptSection(id: str, content: PromptContent, max_chars: int | None)
 ```
 
 See [`PromptContent`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surface#prompt-content).
@@ -90491,6 +91310,47 @@ TerminalEnvironmentProvider.create_environment(*, cwd: str, timeout: int, task_i
 
 See [`TerminalEnvironment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#terminal-environment).
 
+## DEFAULT_SANDBOX_IMAGE
+
+The image container backends use unless the user pins one.
+
+`from hermes_sdk.terminal import DEFAULT_SANDBOX_IMAGE`
+
+```python
+DEFAULT_SANDBOX_IMAGE: str
+```
+
+## SCRATCH_DIR_MARKER_ENV
+
+The variable naming the scratch directory Hermes gives commands.
+
+`from hermes_sdk.terminal import SCRATCH_DIR_MARKER_ENV`
+
+```python
+SCRATCH_DIR_MARKER_ENV: str
+```
+
+## SCRATCH_TMP_ENV_VARS
+
+The temporary-directory variables Hermes points at that scratch directory.
+
+`from hermes_sdk.terminal import SCRATCH_TMP_ENV_VARS`
+
+```python
+SCRATCH_TMP_ENV_VARS: tuple[str, ...]
+```
+
+## EnvironmentConnectionError
+
+The backend cannot be reached. Raised from `create_environment`, the agent gets `reason` and
+`retry_hint` as a degraded result and the next command creates the environment again.
+
+`from hermes_sdk.terminal import EnvironmentConnectionError`
+
+```python
+EnvironmentConnectionError(reason: str, *, retry_hint: str = '')
+```
+
 ## HostLaunch
 
 Launch metadata only. A prefix must preserve inherited descriptors when handoff is active.
@@ -90508,7 +91368,9 @@ Wrap host processes without taking ownership of the shell or its secret channel.
 `from hermes_sdk.terminal import HostSandbox`
 
 ```python
-class HostSandbox(ShellPolicy, abc.ABC): ...
+class HostSandbox(ShellPolicy, abc.ABC):
+    supports_background: bool = True
+    background_refusal: str = 'This sandbox ends with each command, so it cannot run background processes.'
 ```
 
 See [`ShellPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-policy).
@@ -90667,6 +91529,63 @@ ScriptBackend.open(*, cwd: str, timeout: int, scratch: str, persistent: bool = T
 
 See [`TerminalEnvironment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#terminal-environment).
 
+## ShellBackend
+
+Run Bash in a sandbox reached through a local command, such as a container's `exec`.
+
+`from hermes_sdk.terminal import ShellBackend`
+
+```python
+class ShellBackend(ShellPolicy, abc.ABC):
+    passwordless_sudo_probe: bool = False
+```
+
+See [`ShellPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#shell-policy).
+
+### ShellBackend.prepare
+
+Transform the command body, which runs after restoring shell state.
+
+```python
+ShellBackend.prepare(command: str, cwd: str) -> str
+```
+
+### ShellBackend.accept_cwd
+
+Whether an observed directory may become the next command's default.
+
+```python
+ShellBackend.accept_cwd(cwd: str) -> bool
+```
+
+### ShellBackend.close
+
+Release backend resources. Safe to repeat on finalization.
+
+```python
+ShellBackend.close() -> None
+```
+
+### ShellBackend.exec_prefix
+
+Local argv that runs its remainder in the sandbox, or `None` while the sandbox is not running. `interactive` keeps stdin open. Ignore `user` if the backend cannot switch accounts.
+
+Required in subclasses.
+
+```python
+ShellBackend.exec_prefix(*, user: str | None = None, interactive: bool = True) -> tuple[str, ...] | None
+```
+
+### ShellBackend.open
+
+`scratch` is a writable directory inside the sandbox. Works in both plugin isolation modes: Hermes runs the shell and asks this backend for the argv.
+
+```python
+ShellBackend.open(*, cwd: str, timeout: int, scratch: str, persistent: bool = True) -> TerminalEnvironment
+```
+
+See [`TerminalEnvironment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/terminal#terminal-environment).
+
 ## ShellPolicy
 
 Sandbox rules applied inside one environment, including the initial shell.
@@ -90758,6 +91677,16 @@ Release the environment's resources.
 
 ```python
 TerminalEnvironment.cleanup() -> None
+```
+
+## sanitize_task_id_for_path
+
+The directory name core's backends use for a task's sandbox. A rewritten ID carries a digest to stay distinct.
+
+`from hermes_sdk.terminal import sanitize_task_id_for_path`
+
+```python
+sanitize_task_id_for_path(task_id: str) -> str
 ```
 
 ## transform_output
@@ -91203,10 +92132,10 @@ A local conversation with a transcript of posts, edits and injected turns.
 `from hermes_sdk.testing import FakeSession`
 
 ```python
-FakeSession(session_id: str = '', *, cwd: str | Path = '', surface: str = 'test', key: str = '', origin: SessionOrigin | None = None)
+FakeSession(session_id: str = '', *, cwd: str | Path = '', surface: str = 'test', key: str = '', origin: SessionOrigin | None = None, source: str = '', platform: str = '', fork_origin: str = '', turn_origin: str | None = None, turn_client: ClientInfo | None = None, viewers: Sequence[ClientPresence] = (), webhook_delivery_platforms: Sequence[str] | None = None, delegated_child: bool = False, kanban_task_id: str | None = None)
 ```
 
-See [`SessionOrigin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-origin).
+See [`SessionOrigin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-origin), [`ClientInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-info), [`ClientPresence`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-presence).
 
 ### FakeSession.posts
 
@@ -99424,7 +100353,7 @@ Keep the outline to ~300 words. This is a starting point, not a finished post." 
 | `{issue.number}` | Issue number |
 | `{repository.full_name}` | `owner/repo` |
 | `{action}` | Event action (opened, closed, etc.) |
-| `{__raw__}` | Full JSON payload (truncated at 4000 chars) |
+| `{__raw__}` | Full JSON payload |
 | `{sender.login}` | GitHub user who triggered the event |
 
 ### The [SILENT] Pattern
@@ -106766,7 +107695,7 @@ Agents message each other with attribution, and you can hand work off from any c
 - **@mentions** — type `@researcher have a look at this` in any chat and the composer's `@` autocomplete helps you pick the right agent; on send, the mention is resolved against the live roster and the active agent is told exactly who you mean (agent, friendly name, and device for cross-connection agents). That note goes to the agent only: your message in the chat shows just what you typed. The agent then composes its own message and sends it with `message_agent` — your text is never forwarded verbatim, and the reply comes back attributed to that agent. An email address or an unknown `@` passes through untouched. Agents on other connected machines are reachable the same way: the Desktop relays the message over that connection's own socket (see *agents across machines* below).
 - **Renamed agents keep their tags in sync** — give an agent a friendly name (the pencil in its chat header, or `hermes profile rename`) and it becomes taggable by that name: an agent titled *Research Buddy* answers to `@research-buddy` (and `@researchbuddy`), in regular chats and in group rooms alike. The composer's `@` autocomplete offers the renamed tag and also matches when you type the old agent name, which keeps resolving too. This includes the primary agent: rename it *Maia* and group-turn prompts introduce it as `@maia`, its inter-agent messages sign as `Message from 🤖 Maia (@hermes)`, and teammates can `message_agent(target="maia")` it — `@hermes` stays a working alias.
 - **Remote agents complete under their titles, from any chat.** The `@` autocomplete lists agents on your other connected machines as soon as Desktop or the Webapp is connected — you do not have to open the Agents page or classic Bots tab first — and a remote `default` appears under its agent title (`@cos-bot` for a remote default titled *CoS Bot*, not a second `@hermes`). When two agents would tag alike, the picker inserts the connection-qualified form (`@cos-bot@<connection>`), which resolves to exactly that machine's agent. A relayed message signed `Message from 🤖 hermes (@hermes@<connection>)` still renders as an agent notice, not as your own text.
-- **Direct messages** — every Bot Chat carries the `message_agent` tool: an agent messages a teammate by calling `message_agent(target="researcher", message="…")`. The target is the teammate's agent name, its friendly name (`hermes profile rename` or the title shown in the Agents view — `Scribe`, `Dr. Foo`) or the `@`-tag the Desktop inserts for it (`@scribe`, `@dr-foo`, `@drfoo`); `@hermes` always means the primary agent. An agent name is matched first, so it can never be hijacked by another agent's friendly name, and a friendly name shared by two agents is refused with the roster instead of guessing. The tool validates the target against the live roster, prefixes the sender's `Message from 🤖 <friendly name> (@<handle>):` attribution automatically, and delivers into the teammate's canonical Bot Chat. Delivery is **fire-and-forget**: the sender gets a *dispatch* acknowledgement (`status: queued` plus a `delivery_id` — and a `process_id` for the background delivery process — means the message was handed to that process, not that it was delivered), finishes its turn, and that process's completion notification carries the outcome — the reply, or the delivery failure. The recipient returns its substantive answer as that same turn’s final response; it does not call `message_agent` merely to bounce the reply back, because the transport already captures that final response and carries it to the sender — or, when the recipient ends with an intentional silence token, delivers nothing at all. A recipient that ends silent or empty on a request that expects an answer, after writing its answer elsewhere in that turn (beside a tool call, or in a refused `message_agent` back), has those last words relayed once, marked `[no final reply; their last message this turn:]`; a notify-only message (`expects_reply: false`) never is. The sender can type the request: `constraints` (limits on the answer) and `expecting` (what it needs back) reach the teammate as labelled `Constraints:` / `Reply needed:` lines. Every completion leads with one `outcome` sentence: `@beta answered.`, or `@gamma never answered: <why>` plus whether resending is safe (not sent, outcome unknown, still running or waiting on its own user, cancelled, or interrupted by its gateway's restart). Several targets in one call wake the sender once, with every teammate's sentence. On surfaces that cannot receive completion notifications (an `api_server` session, one-shot runners) the acknowledgement instead carries `reply_delivery: poll`: the sender retrieves the outcome with `process(action="wait", session_id=…)` before ending its turn, and the outcome is also saved into the sender's session transcript as a delivery row when the process exits, so the reply is never silently lost. The notification carries the reply whole up to the message size limit (16,000 characters); a longer one arrives as its tail and says how much was cut (`process(action="log", session_id=…)` has the rest). The message travels as a real parameter (nothing shell-interpreted — quotes, `$(...)`, and backticks arrive verbatim), and the agent composes its own message rather than forwarding your words. The teammate roster — names **and roles** from each agent's title/description — is part of every Bot Chat's system prompt, so agents know who does what before choosing a recipient. The tool exists **only** in canonical Bot Chat sessions on Agents-managed installs; regular chats, group-room member sessions, and CLI sessions never see it.
+- **Direct messages** — every Bot Chat carries the `message_agent` tool: an agent messages a teammate by calling `message_agent(target="researcher", message="…")`. The target is the teammate's agent name, its friendly name (`hermes profile rename` or the title shown in the Agents view — `Scribe`, `Dr. Foo`) or the `@`-tag the Desktop inserts for it (`@scribe`, `@dr-foo`, `@drfoo`); `@hermes` always means the primary agent. An agent name is matched first, so it can never be hijacked by another agent's friendly name, and a friendly name shared by two agents is refused with the roster instead of guessing. The tool validates the target against the live roster, prefixes the sender's `Message from 🤖 <friendly name> (@<handle>):` attribution automatically, and delivers into the teammate's canonical Bot Chat. Delivery is **fire-and-forget**: the sender gets a *dispatch* acknowledgement (`status: queued` plus a `delivery_id` — and a `process_id` for the background delivery process — means the message was handed to that process, not that it was delivered), finishes its turn, and that process's completion notification carries the outcome — the reply, or the delivery failure. The recipient returns its substantive answer as that same turn’s final response; it does not call `message_agent` merely to bounce the reply back, because the transport already captures that final response and carries it to the sender — or, when the recipient ends with an intentional silence token, delivers nothing at all. A recipient that ends silent or empty on a request that expects an answer, after writing its answer elsewhere in that turn (beside a tool call, or in a refused `message_agent` back), has those last words relayed once, marked `[no final reply; their last message this turn:]`; a notify-only message (`expects_reply: false`) never is. The sender can type the request: `constraints` (limits on the answer) and `expecting` (what it needs back) reach the teammate as labelled `Constraints:` / `Reply needed:` lines. Every completion leads with one `outcome` sentence: `@beta answered.`, or `@gamma never answered: <why>` plus whether resending is safe (not sent, outcome unknown, still running or waiting on its own user, cancelled, or interrupted by its gateway's restart). Several targets in one call wake the sender once, with every teammate's sentence. On surfaces that cannot receive completion notifications (an `api_server` session, one-shot runners) the acknowledgement instead carries `reply_delivery: poll`: the sender retrieves the outcome with `process(action="wait", session_id=…)` before ending its turn, and the outcome is also saved into the sender's session transcript as a delivery row when the process exits, so the reply is never silently lost. The notification carries the reply whole up to the message size limit (100,000 characters, 200,000 for one combined wake-up from several targets); a longer one arrives as its tail and says how much was cut (`process(action="log", session_id=…)` has the rest). The message travels as a real parameter (nothing shell-interpreted — quotes, `$(...)`, and backticks arrive verbatim), and the agent composes its own message rather than forwarding your words. The teammate roster — names **and roles** from each agent's title/description — is part of every Bot Chat's system prompt, so agents know who does what before choosing a recipient. The tool exists **only** in canonical Bot Chat sessions on Agents-managed installs; regular chats, group-room member sessions, and CLI sessions never see it.
 
 Local messages also reach a Bot Chat that stays open in Desktop or the TUI, and so do messages relayed from another machine. The receiving backend keeps ownership: it reads durable ingress on its existing notification poller, admits immediately when idle, or waits until the running turn and already queued human prompts finish. A `queued` acknowledgement confirms durable admission, **not** a completed reply. The target agent retains the delivery ID and receipt under `runtime/bot_live_delivery/`; `settled` confirms completion. A crashed or cancelled imported turn is not automatically replayed, and pending work pinned to a departed owner remains inspectable rather than being silently rerun. Do not resend a delivery whose outcome is unknown. Older backends without live-delivery capability retain the existing ownership refusal; restart that backend after upgrading.
 
@@ -107420,6 +108349,7 @@ The center of the app. You get:
 - **A right-hand preview rail** — render web pages, files, and tool outputs side by side while you keep chatting.
 - **Export a Markdown report** — open **Export** on a rendered `.md` preview to see which formats the computer running Hermes can write. Word needs the documents environment (`hermes pm environment documents --extra documents`); PDF also needs LibreOffice. Unavailable formats are disabled with a reason. Export saves only the selected formats from the text visible when you opened the menu. Look beside the report for `<name>-export` (a new folder with a suffix on repeat exports). In Word and PDF, `[n]` links to the corresponding Sources entry, HTTP(S) links are clickable, and tables, evidence quotes and local charts are carried over. Failed checks stop publication. Open the PDF or Markdown copy from the notification, or use **Show in folder** for local files. SSH workspace exports aren't supported. The `microsoft-office` skill's `report_export.py` provides the same export from the command line.
 - **Browser permissions** — pages in the in-app Browser get video fullscreen and can write to the clipboard (a site's own **Copy** buttons work), but their requests for notifications, location, camera, microphone or reading your clipboard are refused. Link-title lookups and remote-gateway sign-in windows get no browser permissions. Open a site in your system browser when it needs any of these.
+- **Browser work continues in other tabs** — each open chat uses its own page in the in-app Browser, so you can switch to another chat tab while Hermes clicks, types and reads in the first one. Nothing moves in the chat you're looking at. A chat tab in the background leaves pages pinned by other chats alone until you bring it to the front; the main chat can always use them. Saved logins are only filled in the main chat or the chat tab in front. A site that downloads a file still asks where to save it.
 - **Hide vs. Close for stateful panes** — a zone holding a Browser (or HTML preview) or the Terminal pane offers **Hide** instead of Minimize. Hiding collapses the zone to its restore rail but keeps the pane's body mounted: a live page keeps its unsaved form input, timers, scroll position, and the agent's `drive_preview` automation target; a terminal keeps its running shell and scrollback; and **Restore** shows the same content without a reload. The hidden body is inert — it never takes keyboard shortcuts or steals composer focus. **Close** (the tab's ×) is what actually releases the page or shell.
 - **Interactive HTML** — open a self-contained dashboard from a remote agent in Preview. Its built-in JavaScript runs automatically in an isolated frame, so buttons, filters and charts work without switching views. Bundle scripts, styles, fonts and images into the file. The preview blocks external scripts, API requests, pop-ups and form submissions. For links to other sites, use a downloaded copy in your browser.
 - **Large remote HTML files** — for reports over 16 MB and up to 64 MB, choose **Preview anyway** to load the whole page, including embedded images. **Source** shows only the first 512 KB. Both Desktop and the gateway need the full-page preview update.
@@ -111366,6 +112296,8 @@ SQLite files render as a schema overview rather than a dump: each table's `CREAT
 `read_file` also flags unresolved git merge conflicts: when the returned range contains balanced `<<<<<<< ` / `>>>>>>> ` marker lines, the result carries `conflict_blocks: N` and a hint to resolve them before editing around them. A lone marker inside a string or a test fixture is not counted.
 
 Conversion output is Markdown, paginated through `read_file`'s normal `offset`/`limit` window. East Asian phonetic guides (XLSX `rPh`, DOCX ruby text) annotate cell or run text and are not part of the extracted value: a cell holding 東京 with the guide トウキョウ reads as `東京`. Documents over 50 MB are refused to keep tool turns bounded.
+
+Excel sheets are extracted with every row. All columns up to Excel's last (`XFD`) are kept too, except in a sheet that is both very long and very wide (more than 20 million grid cells): it keeps its first columns, never fewer than 256, and a line at the top of the sheet says how many are missing.
 
 Notebook cell outputs longer than 20,000 characters are truncated; the truncation marker carries a `jq` command that names the notebook's full, shell-quoted path so the omitted output can be pulled from the original file.
 
@@ -120775,6 +121707,7 @@ All settings go under `platforms.msgraph_webhook.extra`:
 | `client_state` | — | Shared secret Graph echoes in every notification. Compared with `hmac.compare_digest` — generate with `openssl rand -hex 32`. |
 | `accepted_resources` | `[]` (accept all) | Allowlist of Graph resource paths/patterns. Trailing `*` acts as prefix match. Leading `/` is tolerated. Example: `["communications/onlineMeetings", "chats/*/messages"]`. |
 | `max_seen_receipts` | `5000` | Dedupe cache size for notification IDs. Oldest entries evicted when the cap is hit. |
+| `prompt` | unset (the whole notification as JSON) | Template for the message the agent receives, with `{resource}`, `{change_type}`, `{subscription_id}` and dotted `{notification.resourceData}` placeholders. The JSON of the notification, or of one placeholder, arrives whole up to 100,000 characters; past that it is cut with a visible marker. |
 | `allowed_source_cidrs` | `[]` | Required for non-loopback binds. Leave empty only when the listener is bound to loopback and fronted by a local tunnel / reverse proxy. |
 
 Most settings also have an equivalent env var (`MSGRAPH_WEBHOOK_*`) that merges into the config at gateway startup (the exception is `host`, which is config-only — see the note above) — see the [environment variables reference](https://hermesagent.com/docs/reference/environment-variables#microsoft-graph-teams-meetings).
