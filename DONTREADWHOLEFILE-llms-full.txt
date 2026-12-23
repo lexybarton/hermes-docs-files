@@ -52874,10 +52874,20 @@ Install the directory using the [plugin installation guide](https://hermesagent.
   - `@plugin.rpc("voice.name")` serves an RPC method as `plugin.reply-note.voice.name`.
 
 For model calls, Hermes repairs string-encoded integers and arrays when the schema
-requires those types. Strict field validation still runs. An optional argument editor
-skips a call whose arguments cannot fit the JSON event format. A decision hook
-still refuses an unrepresentable call. An editor that returns no change leaves the
-normal tool refusal and status intact.
+requires those types. Strict field validation still runs. An editor that returns no
+change leaves the normal tool refusal and status intact. An event must be finite JSON
+data with at most 64 levels of nesting and 1,000,000 values. If Hermes cannot build one,
+an argument editor, a decision hook or `middleware.tool_request` refuses the tool call,
+`tool.transform_result`, `terminal.transform_output` and `model.output` replace the tool
+result, command output or reply with a notice that names the plugin, `turn.before_start`
+blocks the turn and `middleware.llm_request` stops the request. No later SDK transform on
+the same hook runs on withheld output; a separate downstream hook (such as
+`tool.transform_result` after `terminal.transform_output`) still runs on the notice. A
+reply held with `hold_stream=True` follows the hold rules above instead. Gateway and
+observing hooks are skipped with one warning. For synchronous hook dispatch that runs
+under a timeout, the same applies when Hermes cannot deliver the event in time, and
+`plugins.hook_callback_timeout` counts from the moment the plugin has its event. A
+middleware replacement that is not valid event data also refuses the tool call or request.
 
 `@plugin.tool(summary="Search the web")` sets the short registry label. Keep the full
 model-facing instructions in the function docstring. Without a summary the registry
@@ -52935,6 +52945,11 @@ these values. Only a returned edit changes what Hermes sends downstream.
 For a non-JSON tool result, `next_call()` returns a `Forward` with `lossy=True`
 and a bounded text preview in `value`. Return that same `Forward` to preserve the
 original result, or use `middleware.Return` to withhold it.
+
+In a model request, `logit_bias` token IDs are strings, and Bedrock Converse image bytes and
+redacted reasoning are base64 strings. Keep or replace them as base64. Hermes decodes them
+before sending, and refuses the request if a replacement is not valid base64. Without a
+replacement, the original request is sent unchanged.
 
 Legacy output transforms see the original input. Their first usable answer feeds
 SDK transforms, which run in registration order. If only a legacy plugin holds
@@ -57356,9 +57371,9 @@ Unified plugin management — general plugins, memory providers, and context eng
 | `search [term] [--json]` | Search the Hermes plugin catalog (matches entry names, descriptions, and declared tools; omit `term` to list everything). The catalog is curated in-repo (`plugin-catalog/`), refreshed from the live repo with a 6-hour cache, and falls back to the in-tree copy offline. Cataloged ≠ audited — admission reviews the entry, not the code. |
 | `update <name>` | Re-pin catalog installs to the reviewed catalog SHA, or update a custom Git install from its recorded source/feed. PM validates active-plugin dependencies before code publication. Explicit custom pins move only with `install --force --ref <new-commit>`. |
 | `update [--yes]` | With no name: list every installed plugin that has an update `update <name>` can apply (catalog re-pin or Git pull) plus the ones it skips and why, then ask `Update all N? [Y/n]` and update each through the single-plugin path (per-plugin consent prompts still apply). One failure does not stop the rest; exits 1 if any failed. Without a terminal nothing is updated unless `--yes` is passed; `--yes` keeps consent fail-closed (new capabilities stay ungranted). |
-| `remove <name>` (aliases: `rm`, `uninstall`) | Remove an installed plugin. |
+| `remove <name> [--force]` (aliases: `rm`, `uninstall`) | Remove an installed plugin. Refused while the plugin [runs an agent elsewhere](https://hermesagent.com/docs/user-guide/multi-profile-gateways#profiles-a-plugin-runs-elsewhere), unless `--force` is passed. |
 | `enable <name>` | Enable a disabled plugin. |
-| `disable <name>` | Disable a plugin without removing it. |
+| `disable <name> [--force]` | Disable a plugin without removing it. Refused while the plugin [runs an agent elsewhere](https://hermesagent.com/docs/user-guide/multi-profile-gateways#profiles-a-plugin-runs-elsewhere), unless `--force` is passed. |
 | `config <name>` (aliases: `configure`, `settings`) | Interactive editor for the settings a plugin declares: every `config_schema` key (saved to `plugins.entries.<id>.settings`, checked against the schema) and every `requires_env` variable (saved to the agent's `.env`). Secret values are typed masked and never displayed or written to `config.yaml`. Without a terminal it prints each setting, its current value and where it is stored. `install` run from a terminal ends by listing the new plugin's settings and asking `Edit these now?` (default No; default Yes, with the missing ones named, when a `required` setting is still empty); scripts and `HERMES_NONINTERACTIVE` get a one-line pointer instead. |
 | `list` (alias: `ls`) | List installed plugins with enabled/disabled status. |
 | `idle-tasks [name] [--pause TASK \| --resume TASK]` | List the idle tasks plugins registered with `ctx.register_idle_task` in this agent (status, run count, last and next run, last summary or error), or pause/resume one task of the named plugin. |
@@ -75878,6 +75893,7 @@ this Hermes understands still loads with a warning.
 | `python_runtime` | str | `external` — the plugin manages its own interpreter/venv (sidecar pattern); Hermes installs nothing and leaves any `pyproject.toml` alone. |
 | `config_schema` | mapping | JSON-schema-ish description of keys under `plugins.entries.<id>.settings`: `api_url: {type: str, default: "", description: "...", required: false}`. Validated at load; mismatches log actionable warnings naming the key and expected type — never load failures. Types: `str`, `int`, `float`, `bool`, `list`, `dict` (plus JSON-schema aliases) and `secret`. Also drives the settings form in the Desktop Plugins tab — see [Settings form in the Desktop](#settings-form-in-the-desktop). |
 | `config_keys` | list | Dotted paths in Hermes' own config sections that your code reads (e.g. `memory.mem0`). Each path covers itself and everything below it, so `hermes config get/set` recognizes those keys instead of warning "not a recognized config key", but only while the plugin is active (enabled, or the selected `memory.provider`). A path must be at least two segments deep, and paths Hermes already defines are ignored, so a declaration never hides a typo elsewhere in the section. Settings for your plugin alone belong in `config_schema`; use this only for a core section your plugin reads. Portable `plugin.json` packages put it under `extensions."com.nousresearch.hermes".config_keys`. |
+| `legacy_config_key` | str | A top-level `config.yaml` section your plugin's settings used to live in. It must equal the plugin's `name` and cannot be a section Hermes or a bundled plugin owns; anything else makes the manifest invalid. `get_config` falls back to it after `plugins.entries.<id>` and `plugins.<id>`; `set_config` never writes there. |
 | `license` | str | SPDX-style license id (e.g. `MIT`). |
 | `homepage` | str | Project URL. |
 | `tags` | list of str | Free-form discovery tags (e.g. `[gateway, telegram]`). |
@@ -79071,6 +79087,7 @@ with a name allows that one name only.
 | `hermes_sdk` | whole module | developer-guide / plugins docs |
 | `hermes_sdk.commands` | whole module | developer-guide / plugins docs |
 | `hermes_sdk.context` | whole module | developer-guide / plugins docs |
+| `hermes_sdk.gemini` | whole module | developer-guide / plugins docs |
 | `hermes_sdk.hooks` | whole module | developer-guide / plugins docs |
 | `hermes_sdk.memory` | whole module | developer-guide / plugins docs |
 | `hermes_sdk.middleware` | whole module | developer-guide / plugins docs |
@@ -79326,16 +79343,53 @@ Public imports from `hermes_sdk` and its submodules.
 
 ## [Model providers and CLI logins](https://hermesagent.com/docs/developer-guide/plugins/sdk/models)
 
-[`AccountUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#account-usage), [`AcpOptions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#acp-options),
-[`ApiEndpoint`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#api-endpoint), [`AsyncCompletions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#async-completions),
+[`DEFAULT_OAUTH_TIMEOUT_SECONDS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default-oauth-timeout-seconds),
+[`POOL_SOURCE`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#pool-source), [`AccountUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#account-usage),
+[`AcpOptions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#acp-options), [`ApiEndpoint`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#api-endpoint),
+[`AsyncCompletions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#async-completions), [`AuthError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#auth-error),
 [`CallUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#call-usage), [`ClientFactory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#client-factory),
 [`ClientOptions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#client-options), [`Completions`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#completions),
-[`ExternalLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-login), [`ExternalLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-logins),
-[`ExternalProcess`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-process), [`LoginState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login-state),
-[`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts), [`ModelRoute`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-route),
-[`ProcessClient`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#process-client), [`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider-row),
+[`CostBreakdown`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#cost-breakdown), [`ExternalLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-login),
+[`ExternalLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-logins), [`ExternalProcess`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-process),
+[`LoginState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login-state), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts),
+[`ModelRoute`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-route), [`OAuthLoginCancelled`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-login-cancelled),
+[`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig), [`ProcessClient`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#process-client),
+[`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider-row), [`ReasoningEffort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#reasoning-effort),
 [`RequestContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#request-context), [`UsageCost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-cost),
-[`UsageWindow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-window)
+[`UsageWindow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-window), [`clamp_effort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#clamp_effort),
+[`default_httpx_verify`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default_httpx_verify), [`login`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login),
+[`make_user_dir`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#make_user_dir),
+[`parse_retry_after_seconds`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#parse_retry_after_seconds),
+[`provider_http_client`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider_http_client),
+[`read_streaming_error_body`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#read_streaming_error_body),
+[`start_pkce_session`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#start_pkce_session)
+
+## [Gemini helpers](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini)
+
+[`DEFAULT_GEMINI_BASE_URL`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#default-gemini-base-url),
+[`GEMINI_DEFAULT_MAX_OUTPUT_TOKENS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini-default-max-output-tokens),
+[`OUTPUT_BUDGET_HOP_TOKENS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#output-budget-hop-tokens),
+[`VERTEX_EXPRESS_BASE_URL`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#vertex-express-base-url),
+[`bare_gemini_model_id`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#bare_gemini_model_id),
+[`build_gemini_thinking_config`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#build_gemini_thinking_config),
+[`effective_gemini_max_output_tokens`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#effective_gemini_max_output_tokens),
+[`gemini_accepts_parameters_json_schema`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_accepts_parameters_json_schema),
+[`gemini_requires_tool_call_ids`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_requires_tool_call_ids),
+[`gemini_sampling_deprecated`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_sampling_deprecated),
+[`gemini_thinking_config`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_thinking_config),
+[`gemini_top_thinking_level`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_top_thinking_level),
+[`gemini_uses_thinking_level`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_uses_thinking_level),
+[`gemini_version`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#gemini_version),
+[`is_gemini_openai_compat_base_url`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#is_gemini_openai_compat_base_url),
+[`is_gemini_studio_base_url`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#is_gemini_studio_base_url),
+[`is_native_gemini_base_url`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#is_native_gemini_base_url),
+[`is_vertex_express_base_url`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#is_vertex_express_base_url),
+[`normalize_gemini_base_url`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#normalize_gemini_base_url),
+[`normalize_gemini_thinking_config`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#normalize_gemini_thinking_config),
+[`output_budget_hops`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#output_budget_hops),
+[`output_budget_stale_multiplier`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#output_budget_stale_multiplier),
+[`snake_case_gemini_thinking_config`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#snake_case_gemini_thinking_config),
+[`thinking_requests_output_headroom`](https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini#thinking_requests_output_headroom)
 
 ## [Context engines](https://hermesagent.com/docs/developer-guide/plugins/sdk/context)
 
@@ -79921,6 +79975,253 @@ sanitize_memory_context(memory_context: str) -> str
 ```
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/context
+
+---
+
+<!-- source: apps/docs/content/en/developer-guide/plugins/sdk/gemini.md -->
+# Gemini helpers
+
+<!-- Generated by apps/docs/scripts/generate-sdk-docs.py. Edit the Python source. -->
+
+**Note — Unreleased**
+
+No minimum Hermes Agent version has been announced.
+
+Part of the [Python plugin SDK reference](https://hermesagent.com/docs/developer-guide/plugins/sdk).
+
+## DEFAULT_GEMINI_BASE_URL
+
+`from hermes_sdk.gemini import DEFAULT_GEMINI_BASE_URL`
+
+```python
+DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+```
+
+## GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+
+`from hermes_sdk.gemini import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS`
+
+```python
+GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
+```
+
+## OUTPUT_BUDGET_HOP_TOKENS
+
+`from hermes_sdk.gemini import OUTPUT_BUDGET_HOP_TOKENS`
+
+```python
+OUTPUT_BUDGET_HOP_TOKENS = 32768
+```
+
+## VERTEX_EXPRESS_BASE_URL
+
+`from hermes_sdk.gemini import VERTEX_EXPRESS_BASE_URL`
+
+```python
+VERTEX_EXPRESS_BASE_URL = 'https://aiplatform.googleapis.com/v1beta1/publishers/google'
+```
+
+## bare_gemini_model_id
+
+Strip Gemini's own provider prefix from an aggregator-style model id. The native Gemini client puts this id in the request URL, so thinking rules keyed on the model must see the same one. Import-light (no HTTP stack), for provider plugins that load before the app's HTTP client.
+
+`from hermes_sdk.gemini import bare_gemini_model_id`
+
+```python
+bare_gemini_model_id(model: Optional[str]) -> str
+```
+
+## build_gemini_thinking_config
+
+Translate Hermes/OpenRouter-style reasoning config to Gemini thinkingConfig.
+
+`from hermes_sdk.gemini import build_gemini_thinking_config`
+
+```python
+build_gemini_thinking_config(model: str, reasoning_config: dict | None) -> dict | None
+```
+
+## effective_gemini_max_output_tokens
+
+Native `maxOutputTokens`: an omitted/invalid cap becomes the published ceiling (Gemini truncates on its low internal default); an explicit cap is raised to the ceiling when thinking is enabled so thoughts don't starve the answer.
+
+`from hermes_sdk.gemini import effective_gemini_max_output_tokens`
+
+```python
+effective_gemini_max_output_tokens(max_tokens: Optional[int], thinking_config: Any) -> int
+```
+
+## gemini_accepts_parameters_json_schema
+
+`FunctionDeclaration.parametersJsonSchema` exists only in the `v1beta` surface of generativelanguage (absent from `v1` / `v1alpha` content.proto); other versions and unknown proxies get the legacy `parameters` subset.
+
+`from hermes_sdk.gemini import gemini_accepts_parameters_json_schema`
+
+```python
+gemini_accepts_parameters_json_schema(base_url: str) -> bool
+```
+
+## gemini_requires_tool_call_ids
+
+Gemini 3+ needs explicit functionCall/functionResponse ids so replayed parallel tool calls pair with their responses; 2.x rejects the field.
+
+`from hermes_sdk.gemini import gemini_requires_tool_call_ids`
+
+```python
+gemini_requires_tool_call_ids(model: str) -> bool
+```
+
+## gemini_sampling_deprecated
+
+Gemini 3.6+ (Gemini 4 Argon included) ignores `temperature`/`top_p`/`top_k` and Google slated them for removal; older families (2.x, 3.0-3.5) keep them.
+
+`from hermes_sdk.gemini import gemini_sampling_deprecated`
+
+```python
+gemini_sampling_deprecated(model: str) -> bool
+```
+
+## gemini_thinking_config
+
+Native Gemini `thinkingConfig` (camelCase) for a Hermes reasoning config, or `None` when the model takes no such field or no reasoning config is set. Published for provider plugins on the native Gemini wire: the shared effort mapping plus the `xhigh` lift, keyed on `bare_gemini_model_id` (the id the native client sends); the caller picks the request format.
+
+`from hermes_sdk.gemini import gemini_thinking_config`
+
+```python
+gemini_thinking_config(model: Optional[str], reasoning_config: object) -> Optional[dict]
+```
+
+## gemini_top_thinking_level
+
+`thinking_config` with `xhigh` for the efforts above `high` on the models that take it (the shared Gemini 4+ mapping stops at `high`). The gemini and vertex profiles both apply it before shaping the wire.
+
+`from hermes_sdk.gemini import gemini_top_thinking_level`
+
+```python
+gemini_top_thinking_level(model: Optional[str], reasoning_config: object, thinking_config: dict) -> dict
+```
+
+## gemini_uses_thinking_level
+
+Gemini 3 and every later generation steer thinking with the `thinkingLevel` enum (`thinkingBudget` is deprecated there), as do the `gemini-*-latest` aliases, which Google hot-swaps to the newest release of each variant.
+
+`from hermes_sdk.gemini import gemini_uses_thinking_level`
+
+```python
+gemini_uses_thinking_level(model: str) -> bool
+```
+
+## gemini_version
+
+(major, minor) of a Gemini model id: `gemini-4-argon` and unversioned Gemini 4+ ids such as `gemini-helium` -> (4, 0), `google/gemini-3.8-flash` -> (3, 8); (0, 0) for non-Gemini and legacy/moving unversioned ids (`gemini-flash-latest`, `gemini-exp-1206`).
+
+`from hermes_sdk.gemini import gemini_version`
+
+```python
+gemini_version(model: str) -> tuple[int, int]
+```
+
+## is_gemini_openai_compat_base_url
+
+True for Google AI Studio's OpenAI-compatible `…/openai` subpath.
+
+`from hermes_sdk.gemini import is_gemini_openai_compat_base_url`
+
+```python
+is_gemini_openai_compat_base_url(base_url: Any) -> bool
+```
+
+## is_gemini_studio_base_url
+
+True only for the exact Google AI Studio (generativelanguage) hostname.
+
+`from hermes_sdk.gemini import is_gemini_studio_base_url`
+
+```python
+is_gemini_studio_base_url(base_url: Any) -> bool
+```
+
+## is_native_gemini_base_url
+
+True when the endpoint speaks Gemini's native REST API (not `/openai`).
+
+`from hermes_sdk.gemini import is_native_gemini_base_url`
+
+```python
+is_native_gemini_base_url(base_url: str) -> bool
+```
+
+## is_vertex_express_base_url
+
+An aiplatform host speaking the native API with an API key: the bare express surface, or its `…/projects/{p}/locations/{l}` form, which reaches models served only in `global` (Gemini 4). The OAuth Vertex provider's `…/endpoints/openapi` base is OpenAI-compatible and must stay off the native adapter.
+
+`from hermes_sdk.gemini import is_vertex_express_base_url`
+
+```python
+is_vertex_express_base_url(base_url: str) -> bool
+```
+
+## normalize_gemini_base_url
+
+Gemini native base URL with the API version segment guaranteed. Google's own client treats the base as a host root and appends the version itself, so users configure `GEMINI_BASE_URL` (or a proxy root like `http://localhost:4000/gemini`) that way; our request builders expect `{base}/models/{model}:generateContent` — without `/v1beta` that is a guaranteed 404. Trailing slashes and an `/openai` suffix are stripped; an existing version segment (`v1`, `v1beta`, `v1alpha`, ...) is kept; empty input returns `DEFAULT_GEMINI_BASE_URL`. Only the LAST path segment is inspected, so `.../v1beta/extra` still gets `/v1beta` appended; this does not decide routing (see `is_native_gemini_base_url`).
+
+`from hermes_sdk.gemini import normalize_gemini_base_url`
+
+```python
+normalize_gemini_base_url(base_url: Optional[str]) -> str
+```
+
+## normalize_gemini_thinking_config
+
+Normalize a camelCase or snake_case Gemini thinking config dict to native camelCase.
+
+`from hermes_sdk.gemini import normalize_gemini_thinking_config`
+
+```python
+normalize_gemini_thinking_config(config: Any) -> Optional[dict[str, Any]]
+```
+
+## output_budget_hops
+
+Upper-bound hop count for `max_output_tokens`; 1 when it fits in a single request.
+
+`from hermes_sdk.gemini import output_budget_hops`
+
+```python
+output_budget_hops(max_output_tokens: Any) -> int
+```
+
+## output_budget_stale_multiplier
+
+Stale-timeout multiplier for a non-streaming request carrying `extra_body.max_output_tokens`.
+
+`from hermes_sdk.gemini import output_budget_stale_multiplier`
+
+```python
+output_budget_stale_multiplier(api_payload: Any) -> int
+```
+
+## snake_case_gemini_thinking_config
+
+Convert Gemini thinking config keys to the OpenAI-compat field names.
+
+`from hermes_sdk.gemini import snake_case_gemini_thinking_config`
+
+```python
+snake_case_gemini_thinking_config(config: dict | None) -> dict | None
+```
+
+## thinking_requests_output_headroom
+
+True when Gemini will spend output tokens on thinking: thought tokens bill against `maxOutputTokens`, so a global 4096/16384 cap can be consumed entirely by high thinking (`finishReason=MAX_TOKENS`, no answer).
+
+`from hermes_sdk.gemini import thinking_requests_output_headroom`
+
+```python
+thinking_requests_output_headroom(thinking_config: Any) -> bool
+```
+
+Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/gemini
 
 ---
 
@@ -83227,6 +83528,22 @@ No minimum Hermes Agent version has been announced.
 
 Part of the [Python plugin SDK reference](https://hermesagent.com/docs/developer-guide/plugins/sdk).
 
+## DEFAULT_OAUTH_TIMEOUT_SECONDS
+
+`from hermes_sdk.models import DEFAULT_OAUTH_TIMEOUT_SECONDS`
+
+```python
+DEFAULT_OAUTH_TIMEOUT_SECONDS = 600.0
+```
+
+## POOL_SOURCE
+
+`from hermes_sdk.models import POOL_SOURCE`
+
+```python
+POOL_SOURCE = 'manual:loopback_pkce'
+```
+
 ## AccountUsage
 
 A provider account's limits as its usage endpoint reports them, without credentials or the raw reply.
@@ -83297,6 +83614,16 @@ Send one chat completion request without blocking the event loop.
 AsyncCompletions.acreate(**kwargs: object) -> object
 ```
 
+## AuthError
+
+Structured auth error with UX mapping hints.
+
+`from hermes_sdk.models import AuthError`
+
+```python
+AuthError(message: str, *, provider: str = '', code: Optional[str] = None, relogin_required: bool = False, retry_after: Optional[float] = None, retryable: Optional[bool] = None)
+```
+
 ## CallUsage
 
 The tokens one model call used, as Hermes counted them for pricing.
@@ -83344,7 +83671,7 @@ Keyword arguments Hermes can pass to a client factory.
 `from hermes_sdk.models import ClientOptions`
 
 ```python
-class ClientOptions(TypedDict):
+class ClientOptions(TypedDict, total=False):
     api_key: str | None
     base_url: str | None
     default_headers: dict[str, str] | None
@@ -83372,6 +83699,23 @@ Send one chat completion request.
 
 ```python
 Completions.create(**kwargs: object) -> object
+```
+
+## CostBreakdown
+
+What each kind of token cost in US dollars, for the kinds the call used.
+
+Reasoning tokens are billed as `output`. `request` is a flat fee per call.
+
+`from hermes_sdk.models import CostBreakdown`
+
+```python
+class CostBreakdown(TypedDict, total=False):
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+    request: float
 ```
 
 ## ExternalLogin
@@ -83536,6 +83880,27 @@ Whether *provider* names a provider or custom endpoint Hermes can resolve.
 ModelFacts.known(provider: str) -> bool
 ```
 
+### ModelFacts.normalize_provider
+
+The provider id Hermes uses for *name* (`claude` is `anthropic`); a name without an alias is lowercased.
+
+A custom endpoint the profile configures under *name* keeps that name.
+
+```python
+ModelFacts.normalize_provider(name: str) -> str
+```
+
+### ModelFacts.service_tier
+
+The speed tier *tier* names (`normal`, `fast` or `ultrafast`) if *model* on *provider* offers it.
+
+None when the route does not offer it; `ValueError` for a word that is no tier. A provider may still
+refuse `ultrafast` to an account without it.
+
+```python
+ModelFacts.service_tier(provider: str, model: str, tier: str) -> str | None
+```
+
 ### ModelFacts.route
 
 The profile's main provider and model.
@@ -83567,6 +83932,49 @@ The provider and model the profile's conversations use, as config.yaml has them 
 ```python
 ModelRoute(provider: str, model: str)
 ```
+
+## OAuthLoginCancelled
+
+Neutral retryable cancellation when the user declines OAuth consent (`error=access_denied`).
+
+`from hermes_sdk.models import OAuthLoginCancelled`
+
+```python
+class OAuthLoginCancelled(AuthError): ...
+```
+
+See [`AuthError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#auth-error).
+
+## OAuthPKCEConfig
+
+Public-client OAuth metadata for one provider. No client secret — PKCE is the proof.
+
+`from hermes_sdk.models import OAuthPKCEConfig`
+
+```python
+OAuthPKCEConfig(
+    client_id: str,
+    authorize_url: str,
+    token_url: str,
+    scopes: tuple[str, ...] = (),
+    redirect_port: int = 0,
+    redirect_path: str = '/callback',
+    audience: Optional[str] = None,
+    extra_authorize_params: Mapping[str, str] = dict(),
+    extra_token_params: Mapping[str, str] = dict(),
+    allowed_hosts: tuple[str, ...] = (),
+    timeout_seconds: float = DEFAULT_OAUTH_TIMEOUT_SECONDS,
+    label: str = '',
+    token_request: Optional[Callable[[dict[str, str]], Mapping[str, Any]]] = None,
+    scope_separator: str = ' ',
+    redirect_host: str = '127.0.0.1',
+    oidc_nonce: bool = False,
+    allow_manual_callback_paste: bool = True,
+    subject_extra_keys: tuple[str, ...] = ('sub',),
+)
+```
+
+See [`DEFAULT_OAUTH_TIMEOUT_SECONDS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default-oauth-timeout-seconds).
 
 ## ProcessClient
 
@@ -83610,6 +84018,17 @@ ProviderRow(
 )
 ```
 
+## ReasoningEffort
+
+Every reasoning level Hermes accepts in config and routes, weakest first. `ModelFacts.efforts` lists
+the ones a model takes; `clamp_effort` maps a level onto the ones an endpoint accepts.
+
+`from hermes_sdk.models import ReasoningEffort`
+
+```python
+ReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+```
+
 ## RequestContext
 
 The request a `ModelProvider.request_options` hook adds fields to.
@@ -83635,7 +84054,9 @@ The price of one model call: Hermes' own, or the one a `ModelProvider.usage_cost
 
 `amount_usd` is None when the price is unknown; `included` is a subscription route with no
 per-call invoice. `label` is the text Hermes shows (`~$0.0046`, `included`, `n/a`). `notes` say
-what the amount is not (`not subscription invoice`).
+what the amount is not (`not subscription invoice`). `breakdown` adds up to `amount_usd` when Hermes
+priced the call by token kind; it is absent when only a total, or no price,
+is known.
 
 `from hermes_sdk.models import UsageCost`
 
@@ -83645,7 +84066,10 @@ class UsageCost(TypedDict):
     status: Literal['actual', 'estimated', 'included', 'unknown']
     label: str
     notes: NotRequired[tuple[str, ...]]
+    breakdown: NotRequired[CostBreakdown]
 ```
+
+See [`CostBreakdown`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#cost-breakdown).
 
 ## UsageWindow
 
@@ -83662,6 +84086,91 @@ UsageWindow(
     scope: Literal['account', 'model'] = 'account',
 )
 ```
+
+## clamp_effort
+
+Clamp a requested reasoning effort onto a wire's supported levels.
+
+`from hermes_sdk.models import clamp_effort`
+
+```python
+clamp_effort(effort: Optional[str], supported: Optional[Sequence[str]], overrides: Optional[dict[str, str]] = None) -> Optional[str]
+```
+
+## default_httpx_verify
+
+`from hermes_sdk.models import default_httpx_verify`
+
+```python
+default_httpx_verify = _default_verify
+```
+
+## login
+
+Run the browser Authorization-Code + PKCE flow; returns the pool fields for the new grant.
+
+`from hermes_sdk.models import login`
+
+```python
+login(provider: str, cfg: OAuthPKCEConfig, *, open_browser: bool = True, manual_callback_reader: Optional[Callable[[], Optional[str]]] = None, force_consent: bool = False) -> dict[str, Any]
+```
+
+See [`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig).
+
+## make_user_dir
+
+`Path.mkdir` (same arguments and defaults) that keeps an elevated Windows creation usable by the same user unelevated.
+
+`from hermes_sdk.models import make_user_dir`
+
+```python
+make_user_dir(path: str | Path, mode: int = 511, *, parents: bool = False, exist_ok: bool = False, elevated: bool | None = None) -> Path
+```
+
+## parse_retry_after_seconds
+
+Parse a `Retry-After` value (numeric / HTTP-date) or a headers mapping (both casings tried) into seconds, clamped at 0.0; None when absent / unparseable.
+
+`from hermes_sdk.models import parse_retry_after_seconds`
+
+```python
+parse_retry_after_seconds(value_or_headers: Any) -> Optional[float]
+```
+
+## provider_http_client
+
+A new HTTP client for a provider endpoint, with the proxy and TLS settings Hermes' own calls use.
+
+Applies the `ssl_ca_cert` and `ssl_verify` of the custom provider configured at *base_url*. It has no
+read timeout, for streamed replies; pass `timeout=` to a request that needs one. Close it after use.
+
+`from hermes_sdk.models import provider_http_client`
+
+```python
+provider_http_client(base_url: str) -> httpx.Client
+```
+
+## read_streaming_error_body
+
+Read a non-OK streaming body with a byte cap and a hard deadline.
+
+`from hermes_sdk.models import read_streaming_error_body`
+
+```python
+read_streaming_error_body(response: httpx.Response, *, max_bytes: int = DEFAULT_ERROR_BODY_MAX_BYTES, timeout_s: float = DEFAULT_ERROR_BODY_TIMEOUT_S) -> str
+```
+
+## start_pkce_session
+
+Bind the loopback callback server and construct the PKCE authorize URL for in-app/Desktop flows.
+
+`from hermes_sdk.models import start_pkce_session`
+
+```python
+start_pkce_session(provider: str, cfg: OAuthPKCEConfig, *, force_consent: bool = False) -> PKCELoopbackSession
+```
+
+See [`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig).
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/models
 
@@ -87297,9 +87806,18 @@ BackendInfo(
 
 The backend families' selection, and the settings of the plugin's own backends.
 
-The family is `delegation` (`delegation.backend`); another family raises `ValueError`. Every
-write goes to the active profile's config.yaml in one locked transaction and raises
-`PermissionError` on a package-manager-managed install.
+Each family keeps its selection and each backend's own settings in config.yaml:
+
+- `delegation`: `delegation.backend` and `delegation.backends.<name>`
+- `tts`: `tts.provider` and `tts.<name>`
+- `transcription`: `stt.provider` and `stt.<name>`
+- `web`: `web.backend` and `web.<name>`
+- `browser`: `browser.cloud_provider` and `browser.<name>`
+
+`list` and `section` answer for `delegation` only; an unsupported family raises `ValueError`.
+Every write goes to the active profile's config.yaml in one locked transaction and raises
+`PermissionError` on a package-manager-managed install. Outside `delegation`, changing a value
+the administrator pins raises it too. A key Remote Config locks refuses the whole write.
 
 `from hermes_sdk import Backends` or `from hermes_sdk.services import Backends`
 
@@ -87320,7 +87838,8 @@ See [`BackendInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/ser
 
 ### Backends.selected
 
-The family's saved choice (Hermes' default when unset).
+The family's saved choice. Unset is `default` for `delegation` and empty for the others,
+where Hermes picks one itself.
 
 ```python
 Backends.selected(family: str) -> str
@@ -87334,6 +87853,13 @@ Running sessions keep what they were built with and pick it up from their next s
 `now` (the command being run) rebuilds that conversation's tools at its next turn instead
 (one prompt-cache break; never a fork's or a subagent's). Raises `ValueError` for a backend
 that cannot run, before anything is written, and when `now` names no conversation.
+
+Outside `delegation`, *name* must be a provider this plugin registered (a web provider's
+keyless tier counts as able to run), and `now` raises `ValueError`, as does a name Hermes
+would not resolve to that provider (a command provider of the same name, for example).
+A call during a model's turn or tool call raises `PermissionError`, and under
+`plugins.isolation: host` so does one from a background thread or task: only the user's
+own command, CLI, dashboard or setup action may change the choice.
 
 ```python
 Backends.select(family: str, name: str, *, now: CommandContext | None = None) -> None
@@ -87353,11 +87879,11 @@ See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types
 
 ### Backends.config
 
-The settings block of backend *name*, one this plugin registered (a delegation backend's
-is `delegation.backends.<name>`), as config.yaml has it now; empty when unset.
+The settings block of backend *name*, one this plugin registered, as config.yaml has it
+now; empty when unset.
 
 ```python
-Backends.config(name: str) -> Mapping[str, Json]
+Backends.config(name: str, *, family: str = 'delegation') -> Mapping[str, Json]
 ```
 
 See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
@@ -87368,8 +87894,11 @@ Read-modify-write that block: *change* edits a copy in place and the result is s
 one transaction. When config.yaml changes in between, *change* runs again on the new
 block. A backend this plugin did not register raises `ValueError`.
 
+`select=True` also makes *name* the family's choice in that transaction, under the rules
+of `select`.
+
 ```python
-Backends.update_config(name: str, change: Callable[[dict[str, Json]], None]) -> None
+Backends.update_config(name: str, change: Callable[[dict[str, Json]], None], *, family: str = 'delegation', select: bool = False) -> None
 ```
 
 See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
@@ -87530,9 +88059,23 @@ class HostSettings(Protocol): ...
 
 ### HostSettings.get
 
-`display.language` or `terminal.backend`, as config.yaml sets it or Hermes' default.
+One setting as config.yaml has it, or Hermes' default. `None` when unset or not a scalar.
 
-Any other key raises `ValueError`.
+- `display.language`
+- `terminal`: `backend`, `cwd`, `home_mode`
+- `browser`: `cloud_provider`, `engine`, `headed`, `command_timeout`, `inactivity_timeout`,
+  `allow_private_urls`, `auto_local_for_private_urls`, `use_real_profile`, `dialog_policy`,
+  `dialog_timeout_s`, `restrict_evaluate`, `allow_unsafe_evaluate`, `snapshot_threshold`
+- `web`: `backend`, `search_backend`, `extract_backend`, `extract_char_limit`,
+  `keyless_fallback`, `keyless_rescue`, `cache_enabled`, `cache_ttl_minutes`
+- `gateway`: `trust_env`, `max_inbound_media_bytes`
+- `voice`: `silence_threshold`, `voice_chat_mode`
+- `auxiliary.vision`: `provider`, `model`, `base_url` (without credentials), `timeout`,
+  `temperature`
+
+A plugin also reads the keys named after itself: `terminal.<plugin>_*` (dashes become
+underscores) and `browser.<plugin>.*`, except names that hold a credential and keys that
+belong to another installed plugin. Any other key raises `ValueError`.
 
 ```python
 HostSettings.get(key: str) -> HostSetting
@@ -87857,6 +88400,17 @@ Not created. Hermes' own Sign in adds pooled accounts in folders inside it.
 ModelServices.login_dir: Path
 ```
 
+### ModelServices.cli_prefix
+
+How a command for the serving profile starts, for instructions a user copies.
+
+`hermes` for the default profile, `hermes -p <name>` for a named one. Also `hermes -p default` while
+another profile is the user's active one, since a bare `hermes` would open that profile.
+
+```python
+ModelServices.cli_prefix: str
+```
+
 ### ModelServices.owner_setting
 
 This package's setting *key* as the install owner set it, for guards a served profile must not lift.
@@ -88167,7 +88721,7 @@ SecretsReader.location() -> str
 
 ## SecretsService
 
-Declared secrets of the active profile, readable and, for `requires_env` names, writable.
+Declared secrets of the active profile, readable and writable.
 
 `from hermes_sdk import SecretsService` or `from hermes_sdk.services import SecretsService`
 
@@ -88195,12 +88749,23 @@ SecretsService.location() -> str
 
 ### SecretsService.set
 
-Save a `requires_env` value to the active profile's environment file.
+Save a `requires_env` or `optional_env` value to the active profile's environment file.
 
-Raises `ValueError` for any other name and for a name the administrator pins.
+Raises `ValueError` for any other name, a name Hermes reads, one that another installed
+plugin requires (`requires_env`, or a required `config_schema` secret), and one the
+administrator pins. Plugins that all list a name as optional share it.
 
 ```python
 SecretsService.set(name: str, value: str) -> None
+```
+
+### SecretsService.delete
+
+Remove a declared value from that file, under the same rules. A name the file does not
+hold is ignored, so a value the shell exports stays.
+
+```python
+SecretsService.delete(name: str) -> None
 ```
 
 ## Services
@@ -89761,6 +90326,14 @@ Store a value. Raises `ValueError` for reserved or undeclared names.
 
 ```python
 FakeSecrets.set(name: str, value: str) -> None
+```
+
+### FakeSecrets.delete
+
+Remove a value if present. Raises `ValueError` for reserved or undeclared names.
+
+```python
+FakeSecrets.delete(name: str) -> None
 ```
 
 ### FakeSecrets.location
@@ -106080,7 +106653,7 @@ Async cron and delegation completions appear as collapsed timeline disclosures. 
 The bar along the bottom of the chat shows live session state and exposes quick controls without opening Settings:
 
 - **Per-session YOLO toggle** — flip YOLO on or off for just this session (matching the TUI). YOLO bypasses the dangerous-command approval prompts, so know what you're turning off — see [Security → YOLO Mode](https://hermesagent.com/docs/user-guide/security#yolo-mode).
-- **Context-usage meter** — a live "% full" meter of the session's context window. Click it to open the **Context Usage** popover with a token breakdown by category (system prompt, tool definitions, skills, memory, rules, MCP, subagent definitions, and the conversation itself) so you can see exactly what's eating the window before compression kicks in. When the focused chat's provider reports a subscription allowance (a usage-window plan, or a provider that publishes its own usage windows), the popover also shows a **Plan allowance** section: how much of each window is used and when it resets. The two are different meters: context is this chat's working memory, measured in tokens, while the allowance is shared by every chat on that plan, so a new chat or **Compact conversation** frees context but never resets the allowance. Local and custom endpoints, pay-as-you-go keys and multi-account pools show no allowance section. In a split view the section follows the focused pane's own chat, and a window drops out the moment it resets, even with the popover open. When the provider's usage endpoint refuses a refresh (rate limited) or the refresh fails, the last reading stays visible for up to six hours, greyed out and marked with when it was read and when Hermes will try again; it is never shown as a live figure or as an exhausted plan, and signing in to a different account removes the previous account's reading at once. The model picker's usage chip follows the same rule.
+- **Context-usage meter** — a live "% full" meter of the session's context window. Click it to open the **Context Usage** popover with a token breakdown by category (system prompt, tool definitions, skills, memory, rules, MCP, subagent definitions, and the conversation itself) so you can see exactly what's eating the window before compression kicks in. When the focused chat's provider reports a subscription allowance (a usage-window plan, or a provider that publishes its own usage windows), the popover also shows a **Plan allowance** section: how much of each window is used and when it resets. The two are different meters: context is this chat's working memory, measured in tokens, while the allowance is shared by every chat on that plan, so a new chat or **Compact conversation** frees context but never resets the allowance. Local and custom endpoints, pay-as-you-go keys and multi-account pools show no allowance section. In a split view the section follows the focused pane's own chat, and a window drops out the moment it resets, even with the popover open. When the provider's usage endpoint refuses a refresh (rate limited) or the refresh fails, the last reading stays visible for up to six hours, greyed out and marked with when it was read and when Hermes will try again; it is never shown as a live figure or as an exhausted plan, and signing in to a different account removes the previous account's reading at once. The model picker's usage chip follows the same rule. The chip sits beside every signed-in subscription that reports usage: what's left for a single login, or the account count for several logins, with each account's remaining usage on hover. It turns amber when a limit is close or reached.
 - **Cache hit rate and tokens per second** — off by default; turn them on from the right-click menu. Cache hit rate is the share of this session's prompt tokens served from the provider's prompt cache (cached tokens cost less, so higher is cheaper — you can watch a session get cheaper as it warms up). Tokens per second is output throughput averaged over the last 10 model calls. Both update live during a turn.
 - **Customizable items** — right-click the status bar (**Show in status bar**) to choose what appears: the context meter, cache hit rate, tokens per second, workspace, model, approvals, turn/session timers, terminal, Command Center, backend version, and more — or hide the bar entirely (**Cmd/Ctrl+Shift+S** toggles it). The workspace item's menu offers **Open containing folder** only when the focused session runs on this computer; a session on a remote machine keeps its folder there, so use **Reveal in filetree** instead. When the OS file manager cannot find a path, the app says so instead of doing nothing.
 - **Reorder items** — drag a status-bar item to move it (a click still opens it). From the keyboard, focus an item, press Space or Enter to pick it up, move it with the arrow keys, and press Space or Enter to drop it (Escape cancels). **Reset order** in the right-click menu restores the default order.
@@ -110962,6 +111535,25 @@ class Panel:
 dashboard_backend = Panel()
 ```
 
+`services.services` is the plugin's own [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk-guide), the object
+its tools and hooks receive, for the profile the request acts for. Read it inside a handler. The result
+keeps that profile, so you can hand it to work that outlives the response:
+
+```python
+@routes.post("/setup")
+def setup(tasks: BackgroundTasks):
+    own = services.services
+    tasks.add_task(install, own)  # still this request's profile
+    return {"mode": own.settings.get("mode")}
+```
+
+- It raises `RuntimeError` when the plugin is not active in that profile. A captured object raises it too
+  once the plugin is reloaded or disabled there.
+- A portable `plugin.json` package has no `requires_env`. Its `config_schema` entries with `type: secret`
+  declare the variables it may read, and the ones marked `required: true` are the ones it may save.
+- `services.reconcile_platforms()` has the running gateway start, restart or stop the plugin's own
+  platforms after a settings change, and no other platform. It does nothing when no gateway serves the
+  profile. In an `async def` handler it returns at once and applies the change in the background.
 
 Plugins can register FastAPI routes by setting `api` in the manifest. Create the file and export a `router`:
 
@@ -122826,7 +123418,15 @@ until that is fixed. The one exception is a process that is denied the folder.
 The plugin keeps the folder out of the backend it runs, so such a process
 applies none of these refusals, and that backend keeps running its own
 agent. To run the agent on this host again,
-turn it off in the plugin. If the plugin is no longer installed or no longer
+turn it off in the plugin.
+
+Hermes refuses to remove a plugin while a marker of any agent names it. It
+refuses to disable one for the agent whose marker names it, and for the default
+agent while any marker does. Turn the agent off in the plugin first.
+`hermes plugins remove <name> --force` and `hermes plugins disable <name>
+--force` go ahead anyway and leave the marker in place.
+
+If the plugin is no longer installed or no longer
 loads, the refusal names the marker file: deleting that file lets Hermes run
 the agent on this host again. Do not delete it while the plugin still runs
 the agent.
