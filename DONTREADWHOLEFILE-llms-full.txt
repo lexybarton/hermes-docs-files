@@ -19067,6 +19067,33 @@ Cron jobs can:
 
 All of this is available to Hermes itself through the `cronjob_manage` tool, so you can create, pause, edit, and remove jobs by asking in plain language — no CLI required.
 
+### Jobs Hermes schedules for you
+
+Hermes is proactive with jobs: when you mention something time-bound or worth watching for yourself (an appointment, a trip, a deadline, a habit, a reply you owe, a price or page to re-check), it creates a job that would help, usually a one-shot or a few runs, and tells you in one line what it scheduled. How much it asks first depends on what the job can do, worked out from the job as it will be saved (its delivery target, any script, its toolsets) and from where the request came from, never from the model's own claim:
+
+| Tier | What it is | What happens |
+|---|---|---|
+| You asked | Your own message this turn asked for it, and the job can only message you (your chat, Inbox or home channel; no script; read-only toolsets; not pinned to a model) | A quick review by the approval model (`auxiliary.approval`) checks your message against the job. On approval it saves without a card, and Hermes replies with one line naming the job and the undo command (`/cron remove <id>`). The Desktop app shows an Undo button under the reply instead of the command; when you use it, Hermes is told at your next message that the job is gone. Any other verdict, an error or no approval model shows the card instead; it never saves silently. Steering or correcting Hermes while it is still working on that message also brings the card, since you may have changed your mind. |
+| Hermes suggested | Hermes proposed it, and it only messages you | Nothing is saved while Hermes works. When its reply is done, one card (**Schedule these jobs?** when it holds several) lists every job it proposed in that turn, however many steps it took. The CLI, TUI and Desktop give each job its own checkbox; on messaging platforms the buttons allow or deny the whole card. In the CLI, TUI and Desktop one line then says which jobs were saved, left out or could not be saved. Hermes learns your answer at your next message. A turn you stop or that fails shows no card: its proposals are dropped and Hermes is told so. |
+| Acts outward | It can post somewhere other than your own chat, runs a script (its code is shown), or uses toolsets that write, run code or reach your apps | Its own card every time, with the reason it asks. **Always allow new jobs** never covers it. |
+
+A job Hermes makes without naming toolsets, and that only messages you, runs with the read-only toolsets among `web`, `search`, `x_search`, `vision` and `session_search` that your `cron` platform has enabled (no MCP servers; none enabled means no tools), so its tier is true of the job that runs. Narrowing the `cron` platform later narrows these jobs too, and widening it never gives one more than you approved. Once you change a job's toolsets yourself, it runs with that list as is. One that needs more (terminal, files, a browser, an MCP server) has to name those toolsets, and then counts as acting outward. Each card says why it appeared (quoting what you said), when the job runs and when it stops (`1 run only`, `3 runs, last ...`, `runs until you stop it`), the model it runs on, and who sees the result.
+
+**Deny** saves nothing. **Always allow new jobs** is permanent: it is stored as `cron_create` in `command_allowlist` in `config.yaml` and holds in every later session until you delete that entry (**Allow for this chat** lasts only for the session). It stops the *Hermes suggested* cards: those jobs save at once and Hermes says in one line what it saved. It still asks for jobs that act outward, and for every edit. **Change this job?** lists each change to an existing job's prompt, schedule, runs, delivery, monitor, script, toolsets, working directory or model as old → new, and also asks before Hermes resumes a job you paused; pausing, running and removing never ask. A card answered after the run time it showed has passed saves nothing; when that run comes before the card's own deadline, the card says *Answer before …*.
+
+Cards do not follow `approvals.mode`: with approvals off or yolo, new jobs and edits still ask. Where nobody can answer a card (a cron run that may schedule, `hermes chat -q`, kanban workers, the API server and other unattended platforms) jobs save at once, as before, and Hermes is not told to propose any. Jobs you create from the CLI, the dashboard or Desktop's Scheduled Jobs page never ask. Paused jobs are listed everywhere (`/cron list` in chat, `hermes cron list`, the dashboard), tagged paused.
+
+To keep Hermes to the jobs you ask for:
+
+```yaml
+cron:
+  proactive: false   # default: true
+```
+
+This withholds the instruction to propose jobs, starting with the next session. Asking for a reminder still works and goes through the tiers above.
+
+It also stops new suggested automations (`/suggestions`) from being added on their own, for example when an installed skill offers a schedule or a plugin proposes one. The setting is read from the profile the suggestion would be saved to, at the moment it is saved, so an offer that started under another profile is not added after you switch. A value Hermes cannot read as on or off (`proactive: maybe`) counts as off until you fix it. `/suggestions catalog` still adds the starters you asked for, and pending suggestions stay listed.
+
 **Tip**
 
 **Which model does a cron job run on?** Resolution at fire time is: per-job pin → `cron.model` in `config.yaml` → the main agent model from `hermes model`.
@@ -20431,6 +20458,8 @@ The rows show in `hermes cron runs <job>` and in the dashboard/Desktop run histo
 
 When an external scheduler provider is active (managed cron on hosted deployments), the gateway also runs a catch-up sweep: a job whose scheduled time passed with no fire delivered — and whose grace window has elapsed — is claimed and run locally, so an outage in the fire hand-off costs minutes instead of the whole day. The sweep is de-duplicated against late scheduler retries by the same store claim used for normal fires.
 
+When a profile is configured to use an external scheduler, the Desktop **Routines** page lists its active routines under **External scheduler** instead of **Scheduled**. This is not a warning: Hermes has no local record of whether that scheduler holds the next run. On a host with more than one profile the built-in scheduler runs the jobs, so they stay under **Scheduled**.
+
 ```yaml
 cron:
   misfire_grace_minutes: 10   # wait this long for the scheduler's own retries
@@ -20556,7 +20585,7 @@ synchronous execution automatically.
 
 ## Toolsets available to cron jobs
 
-Cron runs each job in a fresh agent session with no chat platform attached. By default the cron agent gets **the toolset you configured for the `cron` platform in `hermes tools`** — not the CLI default, not everything under the sun.
+Cron runs each job in a fresh agent session with no chat platform attached. By default the cron agent gets **the toolset you configured for the `cron` platform in `hermes tools`** — not the CLI default, not everything under the sun. The exception is a job Hermes creates itself that only messages you: unless it names toolsets, it is saved with only the [read-only toolsets](#jobs-hermes-schedules-for-you) among those.
 
 ```bash
 hermes tools
@@ -20569,9 +20598,11 @@ Tighter per-job control is available via the `enabled_toolsets` field on `cronjo
 ```text
 cronjob_manage(action="create", name="weekly-news-summary",
         schedule="every sunday 9am",
-        enabled_toolsets=["web", "file"],      # just web + file, no terminal/browser/etc.
+        enabled_toolsets=["web", "file", "no_mcp"],  # just web + file, no terminal/browser/MCP
         prompt="Summarize this week's AI news: ...")
 ```
+
+A non-empty list also gets every enabled MCP server, unless it names specific servers (then only those) or includes `no_mcp` (then none). An empty list (`[]`) means no tools at all.
 
 When `enabled_toolsets` is set on a job it wins; otherwise the `hermes tools` cron-platform config wins; otherwise Hermes falls back to the built-in defaults. If the cron-platform toolset config cannot be read at all (for example a malformed `platform_toolsets` block in `config.yaml`), the run fails with a recorded error instead of quietly running with every tool — check `hermes cron list` / `hermes cron doctor`. This matters for cost control: carrying `browser`, `delegation` into every tiny "fetch news" job bloats the tool-schema prompt on every LLM call.
 
@@ -63545,6 +63576,13 @@ Reconcile arms missing/changed-time jobs and cancels orphans. A missed
 provision (transient NAS error) self-heals on the next reconcile. There is **no
 periodic wake** of a sleeping agent — that would negate scale-to-zero.
 
+The agent keeps no record of what NAS holds. It asks for the full armed list only
+from a cold provider, before that reconcile arms anything, and the provider's own
+map is per process. `GET /api/cron/jobs` therefore only marks jobs configured to use
+an external scheduler (`external_scheduler: true`), and only on a single-profile host
+where the built-in ticker has not run lately. It loads no provider and makes no NAS
+call.
+
 ## Config (agent side)
 
 All non-secret (`cron.chronos.*` in `config.yaml`); the agent holds no scheduler
@@ -79333,13 +79371,15 @@ Public imports from `hermes_sdk` and its submodules.
 [`SettingsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#settings-service), [`SetupContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#setup-context),
 [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#skill-info), [`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service),
 [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`BlueprintSlot`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#blueprint-slot),
-[`CronExecution`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-execution), [`IdleTaskRun`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#idle-task-run),
+[`CronExecution`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-execution), [`CuratedMemory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory),
+[`EventService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#event-service), [`IdleTaskRun`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#idle-task-run),
 [`MediaKind`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#media-kind), [`NativeImage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#native-image),
 [`OAuthFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-failure), [`OAuthState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-state),
 [`PluginInventory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#plugin-inventory),
 [`RegisteredPlugin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-plugin),
 [`RegisteredTool`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#registered-tool), [`SpeechAudio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-audio),
-[`SpeechSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-settings), [`Transcript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript)
+[`SpeechSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-settings), [`Transcript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#transcript),
+[`is_default_soul`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#is_default_soul)
 
 ## [Model providers and CLI logins](https://hermesagent.com/docs/developer-guide/plugins/sdk/models)
 
@@ -79510,16 +79550,23 @@ Public imports from `hermes_sdk` and its submodules.
 ## [Gateway platforms](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform)
 
 [`ApprovalCard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#approval-card), [`Attachment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#attachment),
-[`ButtonHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-handler), [`ButtonPress`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-press),
-[`CardAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#card-adapter), [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info),
-[`ClarifyCard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#clarify-card), [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch),
-[`HttpMethod`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#http-method), [`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#inbound),
-[`Media`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#media), [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound),
-[`Platform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter),
-[`PluginAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#plugin-adapter), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt),
-[`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure), [`RouteHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-handler),
-[`RouteRequest`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-request), [`RouteResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-response),
-[`VoiceTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#voice-transport), [`button_data`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button_data)
+[`Authorized`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#authorized), [`ButtonHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-handler),
+[`ButtonPress`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button-press), [`CardAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#card-adapter),
+[`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info), [`ClarifyCard`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#clarify-card),
+[`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`EditTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#edit-transport),
+[`HomeChat`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#home-chat), [`HttpMethod`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#http-method),
+[`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#inbound), [`Media`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#media),
+[`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Platform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform),
+[`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter),
+[`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings),
+[`PlatformTraits`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-traits), [`PluginAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#plugin-adapter),
+[`ProcessingTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#processing-transport), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt),
+[`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure), [`ReportStatus`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-status),
+[`RouteHandler`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-handler), [`RouteRequest`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-request),
+[`RouteResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#route-response), [`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy),
+[`TypingTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#typing-transport),
+[`VoiceTransport`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#voice-transport), [`button_data`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#button_data),
+[`is_silent`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#is_silent), [`strip_silence_marker`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#strip_silence_marker)
 
 ## [Provider interfaces](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers)
 
@@ -79547,7 +79594,7 @@ Public imports from `hermes_sdk` and its submodules.
 [`UIElement`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#uielement), [`VideoGenProvider`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#video-gen-provider),
 [`WebSearchProvider`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#web-search-provider),
 [`error_response`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#error_response), [`image_result`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#image_result),
-[`is_page_value`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#is_page_value),
+[`interrupted`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#interrupted), [`is_page_value`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#is_page_value),
 [`normalize_reference_images`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#normalize_reference_images),
 [`resolve_aspect_ratio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#resolve_aspect_ratio),
 [`resolve_output_format`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#resolve_output_format),
@@ -79573,11 +79620,12 @@ Public imports from `hermes_sdk` and its submodules.
 
 ## [Testing a plugin offline](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing)
 
-[`FakeLlm`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-llm), [`FakeOAuth`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-oauth),
-[`FakePolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-policy), [`FakeRedaction`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-redaction),
-[`FakeSecrets`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-secrets), [`FakeServices`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-services),
-[`FakeSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-session), [`FakeSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-settings),
-[`FakeState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-state), [`TestHost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#test-host)
+[`FakeEvents`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-events), [`FakeLlm`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-llm),
+[`FakeOAuth`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-oauth), [`FakePolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-policy),
+[`FakeRedaction`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-redaction), [`FakeSecrets`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-secrets),
+[`FakeServices`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-services), [`FakeSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-session),
+[`FakeSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-settings), [`FakeState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-state),
+[`TestHost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#test-host)
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk
 
@@ -79596,9 +79644,10 @@ Part of the [Python plugin SDK reference](https://hermesagent.com/docs/developer
 
 ## CliArgument
 
-One declared positional or long option.
+One declared positional, long option or one-letter option.
 
-A flag is `False` unless supplied. A `negatable` flag also accepts
+`--long-name` and `-y` are options; any other name is a positional. The handler reads the
+value under the name without its dashes. Hermes reads `-h`, `-p`, `-c` and `-r` itself. A flag is `False` unless supplied. A `negatable` flag also accepts
 `--no-<name>` and is `None` unless supplied. `kind` converts each value.
 `choices` and `default` use converted values. `optional` applies only to a
 positional. `repeat` collects every option occurrence into a tuple.
@@ -79622,6 +79671,22 @@ CliArgument(
 ```
 
 See [`CliValue`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-value).
+
+### CliArgument.is_option
+
+Whether the name declares an option rather than a positional.
+
+```python
+CliArgument.is_option: bool
+```
+
+### CliArgument.dest
+
+The key the handler reads this value under.
+
+```python
+CliArgument.dest: str
+```
 
 ## CliContext
 
@@ -79684,8 +79749,10 @@ class CliUI: ...
 
 Pick one choice and return its value. `None` when canceled or when there are no choices.
 
+`description` stays on screen above the list. `searchable` lets `/` filter it.
+
 ```python
-CliUI.choose(title: str, choices: Sequence[Choice], *, selected: str = '') -> str | None
+CliUI.choose(title: str, choices: Sequence[Choice], *, selected: str = '', description: str = '', searchable: bool = False) -> str | None
 ```
 
 See [`Choice`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#choice).
@@ -79720,8 +79787,11 @@ CliUI.confirm(prompt: str, *, default: bool = False) -> bool
 
 Pick one model from the supplied identifiers.
 
+With `provider`, the provider ID that serves them, the list shows Hermes' prices and an
+expensive choice asks for confirmation.
+
 ```python
-CliUI.prompt_model(models: Sequence[str], *, current: str = '', title: str = 'Select model:') -> str | None
+CliUI.prompt_model(models: Sequence[str], *, current: str = '', title: str = 'Select model:', provider: str | None = None) -> str | None
 ```
 
 ## CommandContext
@@ -81142,10 +81212,11 @@ InterruptedCleanup(
     failure_retryable: bool | None = None,
     failure_resets_at: int | float | None = None,
     failure_attempts: int | None = None,
+    conversation_id: ConversationId | None = None,
 )
 ```
 
-See [`SessionId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#session-id), [`TaskId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#task-id), [`TurnId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#turn-id).
+See [`SessionId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#session-id), [`TaskId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#task-id), [`TurnId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#turn-id), [`ConversationId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#conversation-id).
 
 ## InvalidResult
 
@@ -82086,10 +82157,11 @@ TurnEnded(
     failure_retryable: bool | None = None,
     failure_resets_at: int | float | None = None,
     failure_attempts: int | None = None,
+    conversation_id: ConversationId | None = None,
 )
 ```
 
-See [`SessionId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#session-id), [`TaskId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#task-id), [`TurnId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#turn-id).
+See [`SessionId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#session-id), [`TaskId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#task-id), [`TurnId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#turn-id), [`ConversationId`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#conversation-id).
 
 ## TurnId
 
@@ -83971,6 +84043,7 @@ OAuthPKCEConfig(
     oidc_nonce: bool = False,
     allow_manual_callback_paste: bool = True,
     subject_extra_keys: tuple[str, ...] = ('sub',),
+    redirect_tls: bool = False,
 )
 ```
 
@@ -84207,6 +84280,24 @@ A received file saved on this machine.
 Attachment(path: str, mime_type: str, text_inlined: bool | None = None)
 ```
 
+## Authorized
+
+Asks whether the gateway's allowlists and pairings admit a sender of this platform.
+
+`from hermes_sdk.platform import Authorized`
+
+```python
+class Authorized(Protocol): ...
+```
+
+### Authorized.__call__
+
+`False` also when Hermes cannot tell or the connection has closed.
+
+```python
+Authorized.__call__(user_id: str, chat_type: str = 'dm', chat_id: str | None = None) -> bool
+```
+
 ## ButtonHandler
 
 Handles an authorized button tap. Returned text answers the tap.
@@ -84293,7 +84384,15 @@ CardAdapter.send_animation(chat_id: str, animation_url: str, caption: str | None
 Send a local audio file as a voice message.
 
 ```python
-CardAdapter.send_voice(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, **kwargs: object) -> SendResult
+CardAdapter.send_voice(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, is_voice: bool | None = None, **kwargs: object) -> SendResult
+```
+
+### CardAdapter.play_tts
+
+Send a spoken reply, which is always a voice note.
+
+```python
+CardAdapter.play_tts(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, **kwargs: object) -> SendResult
 ```
 
 ### CardAdapter.send_video
@@ -84383,6 +84482,84 @@ Dispatch = Callable[[Inbound], Awaitable[None]]
 
 See [`Inbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#inbound).
 
+## EditTransport
+
+Changes and removes messages it sent. Hermes finds these methods on the transport.
+
+`from hermes_sdk.platform import EditTransport`
+
+```python
+class EditTransport(PlatformAdapter, Protocol): ...
+```
+
+See [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### EditTransport.connect
+
+Open the connection and start listening. Return whether it succeeded.
+
+```python
+EditTransport.connect(dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool) -> bool
+```
+
+See [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure).
+
+### EditTransport.disconnect
+
+Stop listening and close the connection.
+
+```python
+EditTransport.disconnect() -> None
+```
+
+### EditTransport.send
+
+Deliver one message and return its receipt.
+
+```python
+EditTransport.send(message: Outbound) -> Receipt
+```
+
+See [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### EditTransport.get_chat_info
+
+Look up a chat's name and kind.
+
+```python
+EditTransport.get_chat_info(chat_id: str) -> ChatInfo
+```
+
+See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
+
+### EditTransport.edit
+
+Replace a message's text. `final` marks the last edit of a streamed reply.
+
+```python
+EditTransport.edit(chat_id: str, message_id: str, text: str, *, final: bool) -> Receipt
+```
+
+See [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### EditTransport.delete
+
+Remove a message. Return whether it is gone.
+
+```python
+EditTransport.delete(chat_id: str, message_id: str) -> bool
+```
+
+## HomeChat
+
+The chat where Hermes sends proactive messages for a platform.
+
+`from hermes_sdk.platform import HomeChat`
+
+```python
+HomeChat(chat_id: str, name: str = 'Home', thread_id: str | None = None)
+```
+
 ## HttpMethod
 
 HTTP methods a plugin route can serve.
@@ -84413,6 +84590,13 @@ Inbound(
     reply_to: str | None = None,
     media: tuple[Attachment, ...] = (),
     kind: Literal['text', 'command', 'photo', 'video', 'voice', 'audio', 'document', 'sticker', 'location'] = 'text',
+    user_id_alt: str | None = None,
+    allow_gateway_control: bool | None = None,
+    reply_expected: bool | None = None,
+    channel_prompt: str | None = None,
+    reply_to_text: str | None = None,
+    reply_to_author_id: str | None = None,
+    is_own_message: bool = False,
 )
 ```
 
@@ -84425,7 +84609,12 @@ A file or URL to send. `source` is a path unless `kind` ends in `_url`.
 `from hermes_sdk.platform import Media`
 
 ```python
-Media(kind: Literal['image', 'image_url', 'voice', 'video', 'document', 'animation_url'], source: str, filename: str | None = None)
+Media(
+    kind: Literal['image', 'image_url', 'voice', 'video', 'document', 'animation_url'],
+    source: str,
+    filename: str | None = None,
+    is_voice: bool = False,
+)
 ```
 
 ## Outbound
@@ -84441,6 +84630,9 @@ Outbound(
     reply_to: str | None = None,
     thread_id: str | None = None,
     payload: Media | ApprovalCard | ClarifyCard | None = None,
+    metadata: Mapping[str, object] | None = None,
+    origin: str | None = None,
+    interim: bool = False,
 )
 ```
 
@@ -84455,12 +84647,34 @@ Declare a gateway transport for one profile.
 `dispatch` and `report_failure` on every connect; both stop working once that
 connection ends. Set `cards` when `send` renders approval and clarification buttons.
 
+`available`, `create`, `configured`, `credential` and `standalone_send` also receive the
+platform's `PlatformSettings` when they declare one more required parameter or annotate it
+as `PlatformSettings`.
+
+`configured` says whether the user has set the platform up. `seed` returns `extra` settings
+read from the environment; they win over `config.yaml`. `home_channel_env` names the
+variable with the chat for proactive messages; `<NAME>_NAME` and `<NAME>_THREAD_ID` add to it.
+`setup` runs in `hermes gateway setup` in place of the standard questions.
+
+`allowed_users_env`, `allow_all_env`, `allow_bots_env` and `group_allowed_chats_env` name the
+variables of the gateway's own allowlists, which refuse everyone when empty.
+`allowlist_suppresses_pairing` gives unknown senders no pairing code once an allowlist is set.
+
 `access_policy` drops inbound messages that the platform's `dm_policy`, `group_policy`,
 `allow_from` and `group_allow_from` settings refuse, before the gateway's own
-allowlists run. A missing policy means `pairing`. An `open` policy needs
-`GATEWAY_ALLOW_ALL_USERS` or `<NAME>_ALLOW_ALL_USERS`, or the gateway refuses to start.
+allowlists run. A setting the user left out comes from `dm_policy_env`, `group_policy_env`,
+`allowed_users_env` or `group_allowed_chats_env`. A missing policy means `pairing`. An `open`
+policy needs `GATEWAY_ALLOW_ALL_USERS` or `allow_all_env`, which defaults to
+`<NAME>_ALLOW_ALL_USERS`, or the gateway refuses to start.
 `streaming_voice` plays spoken replies while they are generated; `create` must then
 return a `VoiceTransport`.
+
+`standalone_send` delivers one message without a connected transport, for example from a
+scheduled job in another process; `send_policy` widens when it is used. `parse_target` turns
+a target the user typed into a chat ID and thread ID, or returns `None`.
+
+`credential` returns the account the transport signs in with. Hermes keeps only a hash of it
+and refuses to connect a second profile to the same account.
 
 `from hermes_sdk.platform import Platform`
 
@@ -84469,14 +84683,30 @@ return a `VoiceTransport`.
 class Platform:
     name: str
     label: str
-    available: Callable[[], bool] | Callable[[Services], bool]
-    create: Callable[[Services], PlatformAdapter]
+    available: Callable[[], bool] | Callable[[Services], bool] | Callable[[Services, PlatformSettings], bool]
+    create: Callable[[Services], PlatformAdapter] | Callable[[Services, PlatformSettings], PlatformAdapter]
     cards: bool = False
     access_policy: bool = False
     streaming_voice: bool = False
+    configured: Callable[[], bool] | Callable[[Services], bool] | Callable[[Services, PlatformSettings], bool] | None = None
+    seed: Callable[[Services], Mapping[str, object]] | None = None
+    home_channel_env: str = ''
+    allowed_users_env: str = ''
+    allow_all_env: str = ''
+    allow_bots_env: str = ''
+    group_allowed_chats_env: str = ''
+    dm_policy_env: str = ''
+    group_policy_env: str = ''
+    allowlist_suppresses_pairing: bool = False
+    credential: Callable[[Services], str | None] | Callable[[Services, PlatformSettings], str | None] | None = None
+    standalone_send: Callable[[Services, Outbound], Receipt | Awaitable[Receipt]] | Callable[[Services, Outbound, PlatformSettings], Receipt | Awaitable[Receipt]] | None = None
+    send_policy: SendPolicy | None = None
+    parse_target: Callable[[str], tuple[str, str | None] | None] | None = None
+    setup: Callable[[CliContext], None] | None = None
+    traits: PlatformTraits = PlatformTraits()
 ```
 
-See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services), [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter), [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt), [`SendPolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#send-policy), [`CliContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-context), [`PlatformTraits`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-traits).
 
 ## PlatformAdapter
 
@@ -84526,6 +84756,50 @@ PlatformAdapter.get_chat_info(chat_id: str) -> ChatInfo
 
 See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
 
+## PlatformSettings
+
+One platform's own `platforms.<name>` section with its environment values applied. Read-only.
+
+`from hermes_sdk.platform import PlatformSettings`
+
+```python
+PlatformSettings(
+    enabled: bool = False,
+    token: str | None = None,
+    api_key: str | None = None,
+    home_channel: HomeChat | None = None,
+    reply_to_mode: str = 'first',
+    typing_indicator: bool = True,
+    typing_status_text: str | None = None,
+    extra: Mapping[str, object] = _empty(),
+)
+```
+
+See [`HomeChat`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#home-chat).
+
+## PlatformTraits
+
+Facts about the platform that change how Hermes formats and paces messages.
+
+`from hermes_sdk.platform import PlatformTraits`
+
+```python
+PlatformTraits(
+    *,
+    max_message_length: int = 0,
+    splits_long_messages: bool = False,
+    supports_message_editing: bool = True,
+    display_tier: Literal['', 'high', 'medium', 'low', 'minimal'] = '',
+    platform_hint: str = '',
+    emoji: str = '',
+    command_prefix: str = '/',
+    pii_safe: bool = False,
+    thread_reply_anchor: bool = False,
+    opus_voice: bool = False,
+    listen_port: tuple[str, int] | None = None,
+)
+```
+
 ## PluginAdapter
 
 The gateway's side of a plugin transport. Hermes builds it; plugins implement `PlatformAdapter`.
@@ -84533,7 +84807,7 @@ The gateway's side of a plugin transport. Hermes builds it; plugins implement `P
 `from hermes_sdk.platform import PluginAdapter`
 
 ```python
-PluginAdapter(config: PlatformConfig, platform: Platform, transport: PlatformAdapter)
+PluginAdapter(config: PlatformConfig, platform: Platform, transport: PlatformAdapter, policy_env: PolicyEnv = PolicyEnv())
 ```
 
 See [`Platform`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform), [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
@@ -84625,7 +84899,81 @@ PluginAdapter.send_video(chat_id: str, video_path: str, caption: str | None = No
 Send a local audio file as a voice message.
 
 ```python
-PluginAdapter.send_voice(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, **kwargs: object) -> SendResult
+PluginAdapter.send_voice(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, is_voice: bool | None = None, **kwargs: object) -> SendResult
+```
+
+### PluginAdapter.play_tts
+
+Send a spoken reply, which is always a voice note.
+
+```python
+PluginAdapter.play_tts(chat_id: str, audio_path: str, caption: str | None = None, reply_to: str | None = None, metadata: Mapping[str, object] | None = None, **kwargs: object) -> SendResult
+```
+
+## ProcessingTransport
+
+Marks the message Hermes is working on, for example with a reaction.
+
+`from hermes_sdk.platform import ProcessingTransport`
+
+```python
+class ProcessingTransport(PlatformAdapter, Protocol): ...
+```
+
+See [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### ProcessingTransport.connect
+
+Open the connection and start listening. Return whether it succeeded.
+
+```python
+ProcessingTransport.connect(dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool) -> bool
+```
+
+See [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure).
+
+### ProcessingTransport.disconnect
+
+Stop listening and close the connection.
+
+```python
+ProcessingTransport.disconnect() -> None
+```
+
+### ProcessingTransport.send
+
+Deliver one message and return its receipt.
+
+```python
+ProcessingTransport.send(message: Outbound) -> Receipt
+```
+
+See [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### ProcessingTransport.get_chat_info
+
+Look up a chat's name and kind.
+
+```python
+ProcessingTransport.get_chat_info(chat_id: str) -> ChatInfo
+```
+
+See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
+
+### ProcessingTransport.processing_started
+
+A turn began for this message.
+
+```python
+ProcessingTransport.processing_started(chat_id: str, message_id: str | None) -> None
+```
+
+### ProcessingTransport.processing_finished
+
+The turn ended.
+
+```python
+ProcessingTransport.processing_finished(chat_id: str, message_id: str | None, outcome: Literal['success', 'failure', 'cancelled']) -> None
 ```
 
 ## Receipt
@@ -84640,6 +84988,12 @@ Receipt(
     message_id: str | None = None,
     error: str | None = None,
     retry_after: float | None = None,
+    delivered_ids: tuple[str, ...] = (),
+    final: bool = True,
+    uncertain: bool = False,
+    never_sent: bool = False,
+    link_fallback: bool = False,
+    delivered_text: str | None = None,
 )
 ```
 
@@ -84659,6 +85013,24 @@ Report why the listener stopped. `retryable` lets the gateway reconnect.
 
 ```python
 ReportFailure.__call__(reason: str, *, retryable: bool) -> None
+```
+
+## ReportStatus
+
+Shows the connection's state in `hermes gateway status` without ending the connection.
+
+`from hermes_sdk.platform import ReportStatus`
+
+```python
+class ReportStatus(Protocol): ...
+```
+
+### ReportStatus.__call__
+
+Report `retrying` while the transport reconnects by itself, then `connected`.
+
+```python
+ReportStatus.__call__(status: Literal['connected', 'retrying'], reason: str | None = None) -> None
 ```
 
 ## RouteHandler
@@ -84698,6 +85070,83 @@ A plugin route's reply.
 
 ```python
 RouteResponse(status: int = 200, body: str | bytes = '', content_type: str = 'text/plain')
+```
+
+## SendPolicy
+
+When Hermes sends through `Platform.standalone_send` although the gateway is running.
+
+Without a policy it does so only when no gateway in the process has the platform connected.
+
+`from hermes_sdk.platform import SendPolicy`
+
+```python
+SendPolicy(
+    *,
+    media: bool = False,
+    captionable: bool = False,
+    all_sends: bool = False,
+    while_disabled: bool = False,
+    max_length: int = 0,
+)
+```
+
+## TypingTransport
+
+Shows that Hermes is working. Hermes finds this method on the transport.
+
+`from hermes_sdk.platform import TypingTransport`
+
+```python
+class TypingTransport(PlatformAdapter, Protocol): ...
+```
+
+See [`PlatformAdapter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-adapter).
+
+### TypingTransport.connect
+
+Open the connection and start listening. Return whether it succeeded.
+
+```python
+TypingTransport.connect(dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool) -> bool
+```
+
+See [`Dispatch`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#dispatch), [`ReportFailure`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#report-failure).
+
+### TypingTransport.disconnect
+
+Stop listening and close the connection.
+
+```python
+TypingTransport.disconnect() -> None
+```
+
+### TypingTransport.send
+
+Deliver one message and return its receipt.
+
+```python
+TypingTransport.send(message: Outbound) -> Receipt
+```
+
+See [`Outbound`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#outbound), [`Receipt`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#receipt).
+
+### TypingTransport.get_chat_info
+
+Look up a chat's name and kind.
+
+```python
+TypingTransport.get_chat_info(chat_id: str) -> ChatInfo
+```
+
+See [`ChatInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#chat-info).
+
+### TypingTransport.typing
+
+Show or clear the indicator. Hermes repeats `active=True` every few seconds.
+
+```python
+TypingTransport.typing(chat_id: str, active: bool, *, thread_id: str | None) -> None
 ```
 
 ## VoiceTransport
@@ -84784,6 +85233,28 @@ Raises `ValueError` when the data exceeds Telegram's 64-byte limit.
 
 ```python
 button_data(prefix: str, payload: str) -> str
+```
+
+## is_silent
+
+Whether a reply says only that the agent has nothing to send, such as `NO_REPLY`.
+
+`autonomous` also accepts a marker with a short note, as scheduled jobs and webhooks write it.
+
+`from hermes_sdk.platform import is_silent`
+
+```python
+is_silent(text: str, *, autonomous: bool = False) -> bool
+```
+
+## strip_silence_marker
+
+Drop a silence marker on the last line of a real reply. A bare marker stays as it is.
+
+`from hermes_sdk.platform import strip_silence_marker`
+
+```python
+strip_silence_marker(text: str) -> str
 ```
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/platform
@@ -85116,6 +85587,8 @@ See [`Presenter`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surfa
 
 Add text or a renderer receiving a PromptSession. Oversize sections are skipped.
 
+A renderer that declares a `services` parameter also receives this activation's Services.
+
 ```python
 Plugin.system_prompt_section(id: str, content: surface.PromptContent, *, max_chars: int = 4000) -> None
 ```
@@ -85178,9 +85651,13 @@ Declare a tool. The toolset defaults to the plugin ID. Keep an existing toolset
 name to preserve user selections. The display icon and environment names describe
 the tool; only `available` controls listing. Hermes supplies the first `ToolCall`.
 
+`default_platforms` names the platforms where the tool starts enabled until the user saves
+a choice in `hermes tools`. A toolset is limited this way only when each of its tools
+names platforms; without it the tool starts enabled everywhere.
+
 ```python
-Plugin.tool(fn: _F, *, available: Callable[[], bool] | Callable[[Services], bool] | None = None, toolset: str | None = None, summary: str = '', emoji: str = '', requires_env: tuple[str, ...] = ()) -> _F
-Plugin.tool(*, available: Callable[[], bool] | Callable[[Services], bool] | None = None, toolset: str | None = None, summary: str = '', emoji: str = '', requires_env: tuple[str, ...] = ()) -> Callable[[_F], _F]
+Plugin.tool(fn: _F, *, available: Callable[[], bool] | Callable[[Services], bool] | None = None, toolset: str | None = None, summary: str = '', emoji: str = '', requires_env: tuple[str, ...] = (), default_platforms: Sequence[str] | None = None) -> _F
+Plugin.tool(*, available: Callable[[], bool] | Callable[[Services], bool] | None = None, toolset: str | None = None, summary: str = '', emoji: str = '', requires_env: tuple[str, ...] = (), default_platforms: Sequence[str] | None = None) -> Callable[[_F], _F]
 ```
 
 See [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services).
@@ -85235,6 +85712,8 @@ Plugin.declarations() -> dict[str, list[str]]
 The calling chat and its optional task. A task can change within one chat.
 
 Outside a chat the session ID is empty. Without a task, `task_id` is `None`.
+`conversation_id` stays the same when compression moves a chat to a new session ID.
+`user_task` is the user's request the agent is working on. Each is `None` when the caller gave none.
 
 `from hermes_sdk import ToolCall`
 
@@ -85243,6 +85722,8 @@ Outside a chat the session ID is empty. Without a task, `task_id` is `None`.
 class ToolCall:
     session_id: str
     task_id: str | None = None
+    conversation_id: str | None = field(default=None, kw_only=True)
+    user_task: str | None = field(default=None, kw_only=True)
 ```
 
 ### ToolCall.services
@@ -85312,14 +85793,19 @@ _Event = TypeVar('_Event')
 _Answer = TypeVar('_Answer')
 Handler = Callable[[HookContext, _Event], _Answer]
 RpcHandler = Callable[[RpcContext, Mapping[str, object]], object]
+_SHORT_OPTION = re.compile('-[A-Za-z]')
+_HOST_SHORT_OPTIONS = frozenset({'-h', '-p', '-c', '-r'})
 CliScalar = str | int | float | bool
 CliValue = CliScalar | tuple[CliScalar, ...] | None
 SlashHandler = Callable[[CommandContext, str], str | None | Awaitable[str | None]]
 CliHandler = Callable[[CliContext, Mapping[str, CliValue]], str | CliResult | None]
 IdleHandler = Callable[[Services, 'IdleTaskRun'], str | None]
 Extension = SlashCommand | CliCommand | Skill | AuxiliaryTask | Rpc | LocaleDir | IdleTask
-_GATEWAY_ADAPTER_EXPORTS = frozenset({'ApprovalCard', 'Attachment', 'ButtonPress', 'ChatInfo', 'ClarifyCard', 'Dispatch', 'Inbound', 'Media', 'Outbound', 'PlatformAdapter', 'Receipt', 'ReportFailure', 'RouteRequest', 'RouteResponse', 'VoiceTransport'})
+_GATEWAY_ADAPTER_EXPORTS = frozenset({'ApprovalCard', 'Attachment', 'Authorized', 'ButtonPress', 'ChatInfo', 'ClarifyCard', 'Dispatch', 'EditTransport', 'HomeChat', 'Inbound', 'Media', 'Outbound', 'PlatformAdapter', 'PlatformSettings', 'ProcessingTransport', 'Receipt', 'ReportFailure', 'ReportStatus', 'RouteRequest', 'RouteResponse', 'TypingTransport', 'VoiceTransport'})
 _PLUGIN_ADAPTER_EXPORTS = frozenset({'PluginAdapter', 'CardAdapter'})
+_ENV_NAME = re.compile('[A-Z][A-Z0-9_]*')
+_ENV_FIELDS = ('home_channel_env', 'allowed_users_env', 'allow_all_env', 'allow_bots_env', 'group_allowed_chats_env', 'dm_policy_env', 'group_policy_env')
+_CALLBACK_FIELDS = ('available', 'create', 'configured', 'seed', 'credential', 'standalone_send', 'parse_target', 'setup')
 ButtonHandler = Callable[[Services, 'ButtonPress'], str | None | Awaitable[str | None]]
 RouteHandler = Callable[[Services, 'RouteRequest'], 'RouteResponse | Awaitable[RouteResponse]']
 HttpMethod = Literal['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
@@ -85327,6 +85813,7 @@ _PREFIX = re.compile('[a-z][a-z0-9-]{3,15}')
 _PATH = re.compile('(?:/[A-Za-z0-9._~-]+|/\\{[a-z_][a-z0-9_]*\\})+')
 _TELEGRAM_DATA_BYTES = 64
 Provider = BrowserProvider | BrowserPageBackend | ModelProvider | ImageGenProvider | TTSProvider | TerminalEnvironmentProvider | TranscriptionProvider | VideoGenProvider | ProviderProfile | ContextEngine | ContextReferenceProvider | DelegationProvider | WebSearchProvider | SecretSource | ComputerUseProvider
+_remote_interrupt: Callable[[], bool] | None = None
 ```
 
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/plugin
@@ -87675,6 +88162,18 @@ Uniform success dict; `extra` keys are added without overriding standard ones.
 image_result(*, image: str, model: str, prompt: str, aspect_ratio: str, provider: str, modality: str = 'text', extra: Optional[dict[str, Any]] = None) -> dict[str, Any]
 ```
 
+## interrupted
+
+Whether the user asked the call running on this thread to stop. Poll it in long provider work.
+
+False outside a call from Hermes, and on a thread the provider started itself.
+
+`from hermes_sdk.providers import interrupted`
+
+```python
+interrupted() -> bool
+```
+
 ## is_page_value
 
 True when `value` is plain JSON data: built-in scalars, lists, and dicts keyed by strings.
@@ -88349,6 +88848,16 @@ MediaService.save_inbound(data: bytes, *, filename: str = '', mime_type: str = '
 
 See [`Attachment`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#attachment).
 
+### MediaService.max_inbound_bytes
+
+The largest received file the user lets Hermes hold in memory. `0` means no limit.
+
+Check a file's announced size before downloading it.
+
+```python
+MediaService.max_inbound_bytes() -> int
+```
+
 ### MediaService.accepts_images
 
 Whether the current model route accepts images inline in tool results.
@@ -88516,8 +89025,13 @@ See [`OAuthResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/s
 
 Run the browser sign-in in the user's terminal. Refused where nobody can answer it.
 
+`redirect_uri` replaces the declared one for this sign-in, for a user whose own OAuth app
+lists another. It must be `http` or `https` on `127.0.0.1` or `localhost` with a port; for
+`https` Hermes serves a temporary self-signed certificate that the browser warns about.
+`scopes` asks for fewer of the declared scopes, never for others.
+
 ```python
-OAuthService.sign_in(client: str, *, open_browser: bool = True, timeout: float | None = None) -> OAuthStatus
+OAuthService.sign_in(client: str, *, open_browser: bool = True, timeout: float | None = None, redirect_uri: str | None = None, scopes: Sequence[str] | None = None) -> OAuthStatus
 ```
 
 See [`OAuthStatus`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-status).
@@ -88537,7 +89051,14 @@ The stored sign-in for one declared client, without any token.
 `from hermes_sdk import OAuthStatus` or `from hermes_sdk.services import OAuthStatus`
 
 ```python
-OAuthStatus(client: str, state: OAuthState, expires_at: float | None = None)
+OAuthStatus(
+    client: str,
+    state: OAuthState,
+    expires_at: float | None = None,
+    scopes: tuple[str, ...] = (),
+    refreshable: bool = False,
+    revoked_reason: str | None = None,
+)
 ```
 
 See [`OAuthState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-state).
@@ -88623,6 +89144,24 @@ Translate an existing host cache path for the active terminal backend.
 PolicyService.cache_path(path: str) -> str
 ```
 
+### PolicyService.protected_paths
+
+Credential files and directories `check_write` refuses, sorted; a directory ends in a separator.
+
+`home` selects the user home to list. By default it covers each home Hermes guards.
+
+```python
+PolicyService.protected_paths(home: str | Path | None = None) -> tuple[str, ...]
+```
+
+### PolicyService.connected_platforms
+
+Messaging platforms this profile's running gateway reports connected, sorted. Empty when none runs.
+
+```python
+PolicyService.connected_platforms() -> tuple[str, ...]
+```
+
 ## PostedMessage
 
 A message this plugin posted in the session's chat. A refused post has `ok` False and an `error` code.
@@ -88649,12 +89188,12 @@ PostedMessage.edit(text: str) -> PostedMessage
 
 ## ProcessRole
 
-What the Hermes parent process is running as.
+What the Hermes parent process is running as. `serve`: a `hermes serve` or `hermes dashboard` backend.
 
 `from hermes_sdk import ProcessRole` or `from hermes_sdk.services import ProcessRole`
 
 ```python
-ProcessRole = Literal['gateway', 'tui', 'cli', 'worker']
+ProcessRole = Literal['gateway', 'tui', 'cli', 'worker', 'serve']
 ```
 
 ## Profiles
@@ -88691,6 +89230,36 @@ Mask only exact values registered for redaction in this profile.
 
 ```python
 RedactionService.redact_registered(text: str) -> str
+```
+
+### RedactionService.redact_value
+
+Copy a JSON value with secrets masked in its strings, keys and credential-named fields.
+
+Keys that become equal once masked are numbered, as in `*** (2)`, so no entry is lost.
+
+Tuples become lists. A structure Hermes cannot verify comes back as a placeholder. Raises
+`TypeError` or `ValueError` for a value that is not JSON or is too large.
+
+```python
+RedactionService.redact_value(value: object) -> Json
+```
+
+See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
+
+### RedactionService.proxy_error
+
+Text for a failed request that repeats no proxy credential.
+
+Pass the request's target URLs, and name a proxy your plugin chose with `proxy`. If a proxy
+that could have carried the request holds credentials, a path or a query, the answer names
+only the error type and the proxy host. Otherwise it is the error text after `redact`.
+
+A proxy URL with a login is also recognized among `urls`, but one without an `@` is not. A
+target with both an explicit port and an `@` in its path may be taken for such a proxy.
+
+```python
+RedactionService.proxy_error(exc: BaseException | str, *urls: str, proxy: str | None = None) -> str
 ```
 
 ## SecretsReader
@@ -88791,10 +89360,11 @@ class Services:
     cron: CronService
     mcp: McpService
     host_settings: HostSettings
+    events: EventService = field(default_factory=_unavailable_events)
     state: StateService = field(default_factory=_unavailable_state, kw_only=True)
 ```
 
-See [`SettingsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#settings-service), [`SecretsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#secrets-service), [`LlmService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#llm-service), [`RedactionService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#redaction-service), [`PolicyService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#policy-service), [`OAuthService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-service), [`SessionReader`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-reader), [`Backends`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#backends), [`HttpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#http-service), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts), [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`CronService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-service), [`McpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#mcp-service), [`HostSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#host-settings), [`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service).
+See [`SettingsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#settings-service), [`SecretsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#secrets-service), [`LlmService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#llm-service), [`RedactionService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#redaction-service), [`PolicyService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#policy-service), [`OAuthService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-service), [`SessionReader`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-reader), [`Backends`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#backends), [`HttpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#http-service), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts), [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`CronService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-service), [`McpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#mcp-service), [`HostSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#host-settings), [`EventService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#event-service), [`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service).
 
 ### Services.media
 
@@ -88872,6 +89442,24 @@ The plugin's existing profile-local data path. Create it before writing.
 ```python
 Services.data_dir: Path
 ```
+
+### Services.legacy_data_dir
+
+Where `ctx.state.data_dir` kept this plugin's files, for moving them to `data_dir`. Not created.
+
+```python
+Services.legacy_data_dir: Path
+```
+
+### Services.curated_memory
+
+Text of the serving profile's curated memory file, read-only. Empty when missing or unreadable.
+
+```python
+Services.curated_memory(target: CuratedMemory) -> str
+```
+
+See [`CuratedMemory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory).
 
 ### Services.profile_home
 
@@ -89177,6 +89765,19 @@ Read one public setting of a media provider registered by this plugin.
 SettingsService.provider(family: str, name: str, key: str, default: object = None) -> object
 ```
 
+### SettingsService.platform
+
+The `platforms.<name>` settings of a platform this plugin declared, read fresh each time.
+
+Raises `ValueError` for any other platform, and in `@plugin.setup`, which runs before
+Hermes registers the platform.
+
+```python
+SettingsService.platform(name: str) -> PlatformSettings
+```
+
+See [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings).
+
 ## SetupContext
 
 Profile services available before this plugin receives calls.
@@ -89315,6 +89916,38 @@ CronExecution(
 )
 ```
 
+## CuratedMemory
+
+`user`: the profile's `USER.md`. `memory`: the agent's own notes in `MEMORY.md`.
+
+`from hermes_sdk.services import CuratedMemory`
+
+```python
+CuratedMemory = Literal['user', 'memory']
+```
+
+## EventService
+
+Send this plugin's own events to connected Hermes clients.
+
+`from hermes_sdk.services import EventService`
+
+```python
+class EventService(Protocol): ...
+```
+
+### EventService.emit
+
+Broadcast `plugin.<plugin id>.<event>` with a JSON object to every connected client.
+
+`True` means Hermes accepted the event, not that a client was connected. Raises
+`ValueError` for an event name or plugin ID that cannot form one, and `TypeError` for a
+payload that is not JSON.
+
+```python
+EventService.emit(event: str, payload: Mapping[str, object] | None = None) -> bool
+```
+
 ## IdleTaskRun
 
 What the task function receives: plain data, so it crosses the isolated plugin host too (the plugin reaches its own `ctx` through the closure that registered the task).
@@ -89448,6 +90081,16 @@ Transcribed text and the provider that produced it.
 Transcript(text: str, provider: str)
 ```
 
+## is_default_soul
+
+Whether *text* is a `SOUL.md` Hermes wrote itself, current or older, that nobody edited.
+
+`from hermes_sdk.services import is_default_soul`
+
+```python
+is_default_soul(text: str) -> bool
+```
+
 Source: https://hermesagent.com/docs/developer-guide/plugins/sdk/services
 
 ---
@@ -89544,15 +90187,15 @@ See [`ApprovalRequest`](https://hermesagent.com/docs/developer-guide/plugins/sdk
 
 ## PromptContent
 
-Static text or a synchronous renderer of session-specific text.
+Static text or a synchronous renderer of session-specific text, optionally taking `services` too.
 
 `from hermes_sdk.surface import PromptContent`
 
 ```python
-PromptContent: TypeAlias = str | Callable[[PromptSession], str]
+PromptContent: TypeAlias = str | Callable[[PromptSession], str] | Callable[[PromptSession, Services], str]
 ```
 
-See [`PromptSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surface#prompt-session).
+See [`PromptSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/surface#prompt-session), [`Services`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#services).
 
 ## PromptSession
 
@@ -89775,6 +90418,16 @@ Optional interactive hook run by `hermes setup` after selection (prompt for toke
 ```python
 TerminalEnvironmentProvider.post_setup() -> None
 ```
+
+### TerminalEnvironmentProvider.post_setup_with_ui
+
+What `hermes setup` calls. Runs `post_setup`, with *ui* when the override declares it.
+
+```python
+TerminalEnvironmentProvider.post_setup_with_ui(ui: CliUI) -> None
+```
+
+See [`CliUI`](https://hermesagent.com/docs/developer-guide/plugins/sdk/commands#cli-ui).
 
 ### TerminalEnvironmentProvider.doctor_checks
 
@@ -90090,6 +90743,34 @@ No minimum Hermes Agent version has been announced.
 
 Part of the [Python plugin SDK reference](https://hermesagent.com/docs/developer-guide/plugins/sdk).
 
+## FakeEvents
+
+In-memory `EventService` recording every broadcast.
+
+`from hermes_sdk.testing import FakeEvents`
+
+```python
+FakeEvents()
+```
+
+### FakeEvents.emitted
+
+Event names, without the plugin prefix, and payloads, oldest first.
+
+```python
+FakeEvents.emitted: list[tuple[str, dict[str, Json]]] = []
+```
+
+See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
+
+### FakeEvents.emit
+
+Record a copy of the event. Raises `ValueError` for an event name Hermes refuses.
+
+```python
+FakeEvents.emit(event: str, payload: Mapping[str, object] | None = None) -> bool
+```
+
 ## FakeLlm
 
 In-memory `LlmService` recording calls and returning stubbed replies.
@@ -90192,10 +90873,10 @@ See [`OAuthResponse`](https://hermesagent.com/docs/developer-guide/plugins/sdk/s
 
 ### FakeOAuth.sign_in
 
-Mark the client signed in without opening a browser.
+Mark the client signed in, with any requested scopes, without opening a browser.
 
 ```python
-FakeOAuth.sign_in(client: str, *, open_browser: bool = True, timeout: float | None = None) -> OAuthStatus
+FakeOAuth.sign_in(client: str, *, open_browser: bool = True, timeout: float | None = None, redirect_uri: str | None = None, scopes: Sequence[str] | None = None) -> OAuthStatus
 ```
 
 See [`OAuthStatus`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#oauth-status).
@@ -90215,7 +90896,7 @@ In-memory `PolicyService` with configurable denials and blocked hosts.
 `from hermes_sdk.testing import FakePolicy`
 
 ```python
-FakePolicy(*, version: str = '0.0.0-test', managed: set[str] | frozenset[str] = frozenset(), denied_reads: set[str] | frozenset[str] = frozenset(), denied_writes: set[str] | frozenset[str] = frozenset(), blocked_hosts: set[str] | frozenset[str] = frozenset())
+FakePolicy(*, version: str = '0.0.0-test', managed: set[str] | frozenset[str] = frozenset(), denied_reads: set[str] | frozenset[str] = frozenset(), denied_writes: set[str] | frozenset[str] = frozenset(), blocked_hosts: set[str] | frozenset[str] = frozenset(), connected_platforms: Sequence[str] = ())
 ```
 
 ### FakePolicy.version
@@ -90276,6 +90957,22 @@ Return the path unchanged.
 FakePolicy.cache_path(path: str) -> str
 ```
 
+### FakePolicy.protected_paths
+
+The configured `denied_writes`, sorted, whatever the home.
+
+```python
+FakePolicy.protected_paths(home: str | Path | None = None) -> tuple[str, ...]
+```
+
+### FakePolicy.connected_platforms
+
+The configured platforms, sorted.
+
+```python
+FakePolicy.connected_platforms() -> tuple[str, ...]
+```
+
 ## FakeRedaction
 
 In-memory `RedactionService` masking configured literal values.
@@ -90300,6 +90997,26 @@ Replace only the `registered` values with `[REDACTED]`.
 
 ```python
 FakeRedaction.redact_registered(text: str) -> str
+```
+
+### FakeRedaction.redact_value
+
+`redact` applied to every string and key. Key names are not judged.
+
+```python
+FakeRedaction.redact_value(value: object) -> Json
+```
+
+See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
+
+### FakeRedaction.proxy_error
+
+`redact` applied to the error text, or the host's own answer for a `proxy` with a secret.
+
+No proxy environment is read and `urls` are not searched for a proxy.
+
+```python
+FakeRedaction.proxy_error(exc: BaseException | str, *urls: str, proxy: str | None = None) -> str
 ```
 
 ## FakeSecrets
@@ -90354,10 +91071,18 @@ Test code can examine the recorded posts, injected turns and model calls after a
 `from hermes_sdk.testing import FakeServices`
 
 ```python
-FakeServices(*, settings: Mapping[str, object] | FakeSettings | None = None, secrets: Mapping[str, str] | FakeSecrets | None = None, state: Mapping[str, object] | FakeState | None = None, session_id: str = '', cwd: str | Path | None = None, surface: str = 'test', llm: FakeLlm | None = None, redaction: FakeRedaction | None = None, policy: FakePolicy | None = None, oauth: FakeOAuth | None = None, providers: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(), profile_home: str | Path | None = None, profile: str = 'default', process_role: ProcessRole = 'cli', session: FakeSession | None = None, http: HttpService | None = None, sessions: SessionReader | None = None, models: ModelFacts | None = None, backends: Backends | None = None, tools: ToolsService | None = None, cron: CronService | None = None, mcp: McpService | None = None, host_settings: HostSettings | None = None, media: MediaService | None = None, inventory: Callable[[], PluginInventory] = _offline, skills: tuple[SkillInfo, ...] = ())
+FakeServices(*, settings: Mapping[str, object] | FakeSettings | None = None, secrets: Mapping[str, str] | FakeSecrets | None = None, state: Mapping[str, object] | FakeState | None = None, session_id: str = '', cwd: str | Path | None = None, surface: str = 'test', llm: FakeLlm | None = None, redaction: FakeRedaction | None = None, policy: FakePolicy | None = None, oauth: FakeOAuth | None = None, providers: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(), profile_home: str | Path | None = None, profile: str = 'default', process_role: ProcessRole = 'cli', session: FakeSession | None = None, http: HttpService | None = None, sessions: SessionReader | None = None, models: ModelFacts | None = None, backends: Backends | None = None, tools: ToolsService | None = None, cron: CronService | None = None, mcp: McpService | None = None, host_settings: HostSettings | None = None, media: MediaService | None = None, inventory: Callable[[], PluginInventory] = _offline, skills: tuple[SkillInfo, ...] = (), curated_memory: Mapping[CuratedMemory, str] | None = None)
 ```
 
-See [`FakeSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-settings), [`FakeSecrets`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-secrets), [`FakeState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-state), [`FakeLlm`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-llm), [`FakeRedaction`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-redaction), [`FakePolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-policy), [`FakeOAuth`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-oauth), [`ProcessRole`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#process-role), [`FakeSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-session), [`HttpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#http-service), [`SessionReader`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-reader), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts), [`Backends`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#backends), [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`CronService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-service), [`McpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#mcp-service), [`HostSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#host-settings), [`MediaService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#media-service), [`PluginInventory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#plugin-inventory), [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#skill-info).
+See [`FakeSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-settings), [`FakeSecrets`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-secrets), [`FakeState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-state), [`FakeLlm`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-llm), [`FakeRedaction`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-redaction), [`FakePolicy`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-policy), [`FakeOAuth`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-oauth), [`ProcessRole`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#process-role), [`FakeSession`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-session), [`HttpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#http-service), [`SessionReader`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-reader), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts), [`Backends`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#backends), [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service), [`CronService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#cron-service), [`McpService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#mcp-service), [`HostSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#host-settings), [`MediaService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#media-service), [`PluginInventory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#plugin-inventory), [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#skill-info), [`CuratedMemory`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory).
+
+### FakeServices.events
+
+```python
+FakeServices.events = FakeEvents()
+```
+
+See [`FakeEvents`](https://hermesagent.com/docs/developer-guide/plugins/sdk/testing#fake-events).
 
 ### FakeServices.disposed
 
@@ -90375,6 +91100,14 @@ Like Hermes, this does not create it: call `mkdir(parents=True, exist_ok=True)` 
 
 ```python
 FakeServices.data_dir: Path
+```
+
+### FakeServices.legacy_data_dir
+
+Temporary stand-in for the plugin's `ctx.state` directory, removed on `dispose()`. Not created.
+
+```python
+FakeServices.legacy_data_dir: Path
 ```
 
 ### FakeServices.profile_home
@@ -90466,8 +91199,20 @@ In-memory `SettingsService` supporting dotted keys and provider settings.
 `from hermes_sdk.testing import FakeSettings`
 
 ```python
-FakeSettings(initial: Mapping[str, object] | None = None, *, provider_settings: Mapping[tuple[str, str, str], object] | None = None)
+FakeSettings(initial: Mapping[str, object] | None = None, *, provider_settings: Mapping[tuple[str, str, str], object] | None = None, platforms: Mapping[str, PlatformSettings] | None = None)
 ```
+
+See [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings).
+
+### FakeSettings.platform
+
+Return the settings you supplied. Raises `ValueError` for a platform you did not supply.
+
+```python
+FakeSettings.platform(name: str) -> PlatformSettings
+```
+
+See [`PlatformSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/platform#platform-settings).
 
 ### FakeSettings.get
 
@@ -90584,7 +91329,7 @@ Pass already decoded inputs to `Tool.parse` and return the handler's value.
 No model argument repair or middleware runs here. Invalid arguments raise `ArgumentError`.
 
 ```python
-TestHost.call_tool(name: str, arguments: Mapping[str, object] | None = None, *, task_id: str | None = None) -> object
+TestHost.call_tool(name: str, arguments: Mapping[str, object] | None = None, *, task_id: str | None = None, conversation_id: str | None = None, user_task: str | None = None) -> object
 ```
 
 ### TestHost.fire_hook
@@ -111550,7 +112295,8 @@ def setup(tasks: BackgroundTasks):
 - It raises `RuntimeError` when the plugin is not active in that profile. A captured object raises it too
   once the plugin is reloaded or disabled there.
 - A portable `plugin.json` package has no `requires_env`. Its `config_schema` entries with `type: secret`
-  declare the variables it may read, and the ones marked `required: true` are the ones it may save.
+  declare the variables it may read and save. An entry with `required: true` counts as `requires_env`, so no
+  other plugin may change that variable. Any other entry counts as `optional_env` and claims nothing.
 - `services.reconcile_platforms()` has the running gateway start, restart or stop the plugin's own
   platforms after a settings change, and no other platform. It does nothing when no gateway serves the
   profile. In an `async def` handler it returns at once and applies the change in the background.
@@ -117774,12 +118520,13 @@ A provider can accept **peer passes** (`supports_peer_pass = True` + `verify_pee
 - Permissions are scoped per route:
   - `agents:message` covers what `hermes peer` uses in the agent's Bot Chat only (health, capabilities, finding/creating/reading Bot Chat, plain/streaming turns, and runs). Turns execute with the agent's tools (terminal included), so a messaging pass lets its holder ask the agent to perform tasks, while overriding model, system prompt, or history requires `agents:control`.
   - `agents:control` includes messaging in any session plus run approvals, clarify/steer/resolve-unknown, session listing/fork/messages/model/rename/delete, scheduled jobs (which keep running after the pass expires), models/skills/toolsets, and chat completions/responses. Only `agents:control` may set or receive `X-Hermes-Session-Key`.
+  - `agents:files` covers `/api/peer/files` only, and `agents:control` does not include it. Paths are relative to the agent's workspace: `GET files/<path>` downloads a file or lists a directory, and `POST` uploads one (multipart field `file`, up to 100 MB). Credential file names such as `.env` and `config.yaml` are refused. The agent may run or follow what is uploaded, so give this permission only to callers you trust with the agent.
 - Every chat turn and run is attributed to the verified pass holder regardless of the request body.
 - Non-allowlisted paths (including `/api/cron/fire`, platform event intake, RoomLink grants, and `/health/detailed`) are never forwarded.
 - A sleeping or restarting gateway returns `503` with `Retry-After`; a request dropped after receipt returns `502 peer_gateway_dropped` with no retry hint.
 - Peer passes are verified independently of `verify_token` and interactive sessions: a peer pass never authorizes other token routes or opens a Webapp session.
-- `GET /api/status` advertises `peer_access` (`1` when a registered provider accepts peer passes, else `0`). Issuers should mint passes only for agents reporting `peer_access >= 1`.
-- Control actions log `peer_control` events to `logs/dashboard-auth.log` and record `peer_principal` on created jobs.
+- `GET /api/status` advertises `peer_access` (`0` when no registered provider accepts peer passes). Issuers should mint passes only for agents reporting `peer_access >= 1`, or `>= 2` for `agents:files`.
+- Control actions log `peer_control` events, and file requests `peer_file` events, to `logs/dashboard-auth.log` and record `peer_principal` on created jobs.
 
 The bundled Nous provider verifies peer passes against the same Portal JWKS and audience, separating scopes cleanly: interactive sign-in requires `agent_dashboard:access` (a Portal token without it, or with no `scope` claim, never opens a Webapp session), while peer passes carry only peer permissions.
 
