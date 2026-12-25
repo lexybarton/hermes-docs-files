@@ -979,6 +979,11 @@ own. Once staging finishes, the update button switches from **Update now** to
 **Restart to update**. Microsoft Store installs and source checkouts do not use
 background pre-staging.
 
+On Linux, staging also unpacks the new version's runtime beside the current one,
+so the restart only has to switch to it. Until the old version's copy is removed,
+this takes about 2.8 GB of disk space. If less than about 4 GB is free, the new
+version unpacks on its first launch instead, which takes longer to open.
+
 To opt out (deferring download and staging until you click **Update now**),
 turn off **Settings → About → Prepare updates in the background**, or set
 `"backgroundPrestage": false` in `updates.json` inside the Desktop app's
@@ -994,11 +999,11 @@ through `electron-updater` (`AppImageUpdater`). Apply first checks that the
 AppImage's folder is writable; if it is not, Apply stops and asks you to download
 the new AppImage and replace the file yourself. Otherwise it downloads the update
 (a differential download against the AppImage's embedded blockmap when the feed
-entry lists its `blockMapSize`, else, or if that fails, the full image), stops app-owned
-backends, moves the new AppImage into the same folder, and relaunches into the
-new version (which, when it runs from its FUSE mount, unpacks its `agent-payload`
-into a new `$XDG_DATA_HOME/hermes/bundles/<version>-<commit>-<build time>/`
-directory and updates CLI links). A versioned file name such as
+entry lists its `blockMapSize`, else, or if that fails, the full image), unpacks its
+`agent-payload` into a new
+`$XDG_DATA_HOME/hermes/bundles/<version>-<commit>-<build time>/` directory (when
+Hermes runs from its FUSE mount), stops app-owned backends, moves the new AppImage
+into the same folder, and relaunches into the new version, which updates CLI links. A versioned file name such as
 `HermesBundled-<version>-linux-x86_64.AppImage` gives way to the new version's
 file name, and the old file is removed once the new one is in place; a file name
 without a version number is kept.
@@ -24145,6 +24150,7 @@ setting is no longer a separate switch.
 | **Stdout** | 50 KB | Shown head-and-tail inline; the full output is saved to `~/.hermes/cache/exec/` and the path is included in the result |
 | **Stderr** | 10 KB from subprocesses | Included in the output. Past the limit, the start is kept with a notice of how much is missing |
 | **Tool calls** | 50 per execution | Error returned when limit reached |
+| **Tool call size** | About 64 MiB per call | Fixed, not configurable. On the local kernel, one `hermes_tools` call whose JSON-encoded request (tool name and arguments) grows past this before it ends is not read further: the call fails, usually with a connection error, and later calls work. The size is checked between socket reads, so a request up to one read (64 KiB) larger can still be served |
 
 The table shows defaults. The tool description shows the limits in effect when Hermes builds it. After editing the limits, start a new session to refresh that description. Execution uses the current configuration. Use a positive integer for the timeout because local and remote kernels handle zero differently. Set both limits in `config.yaml`:
 
@@ -28864,7 +28870,7 @@ vision:
 
 An audio file or video you attached is re-sent the same way, from the same kept copy, when the model takes that kind of input. Only the newest message that holds one gets it back, and `replay_recent_images` does not affect it. Hermes opens only files the chat itself recorded as attached; a path or label typed into a message opens nothing. For an older clip, or one whose kept copy is gone (after about 24 hours), the model is told the clip is not visible and where its file was, so attach it again to ask more about it.
 
-A large video is re-encoded once to fit the request. That copy is kept beside the original and removed with it, so later requests repeat the same bytes and the prompt cache stays valid.
+A large video is re-encoded once to fit the request. That copy is kept as long as the video is, so later requests repeat the same bytes and the prompt cache stays valid.
 
 Source: https://hermesagent.com/docs/user-guide/features/vision
 
@@ -50732,6 +50738,24 @@ pause covers only elective passes: provider-proven overflow recovery and manual
 least 25% of the threshold, such as an attachment) neither counts toward the pause
 nor resets it, and any compaction that frees real headroom lifts it. The state is
 in memory, so a rebuilt agent starts unpaused (`agent/context_compressor_refill.py`).
+
+### In-turn convergence pause
+
+A turn can need more tool output visible at once than fits under the threshold, such as six
+8K-token files in a 64K window. Each summary then drops some of them, the model reads them again,
+and the refill triggers the next summary, so the turn never answers. Every summary clears plenty of
+room, so the rapid-refill pause does not see it. `agent/turn_compaction_guard.py` judges progress by
+tool output instead: it fingerprints each normalized line of tool output seen this turn (a bounded
+set), and an elective (pre-API or post-tool) compaction after a cycle whose output was almost all
+already-seen content is a strike. Re-reads with identical or slightly different arguments return the
+same lines. A cycle with genuinely new output resets the count, so long turns making progress are
+never paused. Two strikes in a row pause elective compaction for the rest of the turn with one
+warning, so the working set can fill the remaining window. The pause only skips a summary while the
+request plus its output cap still fits the model window; past that (or with an unknown window) the
+elective summary runs as before, so a provider that clips instead of rejecting never answers from a
+truncated prompt. Provider-proven overflow recovery and
+manual `/compress` still run, and each user turn starts with a fresh guard on its loop state. A
+working set larger than the whole window is not solved by the pause.
 
 ### Prepared compaction
 
