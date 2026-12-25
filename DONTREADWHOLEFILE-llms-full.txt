@@ -5355,7 +5355,7 @@ In the messaging gateway the compaction does not wait for you to come back: the 
 
 `proactive_prune_tokens` enables a deterministic, no-LLM prune of old tool-result payloads that runs independently of `threshold`. On large-window models the `threshold` compaction (≈50% of the window) rarely fires, so bulky tool outputs (terminal dumps, file reads, web extracts) ride along in history and get re-sent on every subsequent turn. When re-sent history exceeds `proactive_prune_tokens` (default `0` = off), the prune dedupes identical results and summarizes older oversized tool results, protecting the most recent `protect_last_n` messages and never calling the model. Tool-call arguments are execution records and are never rewritten by pruning; the summary model has a separate bounded serializer for copies included in its prompt. The pressure pass likewise demotes tool-result bodies only. During full semantic compaction the carried head/tail rows keep those tool-result demotions (so an oversized tail can still compress), while tool-call arguments stay byte-exact. Each committed prune rewrites already-sent history and breaks the prompt cache, so `proactive_prune_min_reclaim_tokens` (default `4096`) keeps those commits episodic; `proactive_prune_min_result_chars` (default `8000`, clamped to ≥ 200) sets the size below which a tool result is left untouched.
 
-**When the cache has already expired** (on by default, with no setting of its own): once the session's prompt-cache clock (the same window `/context` shows) says the cached prompt is gone, rewriting old history costs nothing extra. That is true past the end of a proven or declared window (a Claude tier ends at its TTL after the last cache hit; every other model is treated as 30 minutes after its last cache hit, or 24 hours when the request asks for 24-hour retention, as on Meta and Bedrock Mantle; a local or private-network endpoint such as llama.cpp, vLLM or Ollama never expires on the clock), and right after a model or provider switch (`/model`, a fallback), because the new route has never seen this prompt. A window that may still be warm, or one the clock only assumes (such as a session saved before the clock existed), never counts as expired. Hermes then prunes old tool output: at the start of the next turn, after a tool round that outlasted the window, and, for a chat you type into, as soon as the window passes while the chat sits idle (so it is already small when you come back) or when the idle chat is released from memory. It runs without needing `proactive_prune_tokens`, and only when it frees at least 16,000 tokens (or `proactive_prune_min_reclaim_tokens`, if the warm prune is on with a lower value). It never touches the warm prune's regrowth wait, and what it frees counts toward the next warm gate. Turning `compression.enabled` off turns it off too. Each shortened result stays readable: before a result is shortened, its full original is written to `$HERMES_HOME/cache/pruned/<session>_<UTC time>_<tool>_<id>.json` (`.txt` when the output is not JSON), read back and compared byte-for-byte, and the one-line note ends with `— full result: <path>` so the model reads the exact output back with `read_file` (which pages a long one-line archive too) instead of re-running the tool. On the `local` backend the path is the host file. The built-in sandboxed backends see the folder the way they see `cache/spillover`: docker mounts it read-only at `/root/.hermes/cache/pruned`, and modal, ssh, daytona and vercel_sandbox sync it (`/root/.hermes/...` on modal, `~/.hermes/...` on the others), so the note names that path and `read_file` pushes a just-written file before opening it. A persistent docker container created before this folder was mounted is replaced on its next start (its mount list is part of the reuse fingerprint), except an explicitly shared container, which keeps its original mounts until it is recreated; there `read_file` reports the archive as missing. If the file cannot be written, or the backend is one that does not publish the folder (a plugin backend, or a hosted sandbox), the result is left whole. The protected recent tail never starts in the middle of one assistant step's parallel tool results (each older result is still judged on its own size), and the results of the turn in progress are never shortened; if Hermes cannot tell where that turn starts, it skips the prune for that round. The originals also stay in `state.db` (archived, still found by `session_search`).
+**When the cache has already expired** (on by default, with no setting of its own): once the session's prompt-cache clock (the same window `/context` shows) says the cached prompt is gone, rewriting old history costs nothing extra. That is true past the end of a proven or declared window (a Claude tier ends at its TTL after the last cache hit; every other model is treated as 30 minutes after its last cache hit, or 24 hours when the request asks for 24-hour retention, as on Meta and Bedrock Mantle; a local or private-network endpoint such as llama.cpp, vLLM or Ollama never expires on the clock), and right after a model or provider switch (`/model`, a fallback), because the new route has never seen this prompt. A window that may still be warm, or one the clock only assumes (such as a session saved before the clock existed), never counts as expired. Hermes then prunes old tool output: at the start of the next turn, after a tool round that outlasted the window, and, for a chat you type into, as soon as the window passes while the chat sits idle (so it is already small when you come back) or when the idle chat is released from memory. It runs without needing `proactive_prune_tokens`, and only when it frees at least 16,000 tokens (or `proactive_prune_min_reclaim_tokens`, if the warm prune is on with a lower value). It never touches the warm prune's regrowth wait, and what it frees counts toward the next warm gate. Turning `compression.enabled` off turns it off too. Each shortened result stays readable: before a result is shortened, its full original is written to `$HERMES_HOME/cache/pruned/<session>_<UTC time>_<tool>_<id>_<digest>.json` (`.txt` when the output is not JSON), read back and compared byte-for-byte, and the one-line note ends with `— full result: <path>` so the model reads the exact output back with `read_file` (which pages a long one-line archive too) instead of re-running the tool. On the `local` backend the path is the host file. The built-in sandboxed backends see the folder the way they see `cache/spillover`: docker mounts it read-only at `/root/.hermes/cache/pruned`, and modal, ssh, daytona and vercel_sandbox sync it (`/root/.hermes/...` on modal, `~/.hermes/...` on the others), so the note names that path and `read_file` pushes a just-written file before opening it. A persistent docker container created before this folder was mounted is replaced on its next start (its mount list is part of the reuse fingerprint), except an explicitly shared container, which keeps its original mounts until it is recreated; there `read_file` reports the archive as missing. If the file cannot be written, or the backend is one that does not publish the folder (a plugin backend, or a hosted sandbox), the result is left whole. The protected recent tail never starts in the middle of one assistant step's parallel tool results (each older result is still judged on its own size), and the results of the turn in progress are never shortened; if Hermes cannot tell where that turn starts, it skips the prune for that round. The originals also stay in `state.db` (archived, still found by `session_search`).
 
 Archive files follow the spillover rules: a file is kept while any `state.db` row still points at it and is otherwise swept after `sessions.retention_days`. Rows keep pointing at it after a compaction (as inactive rows), so a referenced archive stays on disk until its session is deleted, and `sessions.auto_prune` is off by default: without it, archives are never removed. The prune never runs when `compression.checkpoint_required` is on (also after a live config change) or when the session has no store row to archive the originals into. This runs only under the built-in `compressor` engine; other context engines inherit a no-op.
 
@@ -6476,7 +6476,7 @@ Differences from `agent.service_tier`: the tier is always on for that provider (
 
 ## Tool-Use Enforcement
 
-Some models occasionally describe intended actions as text instead of making tool calls ("I would run the tests..." instead of actually calling the terminal). Tool-use enforcement injects system prompt guidance that steers the model back to actually calling tools.
+Models tend to stop short in the same way: asked why something is broken, they find the cause and then describe the fix, or ask whether to make it. Hermes adds one "Following through" block to the system prompt that steers them to finish.
 
 ```yaml
 agent:
@@ -6485,56 +6485,24 @@ agent:
 
 | Value | Behavior |
 |-------|----------|
-| `"auto"` (default) | Enabled for models matching: `gpt`, `codex`, `gemini`, `gemma`, `grok`, `glm`, `qwen`, `deepseek`, `muse`. Disabled for all others (e.g. Claude). |
-| `true` | Always enabled, regardless of model. Useful if you notice your current model describing actions instead of performing them. |
+| `"auto"` (default) | Enabled for models matching: `gpt`, `codex`, `claude`, `gemini`, `gemma`, `grok`, `glm`, `qwen`, `deepseek`, `muse`, `kimi`, `minimax`, `mimo`, `mistral`. |
+| `true` | Always enabled, regardless of model. |
 | `false` | Always disabled, regardless of model. |
 | `["gpt", "codex", "qwen", "llama"]` | Enabled only when the model name contains one of the listed substrings (case-insensitive). |
 
 ### What it injects
 
-When enabled, two layers of guidance may be added to the system prompt:
+In a session where a person is asking, the block tells the model that a question about something broken is a request to fix it, that looking into a problem includes fixing it, to act on a finished subagent or background job, and to take dates and arithmetic from a tool. Reviews, opinions, planning and questions about how something works still get an answer with nothing changed, and destructive, costly or public steps still wait for your approval.
 
-1. **General tool-use enforcement** (all matched models) — instructs the model to make tool calls immediately instead of describing intentions, keep working until the task is complete, and never end a turn with a promise of future action.
+Where no person asked, the block is shorter: finish the task, check the result, and do not widen it, so a saved check does not turn into a repair. That covers cron jobs, webhooks, subagents, Kanban cards, `hermes -z`, and runs that Hermes itself launched. With `"auto"`, Claude gets no block there; `true` or a matching list turns it on.
 
-2. **Google operational guidance** (Gemini and Gemma models only) — conciseness, absolute paths, parallel tool calls, and verify-before-edit patterns.
+Gemini and Gemma also get **Google operational guidance**: conciseness, absolute paths and verify-before-edit patterns.
 
-These are transparent to the user and only affect the system prompt. Models that already use tools reliably (like Claude) don't need this guidance, which is why `"auto"` excludes them.
+The block is chosen once at session start from the model name, so the system prompt stays byte-stable and prompt-cache-friendly for the life of the conversation.
 
-### When to turn it on
+### `execution_guidance`
 
-If you're using a model not in the default auto list and notice it frequently describes what it *would* do instead of doing it, set `tool_use_enforcement: true` or add the model substring to the list:
-
-```yaml
-agent:
-  tool_use_enforcement: ["gpt", "codex", "gemini", "grok", "my-custom-model"]
-```
-
-## Execution-Discipline Guidance
-
-Separately from tool-use enforcement, Hermes injects an **execution-discipline** block for model families that share a set of agentic failure modes observed in eval traces: doing arithmetic in prose instead of code, skipping read-back verification after external writes, "repairing" malformed identifiers, claiming completeness despite count mismatches, and declaring "done" without verifying every acceptance criterion.
-
-```yaml
-agent:
-  execution_guidance: "auto"   # "auto" | true | false | ["model-substring", ...]
-```
-
-| Value | Behavior |
-|-------|----------|
-| `"auto"` (default) | Enabled for models matching: `gpt`, `codex`, `grok`, `deepseek`, `kimi`, `qwen`, `glm`, `minimax`, `mimo`, `mistral`, `muse`. |
-| `true` | Always enabled, regardless of model. |
-| `false` | Always disabled, regardless of model. |
-| `["deepseek", "my-custom-model"]` | Enabled only when the model name contains one of the listed substrings (case-insensitive). |
-
-The injected block covers:
-
-- **Tool persistence** — keep calling tools until the task is complete *and* verified; retry empty, partial, or suspiciously narrow lookup results with a broader or different query before concluding.
-- **Mandatory tool use** — arithmetic, hashes, dates, system state, and file facts always come from a tool, never from mental computation.
-- **External-write read-back** — after any state-changing write to an external system, read back the exact target before claiming success (internal file edits a tool already confirmed are not re-verified).
-- **Count reconciliation** — declared totals (`total`, `reply_count`, `has_more`) are hard assertions; on mismatch, re-fetch or parse programmatically.
-- **Literal preservation** — never normalize or "repair" identifiers that fail a stated format; a successful lookup does not validate a malformed source token.
-- **Verification-gated completion** — "done" means every named acceptance criterion is verified, never a plausible subset.
-
-The gate is independent of `tool_use_enforcement` — either can be on without the other. The guidance is chosen once at session start keyed on the model name, so the system prompt stays byte-stable (and prompt-cache-friendly) for the life of the conversation. Gemini/Gemma are excluded from the auto list because they receive the more specific Google operational guidance; Claude is excluded because it doesn't exhibit these failure modes — opt any model in with `true` or a substring list.
+`agent.execution_guidance` used to control a second, separate "execution discipline" block. The one above replaced both. Existing configs keep working: `true`, or a list that matches the model, still turns the guidance on, while `"auto"` and `false` have no effect. To turn the guidance off, use `tool_use_enforcement: false`.
 
 ## Tool-Loop Guardrails
 
@@ -15316,13 +15284,30 @@ The format includes:
 - Individual entries separated by `§` (section sign) delimiters
 - Entries can be multiline
 
-**Frozen snapshot pattern:** The system prompt injection is captured once at session start and never changes mid-session. This is intentional — it preserves the LLM's prefix cache for performance. When the agent adds/removes memory entries during a session, the changes are persisted to disk immediately but won't appear in the system prompt until the next session starts. Tool responses always show the live state.
+**Frozen snapshot pattern:** The system prompt injection is captured once at session start and never changes mid-session. This is intentional — it preserves the LLM's prefix cache for performance. When the agent adds/removes memory entries during a session, the changes are persisted to disk immediately but won't appear in the system prompt until the next session starts or the conversation is compacted. Tool responses always show the live state.
+
+### Changes made while a chat is open
+
+An open chat still hears about memory that changed somewhere else: saved from another chat, edited by hand in `MEMORY.md` or `USER.md`, or approved with `/memory approve`. The next message you send in that chat carries a short note for the model listing only the entries that were added, removed or changed:
+
+```
+[System: Saved memory changed after you last saw it in this conversation. What changed is listed below and supersedes the earlier copy.]
+Changed in memory: "Staging uses port 8080" -> "Staging uses port 9090"
+Added to user profile: "Birthday is 3 May"
+```
+
+- Each change is sent once, including after a restart or when you resume an old chat. If you undo the message that carried it, your next message carries it again.
+- Nothing is added when nothing changed, or when this chat's own agent made the change with the `memory` tool.
+- If most entries changed and listing the changes would be longer than the file, the note gives the current entries of that file instead.
+- The note is for the model only. It isn't shown in the chat, and undo, retry and session search see just what you typed.
+
+Chats on the Codex app-server runtime don't get the note; they pick up the change in a new session.
 
 ## Memory Needs Session Boundaries
 
 The whole memory system is built around the moment a session **ends**: `MEMORY.md` and `USER.md` carry the essentials into the next session, and `session_search` fills the gaps once the old context is gone. Inside a single session none of that machinery has a reason to run — everything important is still in the live context, so the agent rarely consults `session_search` and mostly compacts memory entries instead of curating them.
 
-This matters on messaging platforms (Telegram, Discord, etc.), where a chat is deliberately [one continuous session](https://hermesagent.com/docs/user-guide/sessions#session-continuity) that survives restarts, gateway crashes, and machine reboots. Shutting the machine down overnight does **not** end the session — the next message picks it up exactly where it left off. If you never reset, a chat can run for weeks as a single session: convenient, but it grows expensive (compaction runs repeatedly over an ever-longer history) and the learning loop of *forget → recall from memory → search past sessions* almost never gets to fire. Fresh memory entries also stay invisible to the running session because of the frozen snapshot above.
+This matters on messaging platforms (Telegram, Discord, etc.), where a chat is deliberately [one continuous session](https://hermesagent.com/docs/user-guide/sessions#session-continuity) that survives restarts, gateway crashes, and machine reboots. Shutting the machine down overnight does **not** end the session — the next message picks it up exactly where it left off. If you never reset, a chat can run for weeks as a single session: convenient, but it grows expensive (compaction runs repeatedly over an ever-longer history) and the learning loop of *forget → recall from memory → search past sessions* almost never gets to fire. The running chat also keeps the memory block it started with, plus a note for each later change, until it is compacted.
 
 **Practice:** run `/new` at natural boundaries — a finished task, a change of topic, the start of a day. Each boundary is when memory pays off: the agent re-reads the updated `MEMORY.md`/`USER.md` snapshot, starts from a cheap short context, and reaches for `session_search` when it actually needs history. On the CLI this mostly takes care of itself (every invocation is a new session); on gateways the boundary is yours to create.
 
@@ -15345,7 +15330,7 @@ The most common report looks like this: you tell the agent where something lives
 
 4. **Check memory is enabled.** `memory.memory_enabled: false` (or `memory` under `agent.disabled_toolsets`) removes the tool entirely — the model cannot save anything, whatever it says. See [Configuration](#configuration).
 
-5. **Remember the snapshot is frozen at session start.** A fact saved in the current session is visible to the *next* session, not to another session that was already running. Start a new session (`/new`, or a fresh CLI invocation) after the write.
+5. **Send a message in the other chat.** A chat that was already open learns about a fact saved elsewhere with the next message you send in it, not before. See [Changes made while a chat is open](#changes-made-while-a-chat-is-open).
 
 Two things that do **not** make the agent remember: variables in `.env` (those are credentials and settings, not memory) and facts mentioned in passing without asking for them to be saved. For a location the agent needs on every run of a recurring task, a [skill](https://hermesagent.com/docs/user-guide/features/skills) is often the better home than a memory entry — it loads only when relevant and does not compete for the 2,200-character budget.
 
@@ -15357,7 +15342,7 @@ The agent uses the `memory` tool with these actions:
 - **patch** — Replace one span inside an existing entry and keep the rest (`old_text` is the span, `content` its replacement)
 - **remove** — Remove an entry that's no longer relevant (uses substring matching via `old_text`)
 
-There is no `read` action — memory content is automatically injected into the system prompt at session start. The agent sees its memories as part of its conversation context.
+There is no `read` action — memory content is automatically injected into the system prompt at session start, and later changes made elsewhere arrive with your next message. The agent sees its memories as part of its conversation context.
 
 Every tool call requires a top-level `target`: `"memory"` for agent notes or `"user"`
 for the user profile. A batch uses that one target for every operation:
@@ -49755,9 +49740,10 @@ When the user references something from a past conversation or you
 suspect relevant cross-session context exists, use session_search
 to recall it before asking them to repeat themselves.
 
-# Tool-use enforcement (for GPT/Codex models only)
-You MUST use your tools to take action — do not describe what you
-would do or plan to do without actually doing it.
+# Following through (matched model families; shorter where no
+# person asked, such as cron jobs, webhooks and subagents)
+The user wants the outcome, not a report about it. Act in the same
+turn; never end with a promise, a plan or a fix you only describe.
 ...
 
 # Layer 3: Honcho static block (when active)
@@ -71054,8 +71040,8 @@ Source: https://hermesagent.com/docs/developer-guide/image-gen-provider-plugin
 <!-- source: apps/docs/content/en/developer-guide/macos-bundle-updates.md -->
 # macOS bundle updates
 
-Tagged macOS bundles use `electron-updater`. The bundled and Light stamps
-name that owner. Stable and canary are separate application identities; each
+Tagged macOS bundles use `electron-updater`. The bundled stamp and a Light
+canary's name that owner; any other Light build has no feed and names `external`. Stable and canary are separate application identities; each
 updates within its baked channel. Development and bootstrap installs keep
 checkout updates.
 
@@ -71092,8 +71078,8 @@ the qualified receiver manifest immutable lets an offline preview migrate after
 the destination channel has advanced; the destination subsequently owns updates.
 
 The current workflow builds the bundled variant on ARM64 runners only; there is
-no Intel (x64) leg. Light has separate client/feed routing but no release matrix
-leg in this change.
+no Intel (x64) leg. Light is built for canaries only, by `desktop-release-light.yml`;
+its stable feed path is reserved but nothing publishes it yet.
 
 `python -m scripts.releases.r2 finalize` requires exactly one metadata file,
 named `arm64-CHANNEL-mac.yml`. It rejects wrong
@@ -95940,7 +95926,8 @@ install-and-chat smoke; canary feeds publish via `publish-linux-updater` only
 when both arches pass smoke, and opt-in stable claims persist
 `linux-evidence.json` under the same condition for post-publication feed
 reconciliation in
-`scripts/releases/sequencer.py`.
+`scripts/releases/sequencer.py`. Hermes Light builds on canary tags the same way,
+for all three platforms, and `publish-light` moves its feeds.
 
 Focused helper tests cannot establish all of these requirements:
 
@@ -96447,6 +96434,7 @@ lists every lane.
 | `macos-arm64` | on | macOS Apple Silicon DMG and ZIP |
 | `termux` | off | Termux (Android aarch64) APT package |
 | `linux` | off | diagnostic Linux x64 + arm64 AppImage builds, install/chat smoke, and updater feeds (non-gating; on for canaries, opt-in on stable) |
+| `light` | off | Hermes Light, the remote-only Desktop, for macOS, Windows (both signed) and Linux: builds, install/chat smoke, and updater feeds (non-gating; canaries only, a stable claim refuses it) |
 | `ci`, `nix`, `docker-tests`, `pm-bundle`, `windows-live`, `install-e2e`, `bootstrap-version` | on | the standalone suites |
 | `termux-checks` | on | Termux verification; runs only with `termux` |
 | `smoke` | on | native install and chat smoke of each built desktop package |
@@ -96783,6 +96771,12 @@ the run that really ran it, so you can chain retries) and builds the plan:
   signed-package arm), so no smoke vouches for bytes it did not install.
 - Transitions, `candidate-manifest`, Docker, the gates and publication always
   run. They are cheap and idempotent against the immutable archive.
+- A diagnostic build (`candidates-linux-*`, `candidates-light`) that did not
+  pass runs again instead of refusing the retry, since nothing gates on it. It
+  counts as passed only if every install smoke inside it ran and passed
+  (`resume.DIAGNOSTIC_SMOKES`); a canary's feed jobs then publish what it staged.
+  A rebuild keeps the packages an earlier run staged (`handoff stage
+  --keep-staged`) and runs the smoke again on those.
 
 Admission turns reused jobs off in its `jobs` output and lists them in
 `reused`. The acceptance and final gates, and `candidate-manifest`, read a
@@ -96922,7 +96916,14 @@ publishes `releases/linux/canary/canary-linux{,-arm64}.yml` one-way after
 stable claims `stage-linux-evidence` records `releases/tag/<archive>/linux-evidence.json`
 under the same condition, and `scripts/releases/sequencer.py` reconciles
 `releases/linux/stable/` from it only after publication succeeds (a release with
-no evidence receipt leaves the stable feeds unchanged). The Mac arch and the Windows bundle
+no evidence receipt leaves the stable feeds unchanged). The `light` lane runs
+`candidates-light` (`desktop-release-light.yml`) outside the same gates. Its
+files share the canary's archive with full Desktop, which writes the same feed
+and metadata names there, so `scripts/releases/light.py` stages Light's under a
+`light-` prefix. After `publish-canary`, `publish-light` moves
+`releases/{darwin,win32,linux}/light/canary/` one platform at a time, each only
+if its packages staged and passed an install smoke against a real gateway, and
+adds a Hermes Light table to the canary downloads page. The Mac arch and the Windows bundle
 stage a receipt, and each install arm starts from its own receipt as soon as
 its own bytes are staged. `acceptance` is the one join that blocks publication.
 
@@ -97255,7 +97256,8 @@ See [the bundled update contract](https://github.com/NousResearch/hermes-agent/b
 - OSV vulnerability findings retain their existing advisory policy. Required
   scanner execution failures are failures, not advisory findings.
 - Linux desktop AppImages (canary and opt-in `--with linux` stable builds)
-  remain diagnostic and non-gating until promoted out of `DIAGNOSTIC_LANES`.
+  and Hermes Light (canary only) remain diagnostic and non-gating until promoted
+  out of `DIAGNOSTIC_LANES`.
   Native Linux PM bundles, Docker, Nix and install/update checks remain required.
 - Housekeeping, autofix, comment and skills-index/deploy workflows are not
   release acceptance suites.
@@ -108527,7 +108529,7 @@ The center of the app. You get:
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
 - **Find in page** — press **Cmd/Ctrl+F** to open a find bar that searches the rendered chat transcript. Enter / Shift+Enter (or Cmd/Ctrl+G / Cmd/Ctrl+Shift+G while the bar is open) step through matches; Esc closes it.
-- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts, the tool calls and the notes the agent wrote between them fold into one **Worked for 1m 3s** line, followed by its final message. Click the line to bring the notes and steps back in the order they happened, and click a step to see the command it ran and its output. The final message never folds, and if you stop a turn before it, the last thing the agent wrote stays in view. Generated images, setup cards and notes that hand you a file stay outside the fold too: work on either side of one gets its own line, with its own length. If you send a message while the agent works, the work before and after it folds separately, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
+- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts, the tool calls and the notes the agent wrote between them fold into one **Worked for 1m 3s** line, followed by its final message. Click the line to bring the notes and steps back in the order they happened, and click a step to see the command it ran and its output. The final message never folds, and if you stop a turn before it, the last thing the agent wrote stays in view. A long answer (over about 600 characters) that the agent followed with more steps and a shorter closing line such as "Done." stays in view as well. Generated images, setup cards and notes that hand you a file stay outside the fold too: work on either side of one gets its own line, with its own length. If you send a message while the agent works, the work before and after it folds separately, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
 
 Async cron and delegation completions appear as collapsed timeline disclosures. Open the completion label to read the result body (including job output) as Markdown; long reports scroll within the disclosure. Task instructions and delivery envelopes are not shown as report content.
 
