@@ -7533,8 +7533,6 @@ delegation:
   #       sort: throughput
   max_iterations: null                      # Tool-calling turns per child; null = unlimited (default), same values as agent.max_turns, a positive int caps.
   max_concurrent_children: 10               # Parallel children per batch and concurrent background units (floor 1, no ceiling).
-  max_tasks_per_call: 0                     # Longest tasks list per call; above max_concurrent_children the rest queue and start as slots free. 0 = max_concurrent_children (longer lists refused).
-  max_cost_usd_per_call: 0                  # Stop starting a call's queued children once its finished ones spent this much (USD, estimated). 0 = no ceiling.
   prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when their cache group's first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
   worktree_isolation: false                 # Give each child its own git worktree branched from HEAD (local backend + git repos only; inspired by Muse Code). See Subagent Delegation → Worktree Isolation.
   max_spawn_depth: 1                        # Delegation tree depth cap (floor 1, no ceiling). 1 = flat (default): parent spawns leaves that cannot delegate. 2 = orchestrator children can spawn leaf grandchildren. 3 = three levels.
@@ -7575,7 +7573,7 @@ The delegation provider uses the same credential resolution as CLI/gateway start
 
 **One-shot runs:** a finite `hermes chat -q` / `--oneshot` session has no later turn to consume delegated results and no later session to learn for, so it runs a smaller footprint: the skills prompt asks for domain skills only rather than process skills (`skill_manage` stays available, so the run can still author skills), and `oneshot_max_children` caps the total subagents the run may spawn (default `2`, `0` = unlimited). If a batch exceeds the remaining allowance, no children in that batch start. The error reports how many slots are left so the agent can request a smaller batch. Once no slots remain, the agent finishes inline. Nobody can answer or steer a one-shot either, so it also runs without the `clarify` tool, without the system prompt's mid-turn steering note, and with a `delegate_task` schema that omits the live-control parameters (`action` list/steer/stop, `subagent_id`, `message`): its children are joined inside the call, so there is never a running child to control.
 
-**Width and depth:** `max_concurrent_children` caps how many subagents run in parallel per batch (default `10`, floor of 1, no ceiling). When the model submits a `tasks` array longer than the cap, `delegate_task` returns a tool error explaining the limit rather than silently truncating, unless `max_tasks_per_call` is raised above it: then up to that many tasks are accepted and run at most `max_concurrent_children` at a time, optionally stopping at a `max_cost_usd_per_call` spend ceiling (see [Subagent Delegation → Large fan-outs](https://hermesagent.com/docs/user-guide/features/delegation#large-fan-outs)). `max_spawn_depth` controls the delegation tree depth (floor of 1, no ceiling). At the default `1`, delegation is flat: children cannot spawn grandchildren. Raise to `2` so children can spawn leaf grandchildren; `3` for three-level trees. The runtime decides from depth which children may delegate (`delegate_task` has no `role` parameter); `orchestrator_enabled: false` makes every child a leaf regardless. Cost scales multiplicatively — at `max_spawn_depth: 3` with `max_concurrent_children: 3`, the tree can reach 3×3×3 = 27 concurrent leaf agents. See [Subagent Delegation → Depth Limit and Nested Orchestration](https://hermesagent.com/docs/user-guide/features/delegation#depth-limit-and-nested-orchestration) for usage patterns.
+**Width and depth:** `max_concurrent_children` caps how many subagents run in parallel per batch (default `10`, floor of 1, no ceiling). When the model submits a `tasks` array longer than the cap, `delegate_task` returns a tool error explaining the limit rather than silently truncating. `max_spawn_depth` controls the delegation tree depth (floor of 1, no ceiling). At the default `1`, delegation is flat: children cannot spawn grandchildren. Raise to `2` so children can spawn leaf grandchildren; `3` for three-level trees. The runtime decides from depth which children may delegate (`delegate_task` has no `role` parameter); `orchestrator_enabled: false` makes every child a leaf regardless. Cost scales multiplicatively — at `max_spawn_depth: 3` with `max_concurrent_children: 3`, the tree can reach 3×3×3 = 27 concurrent leaf agents. See [Subagent Delegation → Depth Limit and Nested Orchestration](https://hermesagent.com/docs/user-guide/features/delegation#depth-limit-and-nested-orchestration) for usage patterns.
 
 **Child process notifications:** background processes started by subagents route their completion/watch notifications to the parent conversation, but those are **suppressed** there by default — the child's consolidated result is the deliverable. Set `delegation.surface_child_process_notifications: true` to deliver them (with subagent attribution). Delegation results themselves are never suppressed. See [Subagent Delegation → Child background-process notifications](https://hermesagent.com/docs/user-guide/features/delegation#child-background-process-notifications).
 
@@ -19182,6 +19180,18 @@ A job Hermes makes without naming toolsets, and that only messages you, runs wit
 
 **Deny** saves nothing. **Always allow new jobs** is permanent: it is stored as `cron_create` in `command_allowlist` in `config.yaml` and holds in every later session until you delete that entry (**Allow for this chat** lasts only for the session). It stops the *Hermes suggested* cards: those jobs save at once and Hermes says in one line what it saved. It still asks for jobs that act outward, and for every edit. **Change this job?** lists each change to an existing job's prompt, schedule, runs, delivery, monitor, script, toolsets, working directory or model as old → new, and also asks before Hermes resumes a job you paused; pausing, running and removing never ask. A card answered after the run time it showed has passed saves nothing; when that run comes before the card's own deadline, the card says *Answer before …*.
 
+#### Repeating a task you just had done
+
+In the CLI, TUI and Desktop app, Hermes can also offer to repeat a task it just finished: a morning news brief, a weekly report, an inbox digest, a price or status check. The offer comes on the same card, under the reply, with a schedule and instructions already filled in and *you just had this done once* as the reason. Nothing is saved unless you allow it. If the task used files, the terminal or your apps, the card says the job can use them too.
+
+This is being tried out first: half of new installs that [share metrics](https://hermesagent.com/docs/developer-guide/relay-shared-metrics) get it, chosen at random on your machine. Everyone else waits for the result.
+
+Each task is offered once. If you deny the card, or type your next message instead of answering it, Hermes doesn't offer that task again, in this chat or a later one. A chat shows at most one such offer. There is none for one-off work (writing, translating, fixing something, looking up a fact), for a task one of your jobs already covers, in a scheduled run, a subagent, `hermes chat -q` or a messaging app, once you have chosen **Always allow new jobs**, or with a model on a local server.
+
+To decide, Hermes asks your chat's model one short extra question after the reply, only when the task used tools and at most three times per chat. The question reuses the chat's prompt cache and appears in the session's usage as `routine_offer`.
+
+#### Approvals and turning it off
+
 Cards do not follow `approvals.mode`: with approvals off or yolo, new jobs and edits still ask. Where nobody can answer a card (a cron run that may schedule, `hermes chat -q`, kanban workers, the API server and other unattended platforms) jobs save at once, as before, and Hermes is not told to propose any. Jobs you create from the CLI, the dashboard or Desktop's Scheduled Jobs page never ask. Paused jobs are listed everywhere (`/cron list` in chat, `hermes cron list`, the dashboard), tagged paused.
 
 To keep Hermes to the jobs you ask for:
@@ -19191,7 +19201,7 @@ cron:
   proactive: false   # default: true
 ```
 
-This withholds the instruction to propose jobs, starting with the next session. Asking for a reminder still works and goes through the tiers above.
+This withholds the instruction to propose jobs, starting with the next session. Asking for a reminder still works and goes through the tiers above. Offers to repeat a finished task stop at once.
 
 It also stops new suggested automations (`/suggestions`) from being added on their own, for example when an installed skill offers a schedule or a plugin proposes one. The setting is read from the profile the suggestion would be saved to, at the moment it is saved, so an offer that started under another profile is not added after you switch. A value Hermes cannot read as on or off (`proactive: maybe`) counts as off until you fix it. `/suggestions catalog` still adds the starters you asked for, and pending suggestions stay listed.
 
@@ -21095,41 +21105,13 @@ This is off by default because every unit is a new turn for the orchestrator: a 
 
 The dispatch handle lists each unit (`units[].delegation_id`, `group`, `task_indexes`); unit ids are the call's id suffixed `-1`, `-2`, …, and every unit of one call shares a single slot of `delegation.max_concurrent_children`, so grouping never changes capacity accounting (the worker pool grows to the number of live units so no unit waits behind a full pool). An orchestrator subagent waits for its whole batch in the current turn so it can synthesize the results.
 
-- **Maximum concurrency:** 10 tasks by default (configurable via `delegation.max_concurrent_children`; floor of 1, no hard ceiling). By default a `tasks` list longer than the limit returns a tool error rather than being silently truncated; see [Large fan-outs](#large-fan-outs) to queue the rest instead.
+- **Maximum concurrency:** 10 tasks by default (configurable via `delegation.max_concurrent_children`; floor of 1, no hard ceiling). Batches larger than the limit return a tool error rather than being silently truncated.
 - **Thread pool:** Uses `ThreadPoolExecutor` with the configured concurrency limit as max workers
 - **Progress display:** In CLI mode, a tree-view shows tool calls from each subagent in real-time with per-task completion lines. In gateway mode, progress is batched and relayed to the parent's progress callback. CLI and TUI completion notices use task-first titles such as `Subagent Task Completed: Review changes`; multi-task groups use the group name and task count. Unsuccessful or incomplete work gets a corresponding status label. These compact notices do not replace the full results delivered to the parent agent.
-- **Result ordering:** Within a unit, results are sorted by task index to match input order regardless of completion order; `TASK i/N` labels index the whole call. Start order is not guaranteed (see [Launch order and result order](#launch-order-and-result-order))
+- **Result ordering:** Within a unit, results are sorted by task index to match input order regardless of completion order; `TASK i/N` labels index the whole call.
 - **Cancellation:** Follow-up messages and stopping the current turn (Ctrl+C, Esc, the Desktop/TUI Stop button, an ACP cancel) do not cancel a top-level background batch. The `/stop` command (gateway or CLI) or closing/resetting the owning session ends its background children and every synchronous descendant beneath them, and `delegate_task(action="stop", subagent_id=...)` stops one child. Whether a stopped child's result reaches the parent depends on the stop (see [Lifetime and Durability](#lifetime-and-durability))
 
 Synchronous single-task delegation from an orchestrator runs directly without thread pool overhead.
-
-### Large fan-outs
-
-Set `delegation.max_tasks_per_call` above `max_concurrent_children` to let one call list more tasks than may run at once, for example one subagent per file in a 40-file migration:
-
-```yaml
-delegation:
-  max_concurrent_children: 4
-  max_tasks_per_call: 40      # 0 (default) = same as max_concurrent_children: longer lists are refused
-  max_cost_usd_per_call: 5    # optional: stop starting queued tasks once finished ones spent $5 (0 = no ceiling)
-```
-
-- **Rolling window:** at most `max_concurrent_children` of the call's subagents run at once, counted across every completion unit the call was split into. As slots free up, waiting tasks take their place, but not necessarily in list order (see below). Results keep their `task_index` and come back in list order within each group. A list longer than `max_tasks_per_call` is a tool error.
-- **Keys:** each task may carry a `key` (a file path, a ticket id); its result entry carries the same `key`. Two tasks with the same key refuse the whole call before anything starts.
-- **Spend ceiling:** once the call's finished subagents have spent `max_cost_usd_per_call` (their estimated cost), queued tasks are not started; running ones finish. Each skipped task still gets a result entry: `status: "cancelled"`, `not_started: true` and an `error` naming the ceiling.
-- **Fail-fast:** collecting every result is the default. A call with `fail_fast: true` is for work where every task is required: the first failed task cancels the not-yet-started tasks that would return in the same result message, then asks that message's running tasks to stop (their entries carry `cancel_requested_by: <task_index>`). Finished results are kept, the result names the trigger under `fail_fast` (`trigger_task_index`, `trigger_key`, `trigger_status`, `trigger_goal`), and tasks returning in other messages (other `group`s under `independent_completions`) keep running.
-
-#### Launch order and result order
-
-Three orders are different things:
-
-- **Launch order** (when each subagent gets a slot) is not guaranteed. A free slot goes to the lowest-numbered task already waiting for one, but each completion unit starts its own workers, one unit after another. With `independent_completions` on and groups interleaved, e.g. tasks `0,2,4` in group `a` and `1,3,5` in group `b` with 2 slots, group `a`'s second task can start before group `b`'s first: launch order `0, 2, 1, ...`, and later slots go to whichever tasks are waiting when they free. Within one unit, start order is usually but not strictly list order.
-- **Completion order** is whatever order the subagents finish in; a short task listed late can finish first.
-- **Result order** is guaranteed: each result message (the whole call, or one group with `independent_completions`) lists its tasks by `task_index`, and every entry keeps its `task_index` and `key`, regardless of launch or completion order. Different groups' messages arrive in the order the groups finish.
-
-If one task must start or finish before another, do not rely on list position: dispatch them in separate calls.
-
-With `max_tasks_per_call` at its default the `delegate_task` schema is unchanged; once it is raised, the schema states the window and offers `key` and `fail_fast`. The handler accepts both either way.
 
 ### Durable background completions
 
@@ -27935,11 +27917,21 @@ The helpers:
 | `wait_for_load()` | Wait for the page to finish loading. |
 | `page_info()` | Summarize the current page state. |
 | `js(expr)` | Evaluate JavaScript and return the value (wrap function bodies as `js('(() => {...})()')`). |
-| `fill_input(selector, text)` | Type into an input. |
+| `page_list(find='')` | The page's visible text and its buttons, links and fields in order, each control with a ref such as `kfdqw12`. |
+| `click_ref(ref)` | Click a ref with the mouse. Returns what changed: controls, notices, the URL, new tabs, an open dialog. |
+| `fill_ref(ref, text)` | Replace a field's text or pick a select's option by label (added to the others where several are allowed). Returns what changed. |
+| `fill_input(selector, text)` | Type into an input by CSS selector. |
 | `click_at_xy(x, y)` | Click viewport coordinates. |
 | `capture_screenshot()` | Save a screenshot and print its path. |
-| `cdp('Domain.method', **kwargs)` | Raw CDP — e.g. `cdp('Accessibility.getFullAXTree')` for the accessibility tree, `cdp('DOM.getBoxModel', backendNodeId=n)` for click coordinates. |
+| `cdp('Domain.method', **kwargs)` | Raw CDP, for what the helpers do not cover. |
 | `ensure_real_tab()` | Recover from a stale or internal tab. |
+
+A ref names one control and stays valid across calls until the page navigates or redraws that control;
+after that it is refused, never used on something else. `click_ref` and `fill_ref` also refuse a control that
+is hidden, disabled or covered. A click never presses another listed control inside the one named, and waits
+for a moving control to stop. A fill refuses a value the field would shorten, round or drop, and says so if the
+page changes the value afterwards. Password, card and one-time-code fields show only as `filled`. Frames from
+another site are named but not listed.
 
 The model batches a whole sub-procedure (navigate, wait, extract, act) into one
 call instead of spending a call per action:
@@ -30471,8 +30463,16 @@ Semantics are honest at-least-once:
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 
-Disable with `gateway.delivery_ledger: false` in `config.yaml` (restores the
-old behavior: in-flight responses are lost on crash).
+Disable with `gateway.delivery_ledger: false` in `config.yaml`. Without the
+ledger the gateway cannot tell whether a response sent just before a crash
+reached the platform, and it never resends the stored text. Instead, if the
+interrupted turn started recently enough (1 hour by default, or twice
+`HERMES_AGENT_TIMEOUT` if that is longer) and the chat can be resumed (its
+platform is connected, the sender is still allowed, and the gateway is not
+caught in a restart loop), the next start makes at most one attempt to have
+the agent continue it. This is best effort, not a guaranteed answer: the chat
+may get a second answer without the "Recovered reply" label, or may never get
+the original answer.
 
 ### Session continuity
 
@@ -41390,9 +41390,10 @@ mcp_single_query_discovery_timeout: 15    # one-shot `hermes -q` / `hermes -z` r
 ```
 
 In an interactive session a server that misses that window still gets its tools registered and picked up
-between turns. A one-shot run has only one turn, so it waits longer by default. These keys bound only
-that startup wait. They are not per-server connection timeouts (`connect_timeout`) or tool call
-timeouts (`timeout`).
+between turns. A one-shot run has only one turn, so it waits longer by default. A gateway starts serving
+before its MCP servers have connected. A profile's first turns after a gateway start wait, whatever these
+keys say, until that profile's servers have connected or failed (`connect_timeout` bounds each one).
+Messaging chats, the TUI and API streams say that they are waiting; Desktop does not show it yet. These keys bound only the startup wait. They are not per-server connection timeouts (`connect_timeout`) or tool call timeouts (`timeout`).
 
 ### Lazy start
 
@@ -50529,6 +50530,20 @@ mechanism instead:
   events). Set `hermes` to let Hermes' compression threshold initiate
   app-server compaction, or `off` to disable Hermes-initiated automatic
   compaction entirely (codex may still compact natively).
+- After a Hermes-initiated compaction (manual or automatic), Hermes waits for
+  the thread's next real turn to report usage before its threshold can start
+  another one; the compaction turn's own usage report describes the old
+  history or an estimate, not the compacted thread. A turn that is stopped or
+  fails before reporting a real reading (only codex's post-compaction estimate,
+  `inputTokens=0`, counts as none) keeps the wait, as does a completed turn
+  whose last report is that estimate, or a reply accepted at the turn deadline
+  before `turn/completed` arrived (its usage is unknown, not absent); a turn
+  that completes without any usage or a context-window overflow ends it, whether codex types the overflow
+  (`contextWindowExceeded`) or only names it in the error text. Replacing the
+  thread or session (a retired thread, a prompt or provider change, `/new`)
+  drops the wait together with the compaction it was waiting on. Hermes ends
+  the wait itself, so plugin context engines need not track it. Gateway
+  hygiene's hard message-count limit still applies.
 
 Hermes' local transcript is never rewritten on this runtime — state.db records
 the compaction boundary while the visible transcript stays intact. Codex OAuth
@@ -60194,7 +60209,7 @@ Use [A2A](https://hermesagent.com/docs/user-guide/messaging/a2a) to work with a 
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `browser_exec` | Drive a real web browser by running Python with pre-imported helpers (`new_tab`, `goto_url`, `wait_for_load`, `page_info`, `js`, `fill_input`, `click_at_xy`, `capture_screenshot`, `cdp`, `ensure_real_tab`). Browser state persists across calls; Python variables do not. `session` isolates concurrent work; `timeout_s` defaults to 300 (max 1800). | `terminal` toolset |
+| `browser_exec` | Drive a real web browser by running Python with pre-imported helpers (`new_tab`, `goto_url`, `wait_for_load`, `page_info`, `page_list`, `click_ref`, `fill_ref`, `js`, `fill_input`, `click_at_xy`, `capture_screenshot`, `cdp`, `ensure_real_tab`). Browser state persists across calls; Python variables do not. `session` isolates concurrent work; `timeout_s` defaults to 300 (max 1800). | `terminal` toolset |
 | `browser_cdp` | Send a raw Chrome DevTools Protocol command. Escape hatch for browser operations the `browser_exec` helpers don't cover. See https://chromedevtools.github.io/devtools-protocol/ | CDP endpoint |
 | `browser_dialog` | Respond to a native JavaScript dialog (alert / confirm / prompt / beforeunload) blocking the page: `browser_dialog(action='accept'\|'dismiss')`, with `prompt_text` for `prompt()` and `dialog_id` when several are queued. | CDP endpoint |
 | `browser_vault` | Use saved logins, passwords, cards, addresses and one-time codes on the current page without secrets entering the conversation. Actions: `list`, `fill`, `save_login`, `enter_code`, `unlock`. | — |
@@ -70110,9 +70125,25 @@ one of two things:
   delivery would have judged it: a bare silence marker (`[SILENT]`, `NO_REPLY`, ...) on an
   internal turn, or the reply to a diagnostic wake the chat's policy mutes, is owed nothing
   (the marker is cleared, nothing is sent or resumed). A human turn's bare silence marker
-  becomes the same "returned only a silence marker" notice the live path sends.
+  becomes the same "returned only a silence marker" notice the live path sends. With
+  `gateway.delivery_ledger: false` there is no ledger to hand the reply to, and the marker
+  cannot show whether the send landed before the crash, so the stored reply is never resent:
+  a presentable reply stays marked and is handled as below. The resume is a new model turn
+  over a history that already holds the stored reply, so the chat may get an unlabelled
+  second answer, or none if the model judges the request already answered.
 - **No reply was persisted.** `recover_interrupted_turns()` sets `resume_pending=True`,
-  `resume_reason="restart_interrupted"`, and the turn auto-resumes once.
+  `resume_reason="restart_interrupted"`, and the turn is eligible for one auto-resume attempt.
+
+Resume is best effort, never a guaranteed answer. A marker older than `crash_turn_max_age()`
+(the larger of 1 hour and twice `HERMES_AGENT_TIMEOUT`) is cleared with nothing resumed or
+sent. `_schedule_resume_pending_sessions()` claims each interruption at most once per process
+(`_resume_interruption_claims`), and skips it while the platform adapter is not connected
+(the reconnect watcher retries within the auto-continue freshness window, 1 hour from
+discovery by default), when the owner is no longer authorized, when a canonical admission or
+a queued human message supersedes it, or when the restart-loop breaker
+(`gateway.restart_loop_guard`) has tripped. A failed attempt, or one skipped for an offline
+adapter, an unauthorized owner or a tripped breaker, leaves `resume_pending` set, so a later
+start inside the freshness window may try again.
 
 The marker's start time is stored as aware UTC and compared as epoch seconds, so a restart
 in a different local zone (DST change, container vs. unit `TZ`) neither drops a fresh marker
@@ -86922,6 +86953,7 @@ class ContextEngine(ABC):
     threshold_tokens: int = 0
     context_length: int = 0
     compression_count: int = 0
+    awaiting_real_usage_after_compression: bool = False
     threshold_percent: float = 0.75
     protect_first_n: int = 3
     protect_last_n: int = 6
@@ -87086,6 +87118,14 @@ Real session boundary (CLI exit, /reset, gateway expiry) — never per-turn.
 
 ```python
 ContextEngine.on_session_end(session_id: str, messages: list[dict[str, Any]]) -> None
+```
+
+### ContextEngine.discard_pending_compaction_verdict
+
+Host-called when the compacted thread or session is replaced (retired Codex thread, prompt or provider change, session reset): the pending verdict (`awaiting_real_usage_after_compression`) goes.
+
+```python
+ContextEngine.discard_pending_compaction_verdict() -> None
 ```
 
 ### ContextEngine.on_session_reset
@@ -94329,6 +94369,27 @@ offline (no network call, no subprocess):
   the agents it runs); anything else, or nothing, reads `self_hosted`, and the variable's raw value is never
   recorded.
   It carries no account, agent or machine identifier.
+- `experiment_routine_offer` (`on`, `off`, `none`): which half of a feature test this install is in, see
+  [Feature tests](#feature-tests). Snapshots counted before this field existed carry no value for it.
+
+### Feature tests
+
+Some new features are first given to a random half of new installs, so the two halves can be compared. The
+only test so far is `routine_offer`: offering to repeat a finished task on a schedule.
+
+- **Who is in a test:** machines that share metrics and whose first session, in any profile, was less than a day
+  before. Everyone else, including anyone who answered "No thanks", is outside the test. For `routine_offer`
+  they do not get the offer until the result is known.
+- **Before you answer the metrics question**, nothing is drawn or written, and a machine in its first day does
+  not get the feature.
+- **The draw** is a random 50/50 choice made on your machine with no network request. It is not derived from
+  `install_id` or anything else. The word `on` or `off` is kept in `experiments.json` in the root Hermes home,
+  shared by every agent on the machine, and stays the same across restarts and updates. Turning sharing off later
+  does not change it. It ends when the test is removed from Hermes. An unreadable file means "not in the test".
+- **What is sent:** `on`, `off` or `none` on the daily snapshot. No new identifier, and no time of the draw.
+  Like any row of a package, it can be read together with that package's `install_id` (Appendix A.2).
+- `hermes.routine_offer.count` (event `shown`/`accepted`/`declined`, surface) counts the offers themselves.
+  The task, the job and its schedule are never included.
 
 ### Decision-data metrics
 
@@ -94853,7 +94914,8 @@ packages use v4, which adds `failure_class` to `hermes.compression.count` and
 `hermes.memory.op.count` and still accepts their v3 field sets (and, extended in place with additive values only, also after v4 shipped in a stable release,
 `failure_class` on `hermes.extension.install.count` / `hermes.update.run` plus `registry` on the
 former, still accepting their earlier v4 field sets; `hermes.prepared_compaction.count` and the
-snapshot's optional `compression_prepare_ahead`, `group_chat_*` counts and `hosting` arrived the same way), as v3 accepted the v2
+snapshot's optional `compression_prepare_ahead`, `group_chat_*` counts, `hosting` and
+`experiment_routine_offer`, and `hermes.routine_offer.count`, arrived the same way), as v3 accepted the v2
 field sets of `hermes.model_route.count`, `hermes.tool_call.count` and the task
 counters, so counters recorded before an upgrade drain safely.
 Vocabularies derived from in-repo registries (tool names, platforms, memory
@@ -95225,6 +95287,17 @@ For each layout share, divide by layout reports for the same day and shell,
 not by all connection reports or all active agents. Two apps reporting through
 the same agent on the same day can count only once, so these are reporting
 app-days, not distinct people.
+
+### A.12 Feature test groups
+
+The group is one of three words on a row that was already sent, so it adds no package, request or identifier.
+It does change one thing: sharing can now affect which features a new install gets in its first weeks. The
+consent copy says so on the terminal and in Desktop. Installs that agreed under the earlier copy are normally
+over a day old when they receive this version, so they are never drawn and report `none`. The exception is an
+install that agreed and updated within its first day.
+
+The names of tests are a closed list in `shared_metrics_experiments.py`, matched by the package schema, so a
+new test cannot send anything without a schema change and its privacy review.
 
 Source: https://hermesagent.com/docs/developer-guide/relay-shared-metrics
 
@@ -108454,7 +108527,7 @@ The center of the app. You get:
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
 - **Find in page** — press **Cmd/Ctrl+F** to open a find bar that searches the rendered chat transcript. Enter / Shift+Enter (or Cmd/Ctrl+G / Cmd/Ctrl+Shift+G while the bar is open) step through matches; Esc closes it.
-- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts and tool calls fold into a **Worked for 1m 3s** line right where they happened, and nothing changes place. What the agent wrote to you never folds: if it wrote a note, worked, wrote another note and worked again, each stretch of work gets its own line under the note it followed, with its own length. Click a line to bring its steps back, and click a step to see the command it ran and its output. Generated images and setup cards stay outside the fold, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
+- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts, the tool calls and the notes the agent wrote between them fold into one **Worked for 1m 3s** line, followed by its final message. Click the line to bring the notes and steps back in the order they happened, and click a step to see the command it ran and its output. The final message never folds, and if you stop a turn before it, the last thing the agent wrote stays in view. Generated images, setup cards and notes that hand you a file stay outside the fold too: work on either side of one gets its own line, with its own length. If you send a message while the agent works, the work before and after it folds separately, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
 
 Async cron and delegation completions appear as collapsed timeline disclosures. Open the completion label to read the result body (including job output) as Markdown; long reports scroll within the disclosure. Task instructions and delivery envelopes are not shown as report content.
 
