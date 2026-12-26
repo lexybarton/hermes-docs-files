@@ -1144,7 +1144,8 @@ that could do it refuses instead of corrupting history:
   cannot read** (a saved-state feature it does not know) refuses to take the store over
   before it recovers, replays or runs any of that work. For the launch profile the boot
   fails with `incompatible_saved_state` and names the blocking features; a served secondary
-  profile is parked and the others are served. Go back to the newer release to finish or
+  profile is parked and the others are served. Desktop, the TUI and the CLI name this reason
+  when they cannot start the gateway. Go back to the newer release to finish or
   cancel that work, or restore the pre-update state as below.
 
 To go back anyway, restore the state from before the update instead of running the
@@ -5288,7 +5289,6 @@ compression:
   tail_mode: lean                                   # Tail retention: "lean" (default — clamped 2.5% tail, 10K-25K, never above 20% of the window, with a detailed session log + anchor index + session_search recovery pointers in the summary, all from ONE auxiliary summarizer call; ~3x fewer retained tokens after compaction) or "legacy" (0.20×threshold verbatim tail)
   protect_last_n: 20                                # Min recent messages to keep uncompressed
   protect_first_n: 3                                # Non-system head messages pinned across compactions (0 = pin nothing)
-  in_place: true                                    # Compact on the same session id (no rotation) — see below
   idle_compact_after_seconds: 0                     # Opt-in idle compaction (0 = disabled) — see below
   prepare_ahead: true                               # Prepare the next summary in the background — see below
   hygiene_hard_message_limit: 5000                  # Gateway safety valve — see below
@@ -5341,7 +5341,7 @@ The value is the **first rung** of an escalating ladder, not a fixed interval: c
 
 `protect_first_n` controls how many **non-system** head messages are pinned across every compaction. Default `3` — the opening user/assistant exchange survives every summarizer pass so the original goal stays visible. On long-running rolling-compaction sessions where the opening turn is no longer relevant, set `protect_first_n: 0` to pin nothing but the system prompt + summary + tail. The system prompt itself is always preserved regardless of this setting.
 
-`in_place` (default `true`) controls what happens to the session identity when compaction fires. When `true`, compaction rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. Hooks see the mode via the `in_place` field on the `session:compress` event. Set `in_place: false` to restore the legacy behavior where each compaction rotates to a new session id linked to the old one.
+Compaction always runs **in place**: it rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. The `compression.in_place` key is deprecated and ignored: an existing `in_place: false` still loads, logs a one-time deprecation warning and compacts in place. Remove the key to silence the warning. Sessions an older release rotated stay readable and resumable.
 
 `threshold_tokens` sets an optional **absolute token cap** for the compression trigger. When set, compression fires at the lower of the ratio-based `threshold` and this absolute count, so compaction never fires later than that token count regardless of which model is active. Use it when you want a fixed cost ceiling per call, for example `threshold_tokens: 256000` to compact a 1M-window model at 256K instead of 500K. The cap is clamped to the model's context length, so a value above the window is a no-op. Default `null` (disabled — ratio-based threshold only). The cap survives model switches and fallback activations.
 
@@ -7690,6 +7690,7 @@ dashboard:
     min_secret_chars: 43      # entropy bar (url-safe-b64 chars; 43 ≈ 256 bits)
   ws_ping_interval: 20.0      # Non-loopback WebSocket keepalive ping interval (seconds); null or 0 = off
   ws_ping_timeout: 20.0       # Non-loopback WebSocket keepalive pong timeout (seconds); null or 0 = off
+  replay_coalesce_deltas: true # Reconnect replay keeps one entry per streamed block, not per token
   ws_orphan_reap_grace_s: 20.0 # Grace before a WS-detached session is reaped (seconds)
   ssh_isolated_idle_grace_s: 900.0 # Desktop-over-SSH backend exits after this long with no client and no running turn
   ws_orphan_activity_stale_s: 600.0 # Activity idle bound before a detached RUNNING turn is interrupted (seconds)
@@ -7704,6 +7705,7 @@ dashboard:
 - `trusted_proxies` — IP addresses or bounded CIDR networks allowed to supply `X-Forwarded-Proto` and `X-Forwarded-For`. Loopback remains trusted automatically. Configure this when the TLS reverse proxy connects from another container or host. Prefer the proxy's exact IP; use a small dedicated network only when its address is dynamic. Wildcards and `/0` networks are rejected. The gateway's [Webapp](#webapp) listener reads the same list.
 - `oauth` / `basic_auth` / `drain_auth` — auth provider config read by the bundled sign-in plugins. Use `hermes webapp register` or `hermes webapp password` to configure interactive sign-in; the drain secret itself is provisioned via the `HERMES_DASHBOARD_DRAIN_SECRET` env var. See [Webapp Authentication](https://hermesagent.com/docs/user-guide/features/webapp-auth) for full auth setup.
 - `ws_ping_interval` / `ws_ping_timeout` — WebSocket keepalive for non-loopback binds, used by both the standalone `hermes serve` / `hermes dashboard` listener and the gateway's [Webapp](#webapp) listener (loopback connections never ping). A client whose OS suspends it (a backgrounded desktop app, a sleeping laptop) answers no pongs, and a single missed pong used to drop its socket at `interval + timeout` (40 s at the defaults). A missed pong is now treated as inconclusive: the server fails the connection only after **two consecutive** missed pongs (`interval + 2 × timeout`, 60 s at the defaults), so a client that wakes inside that window keeps its socket. Two strikes apply only while `interval + 2 × timeout` stays at or under 100 s, so half-open detection still beats the ~100 s idle cap of a Cloudflare Tunnel; a slower cadence keeps a single cycle. For genuinely remote clients (Tailscale, distant tunnels) the recommended values are `ws_ping_interval: 60` and `ws_ping_timeout: 40`: one 100 s cycle that still beats the proxy. If you bind to `0.0.0.0` but only local clients connect, set either key to `null` or `0` to turn the server ping off entirely (a dead local client still closes its TCP connection). The two-strike tolerance needs a uvicorn whose default WebSocket transport has its own keepalive; on an older uvicorn the server logs one warning and keeps the single-strike behavior.
+- `replay_coalesce_deltas` (default `true`) — a reconnecting Desktop, dashboard or TUI client asks the server for the events it missed, from a 512-entry buffer per session. Consecutive chunks of one text block (or up to 4 KiB per run for one agent terminal's output, splitting into additional runs instead of dropping older chunks) share one entry, so the client gets one catch-up chunk with everything it missed in that block, and a long reply does not push its own beginning out of the buffer. Set `false` to give every streamed token its own entry: a client that drops during a long reply is then told its window was truncated and reloads the transcript. Read when `hermes serve` / the gateway listener starts; restart to apply.
 - `ssh_isolated_idle_grace_s` (default `900`) — a Desktop-owned `hermes serve --isolated` backend reached over SSH is detached from the SSH session on purpose, so a laptop that sleeps mid-connection cannot tear it down; each dark-wake reconnect used to leave another backend holding `state.db`. The backend now retires itself once no client WebSocket has been connected for this long and no agent turn is running (a turn keeps it alive; an unreadable turn state keeps it alive too). Set high if you rely on a detached backend finishing long work after the laptop sleeps. Such backends also send a slow WebSocket ping (60 s, 10 min timeout) so a half-open tunnel is noticed. Independently of this grace, a backend retires (between turns) once the Desktop's ownership lock on the remote host names a newer spawn of the same connection, so a reconnect storm cannot stack detached backends; this covers POSIX and native Windows SSH hosts.
 - `ws_orphan_reap_grace_s` — how long a WS-detached session waits before the orphan reaper collects it. Raise alongside the keepalive values if clients reconnect slowly. Periodic session maintenance also completes cleanup for closed sockets and re-arms a missing orphan timer, so a detached chat cannot keep its ownership lease solely because its initial cleanup or timer was lost. Reconnecting cancels that timer; active delegated work and healthy running turns remain protected by the normal orphan-reaper checks. (`HERMES_TUI_WS_ORPHAN_REAP_GRACE_S` remains as an internal override.)
 - `ws_orphan_activity_stale_s` (default `600`) — how long a detached **running** turn's activity clock (the same clock the `agent.turn_liveness` watchdog samples: API waits, stream tokens, tool heartbeats) must be idle before the orphan reaper interrupts it. A client-absent turn that is still actively producing keeps running to completion detached — closing the laptop, backgrounding the mobile app, or a desktop update no longer cancels healthy long turns; only a genuinely wedged turn is interrupted. Set `0` to interrupt at the grace window regardless of activity (old behavior).
@@ -24379,7 +24381,7 @@ async def handle(event_type: str, context: dict):
 | `session:start` | New messaging session created | `platform`, `user_id`, `session_id`, `session_key` |
 | `session:end` | Session ended (before reset) | `platform`, `user_id`, `session_key` |
 | `session:reset` | User ran `/new` or `/reset` | `platform`, `user_id`, `session_key` |
-| `session:compress` | Context compression completed for a session | `platform`, `session_id`, `old_session_id` (empty when compacted in place), `in_place` (bool — `true` = transcript compacted on the same id, `false` = rotated from `old_session_id`), `compression_count` |
+| `session:compress` | Context compression completed for a session | `platform`, `session_id`, `old_session_id` (always empty: compaction keeps the session id), `in_place` (`true`: the transcript was compacted on the same id; `false` only for Codex app-server native compaction, which rewrites the provider thread instead), `compression_count` |
 | `agent:start` | Agent begins processing a message | `platform`, `user_id`, `chat_id`, `thread_id` (forum-topic / thread root id; empty when not in a thread), `chat_type` (`"dm"` \| `"group"` \| `"forum"`; empty if unknown), `session_id`, `message` (truncated to 500 chars) |
 | `agent:step` | Each iteration of the tool-calling loop | `platform`, `user_id`, `session_id`, `iteration`, `tool_names` |
 | `agent:end` | Agent finishes processing | same keys as `agent:start`, plus `response` (truncated to 500 chars) |
@@ -50368,7 +50370,6 @@ compression:
   codex_app_server_auto: native  # native|hermes|off for Codex app-server thread compaction
   codex_responses_native: auto  # Official Codex subscriptions by default; false disables native compaction
   codex_responses_compact_threshold: null  # Server trigger, used only when native compaction is active
-  in_place: true             # Compact on the same session id, no rotation (default: true)
   prepare_ahead: true        # Prepare the next summary in the background (default: true)
 
 # Summarization model/provider configured under auxiliary:
@@ -50397,27 +50398,32 @@ auxiliary:
 | `codex_app_server_auto` | `native` | `native`, `hermes`, `off` | Thread-compaction mode for Codex app-server sessions (see below) |
 | `codex_responses_native` | `auto` | `auto`, `true`, `false` | Request server-side compaction automatically on official Codex OAuth. `true` also enables other eligible Responses routes, `false` disables it. Local compression remains available as a fallback. |
 | `codex_responses_compact_threshold` | `null` | `null` or positive integer | Server-side compaction trigger, read **only when native compaction is active** — it never changes when local compression fires; the local trigger is `threshold` (ratio) capped by `threshold_tokens`. `null` follows the resolved local compression trigger with an 8,192 token safety margin. A positive integer remains absolute and only clamps downward when required. Invalid values use automatic behavior. Automatic mode falls back to `200000` when no usable local trigger exists |
-| `in_place` | `true` | bool | Compact on the same session id instead of rotating to a new one (see below) |
 | `prepare_ahead` | `true` | bool | Near the trigger, write the next summary in the background and splice it at the next automatic compaction or plain `/compress` when it still covers the same messages (see below) |
 
 Cache-edge compaction is step 2 of the prompt-cache lifecycle (`agent/prompt_cache_lifecycle/`, no key; see Prompt caching below). Every compaction path summarizes first and archives after. `CompactionWindowMixin._plan_compaction_window` (`agent/compaction/context_compressor_window.py`) is write-free and only sets the boundaries; `summary_view` puts the window's ORIGINAL tool results back for the summarizer (a `clarify` result keeps its filtered one-liner, which drops legacy headless notices), and `_commit_window` runs only once a summary exists: `tools.results.archive_compaction_drops` writes each removed or shortened original byte-exact to `cache/pruned/` (short and duplicate string results too) and points its stub at the file, `_offload_window_results` archives the window's whole results, and lean mode demotes stale tail results. The prepared pass (`agent/compaction/prepared_compaction.py`) summarizes `summary_view` rows and writes nothing; the splicing `compress()` archives. An aborted summary writes no archive; a failed write keeps that result whole and the compaction proceeds; on a sandboxed backend the stub names the path the sandbox reads (`tools.results._archive_stub_path`: `cache/pruned` is in `credential_files._CACHE_DIRS`, so docker bind-mounts it and modal/ssh/daytona/vercel_sandbox sync it), and only a backend that does not publish the folder (plugin, hosted scope; `_archive_backend()` is None) keeps plain stubs.
 
 ### In-place compaction (single stable session id)
 
-With `compression.in_place: true` (the default), a compaction **rewrites the live message list on the same session id**: the system prompt is rebuilt, the summarized middle is swapped in, and the pre-compaction turns are soft-archived under the same id (`active=0, compacted=1` in the session store) — still searchable via `session_search` and recoverable, never deleted. There is no `parent_session_id` chain and no `name #N` renumbering; one conversation keeps one durable id for its whole life. This eliminated the session-rotation bug cluster (lost `/goal` state, orphaned sessions, search gaps across boundaries).
+A compaction **rewrites the live message list on the same session id**: the system prompt is rebuilt, the summarized middle is swapped in, and the pre-compaction turns are soft-archived under the same id (`active=0, compacted=1` in the session store) — still searchable via `session_search` and recoverable, never deleted. There is no `parent_session_id` chain and no `name #N` renumbering; one conversation keeps one durable id for its whole life. This eliminated the session-rotation bug cluster (lost `/goal` state, orphaned sessions, search gaps across boundaries).
 
-Consumers observe the mode rather than diffing session ids:
+Consumers observe the commit rather than diffing session ids:
 
-- The `session:compress` event carries `in_place: true/false` and `old_session_id` (empty string in in-place mode, since there is no old id).
-- The gateway re-baselines transcript handling from the agent's rotation-independent `_last_compaction_in_place` flag, not from an id-change diff.
+- The `session:compress` event carries `in_place: true` and an empty `old_session_id`.
+- The gateway re-baselines transcript handling from the agent's `_last_compaction_in_place` flag.
 
-Set `in_place: false` to restore the legacy rotating path, where each compaction commits a new session id linked to the previous one via `parent_session_id`.
+`compression.in_place` is deprecated and ignored. The legacy rotating path, where each compaction
+committed a new session id linked to the previous one via `parent_session_id`, is gone; an existing
+`in_place: false` logs a one-time deprecation warning and compacts in place. Lineage that older
+releases wrote stays readable: resume, session lists and search still walk `parent_session_id` chains.
+An agent still bound to a parent an older build closed by compression moves onto its live
+continuation at turn start, and a compaction under the lease adopts that continuation instead of
+summarizing the closed parent. A compression-closed orphan (no continuation, no live compression
+lease) is reopened. None of these paths creates a session.
 
-Canonical `/compress` uses the session's frozen `compression.in_place` and
-`min_tail_user_messages` settings too. In-place mode soft-archives the current physical
-transcript; rotating mode publishes a successor. Both keep the logical admission owner
-and previously issued input IDs unchanged, and commit the transcript, generation,
-revision and retry receipt together. Safe-mode sessions use code defaults rather than
+Canonical `/compress` uses the session's frozen `min_tail_user_messages` setting too. It
+soft-archives the current physical transcript, keeps the logical admission owner and
+previously issued input IDs unchanged, and commits the transcript, generation, revision
+and retry receipt together. Safe-mode sessions use code defaults rather than
 agent compression settings.
 
 ### Auxiliary feasibility and tail retention
@@ -51503,6 +51509,9 @@ ordinary calls never reinstall a missing service based only on stored preference
 Clients (Desktop, `hermes chat`, the TUI) discover or start the agent's session
 runtime with `hermes gateway ensure --json --timeout 60`; the summary is in the
 [CLI reference](https://hermesagent.com/docs/reference/cli-commands#local-runtime-discovery-and-startup).
+On Linux and macOS a Desktop launch first asks the
+[local control socket](#local-control-socket-public-client-contract), and runs `ensure` only when
+that does not name a ready gateway running the installed commit.
 
 The timeout is a finite, positive total deadline in seconds (default `60`, enough for a
 cold daemon boot on a loaded host). An
@@ -71848,44 +71857,22 @@ Source: https://hermesagent.com/docs/developer-guide/memory-provider-plugin
 ---
 
 <!-- source: apps/docs/content/en/developer-guide/micro-compaction.md -->
-# Micro-compaction
+# Micro-compaction (deprecated)
 
-**A way to amortize the cost of compression.**
+Micro-compaction can delay the end of a turn and invalidate the provider's
+prompt cache by rewriting earlier messages. It is off by default. Existing
+opt-ins still work, but `hermes doctor` now flags the effective opt-in. If a
+managed configuration enables it, ask the administrator to change it there.
 
-Long conversations eventually outgrow the model's context window, and something
-has to be thrown away or summarized. Hermes has always done this in one batch:
-when the transcript crosses a threshold, the session stops, a large chunk of the
-middle is summarized in a single call, and the conversation resumes. That works,
-but the whole bill comes due at once — one visible pause, one big summarization
-request, at whatever moment you happened to cross the line.
+To stop these extra summaries, run `hermes config set compression.micro_compact false`
+and restart the agent. Leave `compression.enabled` and your thresholds unchanged.
+You can also remove `compression.micro_compact_every_n_turns` and
+`compression.micro_compact_defrag_threshold_tokens`. These settings
+have no effect when micro-compaction is off.
 
-Micro-compaction pays the same bill in instalments. After each completed turn,
-Hermes folds the single oldest un-absorbed exchange into a running summary. The
-work is the same work; it just happens continuously, a piece at a time, instead
-of all at once in the middle of your session.
-
-It is not free and it is not a magic bullet, and it is **off by default** —
-`compression.micro_compact: true` turns it on. Each pass is a real call to the
-compression model, and it runs at the end of a turn — your answer has already
-streamed, but the turn does not close until the pass finishes. Each pass also
-rewrites already-sent history, which breaks the provider prompt-cache prefix
-every turn; read [Prompt caching](#prompt-caching--the-cost-you-are-opting-into)
-before enabling it, because for some setups that cost exceeds the benefit.
-
-What the feature gives you is a **tuning option**: you choose how the
-compression cost is distributed, and which model pays it. See
-[Choosing a compression model](#choosing-a-compression-model), because that
-choice matters more than anything else here.
-
-**The tradeoff is that knowledge gets a little earlier than you may be used to.**
-Because compaction is always running, older parts of the conversation become
-summaries sooner than they would under batch compaction — which leaves
-everything verbatim until the window actually fills. Detail from earlier in the
-session turns second-hand faster. You trade some of that fidelity for never
-eating one long stall, and for a context window that stays consistently smaller
-rather than sawtoothing up to the threshold and back.
-
----
+This change does not undo earlier summaries or require a new session. See
+[Context compression and caching](https://hermesagent.com/docs/developer-guide/context-compression-and-caching) for the
+standard compression path. The rest of this page describes legacy behavior.
 
 ## What it does
 
@@ -72026,17 +72013,8 @@ batch path fires much less often.
 
 ## Configuration
 
-Micro-compaction is **off by default**. Turn it on explicitly:
-
-```yaml
-compression:
-  micro_compact: true             # default: false
-  micro_compact_every_n_turns: 1  # cadence — how often a pass runs
-  micro_compact_defrag_threshold_tokens: 2000
-```
-
-With `micro_compact` unset or `false` Hermes behaves exactly as it always has:
-batch-only compaction. Everything else about compression is unchanged.
+An existing profile may have `micro_compact: true` under `compression`.
+Setting it to `false` or removing it disables the post-turn pass.
 
 `micro_compact_every_n_turns` is the knob that matters most after the on/off
 switch, because it sets how often you pay the cache break described below. At
@@ -72055,7 +72033,7 @@ It ships opt-in rather than on because of the prompt-cache cost described in
 the next section — that cost is real, it is not universally worth paying, and
 it should be a decision you make rather than one you inherit.
 
-## Prompt caching — the cost you are opting into
+## Prompt caching — the cost of rewriting history
 
 Read this before enabling the feature. It is the strongest argument against it.
 
@@ -72076,9 +72054,7 @@ whatever the one absorbed exchange happened to save, large or small. What it
 has instead is a *frequency* dial, `micro_compact_every_n_turns`. Raising it
 makes the breaks rarer and more episodic, which is the same end the prune's
 gate serves by a different route, though it gets there by absorbing less rather
-than by waiting for a bigger win. If you want the prune's exact semantics here,
-a reclaim threshold on micro-compaction is the obvious follow-up and does not
-exist yet.
+than by waiting for a bigger win.
 
 So the honest framing is a trade of one cost for another, not a saving:
 
@@ -76474,8 +76450,9 @@ def unit_convert(args: dict, **kwargs) -> str:
    Inside a plugin's [session fork](https://hermesagent.com/docs/developer-guide/plugin-llm-access#forking-the-sessions-own-agent-ctxfork_session)
    the handler also receives `turn_origin="plugin_fork:<plugin id>"`; live-turn calls carry none.
 5. **Key per-conversation state on `conversation_id`:** `session_id` names the current transcript
-   segment, and a rotating compression (`compression.in_place: false`) replaces it mid-conversation.
-   `conversation_id` is the id of the conversation's first session and does not change. `/new` and
+   segment; compaction keeps it, but sessions stored before compaction became in-place-only may be a
+   chain of rotated segments. `conversation_id` is the id of the conversation's first session and does
+   not change. `/new` and
    `/branch` start a new conversation. A delegated subagent's calls carry its own `session_id` and its
    delegator's `conversation_id`. Both are empty when the call has no session (for example, a tool call
    from inside an `execute_code` script).
@@ -92900,6 +92877,12 @@ When the gateway withdraws a question (timeout, interrupt, answered from another
 
 `session.resume` / `session.activate` results carry `inflight` — the turn still running (or the retained failed one) that history does not hold yet: `user`, `assistant` streamed so far, `streaming`, mid-turn `corrections`, and error fields. When the turn was started by the gateway rather than typed by a person (a background-process completion, an async delegation result, a hidden scaffolding prompt) `inflight` also carries the same `display_kind` / `display_metadata` the persisted `messages` row will get, so a client renders the live prompt exactly as it will render history after the turn lands — a `process_complete` timeline marker with `display_metadata.display_text`, nothing at all for `hidden`. Both fields are absent for genuine user input; never infer origin from the prompt text (a user quoting a marker string is still a user).
 
+### Replaying streamed text after a reconnect
+
+`session.events.since` replays a streamed block as one coalesced frame, not chunk by chunk (with `dashboard.replay_coalesce_deltas: false` each chunk is its own replay entry). Consecutive `message.delta` / `reasoning.delta` frames of the same block (same `turn_id` + `segment`), or `agent.terminal.output` frames of the same `process_id`, take one replay entry. A reconnect gets one delta per block holding every chunk newer than `last_seen`: its `seq` is the block's last chunk's seq, and its `offset` is the first included chunk's offset (`0` when the client saw none of it). Every chunk still has its own `seq` live, so seqs in a replay skip numbers inside a block; that is not a gap and not `truncated`. A text block is always closed by a record carrying the full text (`message.interim` / `message.complete`). A terminal block splits into runs of at most 4 KiB without discarding older chunks; only normal ring eviction drops them and raises `snapshot_required`. `thinking.delta` frames replace a status line and are replayed one by one.
+
+A connection whose `gateway.ready` carries `replay_paging: true` accepts a size limit on a replay: `replay_budget_bytes` on `client.hello` (spent in compact UTF-8 JSON bytes in the order of `watermarks`, so name the chat on screen first) and `max_bytes` on `session.events.since`. A window that did not fit has `more: true`; read on with `session.events.since` from the last `seq` you got. A window over 256 KiB answers `snapshot_required` instead when the caller sets `max_bytes` or `replay_budget_bytes` and a reload can restore it — windows carrying an open `message.delta`/`reasoning.delta` block (no closing `message.complete`) or `agent.terminal.output`, and callers omitting `max_bytes`/`replay_budget_bytes`, still replay up to the ring's normal retention caps. `open_requests` is never cut: every question still waiting comes in the first answer.
+
 ### Pi-style RPC mapping
 
 Every command in the Pi-mono RPC spec ([issue #360](https://github.com/NousResearch/hermes-agent/issues/360)) has a TUI-gateway equivalent:
@@ -94067,12 +94050,8 @@ history is still `committed` (the model sees the compacted history next), with
 
 The mark is parented to the live `hermes.turn` of the same session, or to the
 `hermes.session` scope when compaction runs outside a turn (gateway hygiene).
-With `compression.in_place: false`, a rotating commit moves the agent to a
-child session that has no Relay scope until a later Relay-managed LLM call or
-the next turn opens one. While it has none, a compaction in the child (a
-second preflight pass, or the micro-compaction pass that runs before the turn
-ends) is parented to the live `hermes.turn` the agent started in, and
-`data.session_id` still names the child. No mark is
+Compaction always commits in place, so the agent keeps its session id and
+its Relay scope across the boundary. No mark is
 emitted from a turn Relay does not instrument (a second concurrent turn on the
 same session) or from a persistence-detached fork such as background review:
 their compaction rewrites only their own transcript.
@@ -94091,7 +94070,7 @@ except the two summarizer identifiers:
 | `trigger` | `manual`, `turn_start_threshold`, `pre_api`, `post_tool`, `idle`, `engine_preflight`, `overflow`, `gateway_hygiene`, `between_turns`, `proactive_prune`, `provider`, `unknown` |
 | `trigger_class` | `auto`, `manual`, `overflow`, `provider`, `unknown` |
 | `outcome` | `committed`, `aborted`, `failed`, `skipped`, `blocked` |
-| `split_status` | `not_applicable`, `in_place_committed`, `rotated_committed`, `failed_not_indexed`, `aborted`, or `null` |
+| `split_status` | `not_applicable`, `in_place_committed`, `rotated_committed` (retired: no longer emitted), `failed_not_indexed`, `aborted`, or `null` |
 | `token_count_method` | `estimate_rough`, or `null` |
 | `overflow_reason` | `context_overflow`, `payload_too_large`, `long_context_tier` (the error classifier's reason for the provider rejection a `trigger: overflow` attempt recovers from), or `null` for every other trigger |
 | `summarizer_provider`, `summarizer_model` | Free-form, not a closed set: the provider and model identifiers Hermes resolved for the summary call, or `null` when the attempt recorded none. A micro-compaction mark carries only `summarizer_model`, the configured summary model |
@@ -94105,7 +94084,7 @@ messages), `summary_model_benched`, and the micro-compaction outcomes), `none` w
 automatic caller that passes no trigger label reads `trigger: unknown` with
 `trigger_class: auto`; a record with no trigger at all reads `unknown` for
 both. `in_place` and `session_rotated` are set only when `split_status` is
-`in_place_committed` or `rotated_committed`; `cache_break` is `null` for
+`in_place_committed` (`session_rotated` is then always `false`); `cache_break` is `null` for
 `scope: provider`.
 
 Numeric fields carry the effect (`tokens_before`, `tokens_after`,
@@ -105173,8 +105152,8 @@ You can also help directly: say "remember this for next time" after a productive
 **What it means:** Compression replaces older conversation history with a summary — that's the point, and it necessarily trades detail for headroom. Know the shape of it:
 
 - Recent messages are protected: by default the last 20 messages stay uncompressed (`protect_last_n`) and the opening exchange is pinned (`protect_first_n: 3`) so the original goal stays visible.
-- Compaction is non-destructive: with the default `compression.in_place: true`, the session keeps one durable id and pre-compaction turns are soft-archived — still searchable via `session_search` and recoverable, not deleted.
-- With `in_place: false` (legacy behavior), each compaction rotates to a **new session linked to the old one** — a titled session becomes `"my project" → "my project #2" → "my project #3"`. If you resume by title, `hermes -c "my project"` automatically picks the most recent variant.
+- Compaction is non-destructive: the session keeps one durable id and pre-compaction turns are soft-archived — still searchable via `session_search` and recoverable, not deleted.
+- Sessions compacted by older releases with the retired `compression.in_place: false` are chains of linked sessions (`"my project" → "my project #2"`). Resuming by title, `hermes -c "my project"` still picks the most recent variant.
 - A focus topic narrows what a full summary preserves: `/compress focus auth-refactor` keeps that thread's detail at the expense of the rest.
 
 If a compressed-away detail matters, ask the agent to search for it (`session_search` reaches the archived turns), or re-paste the key facts into the conversation.
@@ -108821,7 +108800,7 @@ Manage providers, models, tools, and credentials from a real UI instead of editi
 - **Tool-backend installs from the GUI** — run a tool backend's post-setup install steps directly from the app instead of dropping to a terminal. In the terminal backend picker, selecting a backend marked **Needs setup** asks for confirmation first; declining leaves the current backend selected.
 - **Terminal font picker** — choose an installed font in **Settings → Appearance**. Nerd Fonts such as `MesloLGS NF` render Powerlevel10k separators and icons in both interactive and agent terminals; the setting is saved per agent.
 - **Reasoning Blocks** — **Settings → Chat → Reasoning Blocks** (`display.show_reasoning` in `config.yaml`) shows or hides the model's thinking in the transcript (off shows answers only). Open chats update as soon as the setting saves. Typing `/reasoning hide` or `/reasoning show` in the composer flips the same setting and the open transcript follows immediately.
-- **Reopen Last Chat on Launch** — by default the app picks up where you left off on cold start. Turn it off in **Settings → Appearance** (or set `display.resume_last_session: false` in `config.yaml`) to always begin with a fresh chat. Deep links and explicit destinations are never overridden either way.
+- **Reopen Last Chat on Launch** — by default the app picks up where you left off on cold start. The chat opens at once from the copy kept on this computer, even while Hermes itself is still starting; sending waits until it is up. Turn it off in **Settings → Appearance** (or set `display.resume_last_session: false` in `config.yaml`) to always begin with a fresh chat. Deep links and explicit destinations are never overridden either way.
 - **Open-only link** — `hermes://launch` opens Hermes Desktop (or brings a running window to the front) and does nothing else: anything after `launch` is ignored, so it never pre-fills, navigates, or opens a dialog. Use it for an "Open Hermes" button on a page or a shortcut.
 - **Auxiliary-model warning** — if you switch the main model to a new provider while auxiliary tasks (titling, summarization, and similar helpers) are still pinned to another provider, the app warns you so you don't unknowingly split work across two providers.
 - **Per-task reasoning effort** — each row under **Settings → Model → Auxiliary models** has a reasoning selector next to its provider/model pick: a level, **Off**, or **inherit · main model effort** (the default, which removes the task's override). It is saved as `auxiliary.<task>.reasoning_effort` in `config.yaml`, the same key `hermes model` writes, and shows in the row's summary when set. Use it to run frequent helpers such as compression or titling at low or no reasoning while the main agent stays at high.
