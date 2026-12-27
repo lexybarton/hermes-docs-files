@@ -34343,9 +34343,8 @@ overlap, and a command that arrives while the gateway starts up and waits in
 memory until it is ready. Each command that waits in the session queue behind
 other turns uses its own private lane while the gateway runs, for the text its
 turn sends and for its answer, also when the queue runs it before the command's
-own handler resumes. A queued command the queue picks up before its lane data
-is recorded, in the brief moment right after it is queued, answers in the
-channel instead. A `/steer` that
+own handler resumes. A command still waiting in that queue when the gateway
+restarts is answered with `chat.postEphemeral`. A `/steer` that
 runs as its own queued turn answers privately to its sender; text steered into
 a turn that is already running is answered in that turn's lane, or in the
 channel when it runs after that turn as a turn of its own. When a gateway
@@ -34356,11 +34355,15 @@ command in the same turn is not recovered after an unclean restart either;
 resend it. If the gateway cannot clear an earlier turn's restart record, a
 channel slash command that starts its own turn is not started and you are
 asked to resend it.
-Not covered, and they may post in the channel: a command still waiting in the
-session queue when the gateway restarted, a reply the session queue replays
-after a restart, a command Hermes runs again after the conversation ran out of
-room and could not be compressed, and files, streamed replies and interactive
-prompts the command sends. In a DM, which is already private, only a first
+Files in a private answer go to your direct message with Hermes, because Slack
+cannot show a file to one person in a channel. What the command leaves running,
+such as a background process or a subagent, also reports to your direct
+message, text and files: it can finish much later, and Slack does not keep an
+ephemeral message for someone who is away.
+These still post in the channel: the work of `/goal` and `/loop`, scheduled
+jobs and Kanban cards, approval requests, the model picker and confirmation
+buttons. A command Hermes runs again after the conversation ran out of room and
+could not be compressed may post there too. In a DM, which is already private, only a first
 reply within two minutes replaces the placeholder. (Commands typed as regular
 messages — `!cmd` in threads, `@Hermes /cmd` — reply as normal visible messages
 instead.)
@@ -108368,6 +108371,7 @@ Talk to Hermes and hear it back, the same [voice mode](https://hermesagent.com/d
 - **Resizing** — drag any edge or corner of the bar; the opposite edge stays anchored. Native Wayland exposes the right and bottom edges because the compositor does not allow apps to position top-level windows themselves.
 - **Reset layout** — the discard control on the bar restores the default size and (on X11 / macOS / Windows) position. Use this if a persisted size leaves the HUD unusable.
 - **Tap to summon** — enable **Tap to summon HUD** under **Settings → Keyboard Shortcuts → HUD gesture**, then tap and release **⌘+Option** on macOS or **Ctrl+Alt** on Windows/Linux X11. Release both keys within half a second without another key or mouse action. On Windows, use left Alt; right Alt is reserved for AltGr layouts. This opens or focuses the HUD from another app; it does not toggle it closed, record audio, or send a message. Off by default and saved only on this device. macOS requires Input Monitoring permission; the page offers recovery controls only when permission or another error needs attention. Linux Wayland does not expose this gesture, so keep using the in-app HUD shortcut there.
+- **Switching browser tabs** — once Hermes has looked at your Chrome or Chromium window with computer use in this chat, a plain request such as "next tab", "go to the third tab" or "switch to the budget tab", typed into the HUD or spoken in its chained voice mode (your speech is transcribed and sent as your message), switches the tab directly without a model request. In live voice the voice model hands work to the agent in its own words, so those requests always go to the agent. The click asks for approval like any other. It applies only when every word is understood, one tab fits and the browser is the window in front (the HUD itself does not count). Other tabs may change their titles while the approval is open; if the tab you asked for changes, moves or closes, or another window comes up in front of the browser, nothing is clicked and the agent takes over. Questions, several requests in one message, "last tab", tab groups, vertical tabs and attachments all go to the agent as usual, and so does everything while computer use is turned off for the chat. Plugins, hooks and `approvals.tools` rules see the look and the click like any other computer use call; if one refuses, Hermes tells you and nothing is clicked. Linux only for now: on macOS and Windows the agent handles these requests.
 - **Snap to pointer** — **⌘/Ctrl+Shift+G** (a global hotkey, works from any app) jumps the HUD to wherever your cursor is. On native Wayland this is a no-op — the compositor owns placement.
 - **Exiting** — click the exit button on the bar, press **⌘/Ctrl+Shift+H** again, or press **⌘/Ctrl+W** while the HUD has focus. The app window comes back in front with your session and the caret in its composer.
 
@@ -108403,6 +108407,8 @@ desktop:
 ```
 
 `renderer_max_old_space_mb` is applied as `--js-flags=--max-old-space-size=N` and merged with any `--js-flags` you already pass, so neither overwrites the other. Set it when a very long, tool-heavy session drives the renderer past what the machine can spare: the renderer then hits its own limit and reloads (bounded to three reloads per minute) instead of freezing the whole machine.
+
+Hermes also starts every window with `--heap-growing-percent=50`, which makes the window clean up unused memory sooner. In our Linux benchmark that nearly halved the window's memory, for about 17% more processor time while a reply streams. To go back to Chromium's own behaviour, add `"--js-flags=--heap-growing-percent=0"` to `electron_flags`.
 
 Both keys must be written exactly as shown — two spaces of indentation under a top-level `desktop:` key, and four spaces before the `-` of a block list:
 
@@ -111393,6 +111399,10 @@ Hermes applies multi-layer guardrails:
   (`approvals.cron_mode`), single-query, unattended platforms, or any
   headless run — the action is refused rather than auto-approved;
   `--yolo` / `/yolo` still bypass.
+- For clicks and drags, the prompt names a right or middle button and any
+  held keys, for example `drag 3 → 5 with the right button holding 'ctrl'`.
+  If the connected driver cannot do that gesture, it is refused rather than
+  sent as a plain left one.
 - Hard-blocked key combos at the tool level: empty trash, force delete,
   lock screen, log out, force log out.
 - Hard-blocked type patterns: `curl | bash`, `sudo rm -rf /`, fork
