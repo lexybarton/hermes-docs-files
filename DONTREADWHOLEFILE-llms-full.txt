@@ -3484,7 +3484,7 @@ display:
 
 **Info**
 
-Pasting multi-line text is supported — use any of the newline keys above, or simply paste content directly.
+Pasting multi-line text is supported — use any of the newline keys above, or simply paste content directly. A paste stays as ordinary text you can edit until it reaches 50 lines or 10,000 characters; a larger one is saved to a file and shown as a placeholder, and its full text is still sent. A paste that Enter would run as a command (it starts with `/` or `!`, or in the TUI contains `{!…}`) becomes a placeholder from 5 lines or 2,000 characters. Change the limits with [`paste_collapse_threshold` and `paste_collapse_char_threshold`](https://hermesagent.com/docs/reference/advanced-settings).
 
 In terminals using the Kitty keyboard protocol, `Alt+Enter` on the numeric keypad also inserts a newline, including next to a collapsed paste. Modified keypad navigation keys follow their non-keypad equivalents.
 
@@ -5899,6 +5899,12 @@ If you do not want Hermes to auto-generate titles after the first exchange, set
 `auxiliary.title_generation.enabled: false`. Manual titles still work through
 `/title` and `hermes sessions rename`.
 
+When the opening message only points at something, such as "investigate this" with a link or a
+screenshot, there is no topic to name yet. Hermes gives the chat a temporary title and renames it
+from what the agent says during that turn: up to three of its progress updates, then its answer,
+which sets the final title. Those requests send the start of that text to the title model. A chat
+with a clear opening message makes one title request, and a title you set yourself is never replaced.
+
 To keep the instant derived title (the first line of your opening message) but never
 spend a model call upgrading it, set `auxiliary.title_generation.model_upgrade_enabled: false`.
 No background `auto-title` thread starts and no automatic title-model request is sent; the
@@ -5912,7 +5918,7 @@ provider or `base_url`. A single-slot local server that receives the `json_schem
 request while decoding the reply can otherwise answer the reply with `{"title": ...}`,
 which is then stored and replayed as the assistant's turn.
 
-In Hermes Desktop, a plain-text paste over 3,000 characters becomes a generated `.txt`
+In Hermes Desktop, a plain-text paste over 10,000 characters becomes a generated `.txt`
 attachment. The first ~1,000 characters of that paste are handed to the title stages as a
 title-only hint (the agent turn still sees only the attachment reference), so a "summarize
 this" plus a large paste is named after the pasted topic. Files you attach yourself are never
@@ -6604,10 +6610,11 @@ tts:
     model: "voxtral-mini-tts-2603"
     voice_id: "c69964a6-ab8b-4f8a-9465-ec0925096ec8"  # Paul - Neutral (default)
   gemini:
-    model: "gemini-2.5-flash-preview-tts"   # or gemini-3.1-flash-tts-preview
+    model: "gemini-3.8-flash-tts"   # or gemini-3.8-flash-lite-tts
     voice: "Kore"               # 30 prebuilt voices: Zephyr, Puck, Kore, Enceladus, etc.
     audio_tags: false           # Hidden Gemini 3.1 TTS audio-tag insertion
     persona_prompt_file: ""      # Optional Markdown/text file with Gemini voice direction
+    style: ""                    # Gemini 3.8: optional speech_metadata.style; overrides persona file
   xai:
     voice_id: "eve"             # xAI TTS voice
     language: "en"              # ISO 639-1
@@ -6791,7 +6798,7 @@ Example footer appended to a Telegram/Discord/Slack reply:
 — claude-opus-4.7 · 12 tool calls · 2m 14s · $0.042
 ```
 
-Only the **final** message of a turn gets the footer; interim updates stay clean. When that final message would otherwise be the footer on its own (a streamed reply, whose text is already on screen, or a reply that is only a `MEDIA:` photo), the footer goes into the last photo's caption instead, on platforms with photo captions (Telegram), and only if it fits the caption limit (1,024 characters on Telegram). Otherwise it is sent as its own short message, as before.
+Only the **final** message of a turn gets the footer; interim updates stay clean. In the Desktop app and Webapp the footer is drawn under the reply, outside its text, and it is still there when you reopen the chat. When that final message would otherwise be the footer on its own (a streamed reply, whose text is already on screen, or a reply that is only a `MEDIA:` photo), the footer goes into the last photo's caption instead, on platforms with photo captions (Telegram), and only if it fits the caption limit (1,024 characters on Telegram). Otherwise it is sent as its own short message, as before.
 
 ### Per-platform progress overrides
 
@@ -11942,6 +11949,8 @@ The four options:
 - **always** — add to permanent allowlist (saved to `config.yaml`)
 - **deny** (default) — block the command
 
+For the first half second after the prompt appears in the CLI or TUI, Enter and number keys that would allow the command are ignored, so a keystroke meant for the input line (sending a message just as the prompt pops up) cannot approve it. Deny works right away. In the TUI, Esc denies too. In the classic CLI Esc does nothing here: choose deny, or press Ctrl+C, which denies and also stops the current turn.
+
 #### Why you are being asked
 
 Every approval prompt in the CLI, the TUI, the desktop app and messaging platforms carries one
@@ -12887,6 +12896,12 @@ Checkpoints are taken automatically before:
 
 The agent creates **at most one checkpoint per directory per turn**, so long-running sessions don't spam snapshots.
 
+## File versions in Desktop
+
+In Desktop, turn on checkpoints under **Settings → Safety → Checkpoints** before starting work. To recover one file without undoing the conversation, open **Version history** on the file in Desktop. You can also open history from the changed-files card in chat. Pick a saved version by time to preview it or compare text with the file on disk. Checkpoints that didn't change the file don't add another row. For example, if you edited a proposal and a spreadsheet together, you can restore the earlier proposal and keep the new spreadsheet. Review the selected version before confirming. If the file has changed since you compared it, refresh and compare again.
+
+History uses the same checkpoints as `/rollback`. It belongs to the project folder on the machine running the session, not just to the current chat. The time shown is when Hermes saved the snapshot, not necessarily when someone last edited the file. Enabling checkpoints now won't recover earlier changes. Open the folder that owns the checkpoint or a parent project containing it. If a nested project has its own checkpoints, Hermes looks there first; it never restores from outside the conversation’s folder. Only existing regular files in that folder are supported, not symlinks, deleted files or files in a sandbox. Excluded files and pruned snapshots don't appear. A file can have versions even when its format or size prevents a preview.
+
 ## Quick Reference
 
 In-session slash commands:
@@ -13317,6 +13332,7 @@ See [Toolsets Reference](https://hermesagent.com/docs/reference/toolsets-referen
 A few tool behaviors are worth knowing when you read agent transcripts:
 
 - **Signal deaths are explained.** When a terminal command is killed by a signal, the result carries a human-readable note instead of a bare numeric code — e.g. exit `-9`/`137` becomes "terminated by signal 9: SIGKILL — often the kernel OOM killer on memory exhaustion, or an explicit kill -9", and segfaults, aborts, SIGTERM, broken pipes, and CPU/file-size limits are labeled the same way. Negative codes (subprocess semantics) are stated definitively; the shell's `128+signum` convention is hedged with "usually" since an application can legitimately exit with those codes.
+- **Patching numbered records.** If a line in `old_string` starts with a numeric field followed by a tab, comma, or pipe, `patch` skips similarity-based guesses. Exact matches, formatting normalization, and recovery of copied `read_file` line numbers still work. On a miss, read the current rows before retrying. Matching is still text-based, not a table lookup; include surrounding lines to disambiguate repeated text.
 - **UTF-16 text files are transcoded, not refused.** `read_file` detects UTF-16 (BOM or byte-pattern heuristic, either endianness — common for Windows Notepad files and PowerShell `>` redirects) and transcodes it to UTF-8 for display instead of flagging the file as binary. The result includes a hint disclosing the conversion; edits via `patch`/`write_file` re-encode as UTF-8. Files over 10 MB and genuinely binary files still get the binary-file refusal.
 
 ## Terminal Backends
@@ -17846,7 +17862,7 @@ command to run. In Desktop, expand **Details** to see why the update paused and 
 or choose **Open the Plugins tab** to view that agent’s plugins. Neither action installs the update. Both routes
 use the update security scan, and an unattended update never accepts a widened
 `verified` or `community` catalog pin, a widened inactive `tier: official` catalog
-pin, or a widened Git update (new tools, hooks, capabilities), new capabilities, or a caution scan verdict on a Git update: those
+pin, or a widened Git update (new tools, hooks, capabilities, required environment variables or MCP server launches), new capabilities, or a caution scan verdict on a Git update: those
 wait for you to run the update yourself. (A catalog re-pin accepts a caution
 verdict, because a reviewer read that pin when it was admitted to the catalog.)
 Catalog re-pins for active `tier: official` installs skip the widening prompt
@@ -18008,13 +18024,30 @@ granted, `hermes plugins update` surfaces the additions and asks again. New
 capabilities stay off until you consent — a plugin update can never silently
 widen its access. Catalog re-pins go one step further: when the new pin adds
 tools, hooks, Python dependencies, host capabilities, a provider sign-in
-(`requires_auth`), a new or changed OAuth client (`oauth:`) or a Desktop UI half the installed version did not have, the CLI shows the delta and asks `y/N` before
+(`requires_auth`), a new or changed OAuth client (`oauth:`), a newly required
+environment variable (`requires_env`), a new or changed MCP server launch, or a Desktop UI half the installed version did not have, the CLI shows the delta and asks `y/N` before
 anything moves, and the Desktop / dashboard **Update** button opens the same
 confirmation. Declining (or a non-interactive session) leaves the plugin at
 the old pin. Active `tier: official` catalog installs skip this widening prompt
 and new Python-dependency prompts; disabled or inactive `tier: official`
 installs (like `verified`, `community`, and Git updates) still prompt, and new
 host capabilities still stay ungranted in the separate grant store until you consent.
+
+An MCP server launch is one line per server in a portable plugin's `mcp.json`:
+the command and arguments (or the remote URL), its working directory, the
+names of the environment variables or headers it sets, and whether it asks
+before writes (`trust: untrusted`). A new server, any change to that line, or a
+dropped `trust: untrusted` counts as new. Values are never shown, since they are
+often secrets, and the same manifest or `mcp.json` with its keys or lists
+in another order changes nothing.
+
+Unattended updates (auto-update, **Update all**, `/plugins update`) hold
+any of these changes for review, for tracked Git installs as well as catalog
+pins (active `tier: official` pins excepted, as above). Naming a tracked Git install (`hermes plugins update NAME`, or that
+plugin's own **Update** button) still applies the update, since you chose that
+source. It now names what the update added, for example
+`⚠ This update adds hooks: on_session_start`, and the Desktop/dashboard update
+result carries the same lines in `warnings`.
 
 **Non-interactive sessions fail closed:** installing or updating without a
 TTY completes the install, but declared capabilities are *not* granted. Run
@@ -19785,6 +19818,13 @@ out a whole period. The scheduler re-runs it automatically after **5, 15, and
 back to the normal schedule. Because zero API calls were made, the re-run is
 spend-neutral and cannot duplicate any side effect. Re-runs also do not count
 toward a job's `repeat` limit: the occurrence they repeat already counted once.
+
+The same ladder covers a provider outage before the first reply: when the
+model's server answers every attempt with a 5xx error, an overload (529/503) or a
+timeout, and the agent's own retries run out without a single completed model
+call, the run is re-run on the same schedule. Rate limits and usage walls are
+handled by the quota hold below; authentication, billing and policy refusals are
+never re-run.
 
 The same protection covers a narrower storage outage: if a turn fails closed
 because the session store stayed locked **before any tool ran in that turn**,
@@ -21890,7 +21930,7 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 - **Link** — `task_links` row recording a parent → child dependency. The dispatcher promotes `todo → ready` when all parents are `done`. Adding a link to a running child is rejected because it cannot gate work already claimed; the one exception is an active worker linking its own card, with dispatcher-provided run ownership, immediately before a dependency-block handoff.
 - **Comment** — the inter-agent protocol. Agents and humans append comments; when a worker is (re-)spawned it reads the full comment thread as part of its context.
 - **Workspace** — the directory a worker operates in. Three kinds:
-  - `scratch` (default) — fresh tmp dir under `~/.hermes/kanban/workspaces/<id>/` (or `~/.hermes/kanban/boards/<slug>/workspaces/<id>/` on non-default boards). **Deleted when the task completes** — scratch is ephemeral by design. Files explicitly declared through `kanban_complete(artifacts=[...])` or `kanban_request_review(artifacts=[...])` are copied into durable per-task attachment storage before cleanup (a review handoff stages them at handoff time, since the reviewer's later completion is what deletes the scratch workspace); existing deliverable paths in legacy completion summaries receive the same treatment. Other scratch files are removed. A missing declared scratch artifact keeps the task in-flight so the worker can correct the path and retry. Use `worktree:` or `dir:<path>` when the whole workspace should remain available. The first time a scratch workspace is created on an install, the dispatcher logs a warning and emits a `tip_scratch_workspace` event on the task (visible via `hermes kanban show <id>`).
+  - `scratch` (default) — fresh tmp dir under `~/.hermes/kanban/workspaces/<id>/` (or `~/.hermes/kanban/boards/<slug>/workspaces/<id>/` on non-default boards). **Deleted when the task completes** — scratch is ephemeral by design. Files explicitly declared through `kanban_complete(artifacts=[...])` or `kanban_request_review(artifacts=[...])` are copied into durable per-task attachment storage before cleanup (a review handoff stages them at handoff time, since the reviewer's later completion is what deletes the scratch workspace); existing deliverable paths in legacy completion summaries receive the same treatment. Other scratch files are removed. A relative path in `artifacts` is read from the task's workspace, for every workspace kind; one that leads outside the workspace is refused. If the worker's terminal is in a subfolder of the workspace, a file that exists only there is used; if the subfolder and the workspace root hold different files of that name, the handoff is refused and names both, so the worker can give the full path. A missing declared scratch artifact keeps the task in-flight so the worker can correct the path and retry. In a `dir:` or `worktree` workspace the task still completes, and the completion message names the files that were not found (`hermes kanban show <id>` lists them as `missing_artifacts`). Use `worktree:` or `dir:<path>` when the whole workspace should remain available. The first time a scratch workspace is created on an install, the dispatcher logs a warning and emits a `tip_scratch_workspace` event on the task (visible via `hermes kanban show <id>`).
   - `dir:<path>` — an existing shared directory (Obsidian vault, mail ops dir, per-account folder). **Must be an absolute path.** Relative paths like `dir:../tenants/foo/` are rejected at dispatch because they'd resolve against whatever CWD the dispatcher happens to be in, which is ambiguous and a confused-deputy escape vector. The path is otherwise trusted — it's your box, your filesystem, the worker runs with your uid. That trust is about which path is used: the dispatcher's worker launcher does not import Python files from the workspace, so a file such as `inspect.py` or a Hermes checkout in the workspace cannot replace the installed Hermes or the standard library for the launcher. This is the trusted-local-user threat model; kanban is single-host by design. **Preserved on completion.**
   - `worktree` — a git worktree under `.worktrees/<id>/` for coding tasks. Use `worktree:<path>` to pin the exact target path. Worker-side `git worktree add` creates it, using `--branch` when provided. **Preserved on completion.**
 - **Dispatcher** — a long-lived loop that, every N seconds (default 60): reclaims stale claims, reclaims crashed workers (PID gone but TTL not yet expired), reaps workers that outlived their finished run (a worker still alive after its own `kanban_complete`/`kanban_block` is terminated once its run has been closed for two minutes, leaving it time to finish its final turn — matched by PID *and* spawn-time fingerprint, so a recycled PID is never signalled; recorded as a `terminal_worker_reaped` event), promotes ready tasks, atomically claims, spawns assigned agents. Runs **inside the gateway** by default (`kanban.dispatch_in_gateway: true`). One dispatcher sweeps all boards per tick; workers are spawned with `HERMES_KANBAN_BOARD` pinned so they can't see other boards. After `kanban.failure_limit` consecutive spawn failures on the same task (default: 2) the dispatcher auto-blocks it with the last error as the reason — prevents thrashing on tasks whose agent doesn't exist, workspace can't mount, etc.
@@ -26698,7 +26738,7 @@ Three escape hatches bypass the interactive prompt — any one is sufficient:
 
 Only a foreground `hermes chat` (or `hermes rl`) ever asks. The gateway, cron, `hermes mcp-serve --tools` (the mcp-serve plugin), `hermes acp` and CI never prompt, even when stdin looks like a terminal (a hidden console from a Windows login-item launcher does), so they need one of these three or an allowlist entry. Otherwise a newly-added hook stays un-registered and a warning names the agent's allowlist file it is missing from (`profiles/<name>/shell-hooks-allowlist.json` for a non-default agent). `hermes gateway run --accept-hooks` (like `HERMES_ACCEPT_HOOKS=1` on the gateway) approves the hooks of every agent that gateway serves, including hooks added after it started.
 
-**Script edits are silently trusted.** The allowlist keys on the exact command string, not the script's hash, so editing the script on disk does not invalidate consent. `hermes hooks doctor` flags mtime drift so you can spot edits and decide whether to re-approve.
+**An approval covers the script bytes it saw.** Approving a hook records the SHA-256 of the file it runs beside the command: the script, or the program itself for a command such as `tee -a audit.log` (never a file the command only reads or writes). If the file changes afterwards (a plugin or dotfiles update, a `git pull`, an edit), the hook does not run the new bytes until you approve it again: a foreground `hermes` asks once more, `--accept-hooks` / `HERMES_ACCEPT_HOOKS=1` / `hooks_auto_accept: true` re-approve it automatically, and everywhere else (gateway, cron, Desktop sessions) it is skipped with a warning, or, for a `fail_closed` hook, its tool call is blocked. An approval saved before Hermes recorded hashes keeps working while the script's modification time still matches the one it recorded and is pinned at its next run; one whose script was modified since is treated as changed. `hermes hooks list` and `hermes hooks doctor` show which hooks changed.
 
 #### Manual allowlisting
 
@@ -26724,7 +26764,7 @@ The command string must match the configured hook command exactly. A path-keyed 
 | `hermes hooks list` | Dump configured hooks with matcher, timeout, and consent status |
 | `hermes hooks test <event> [--for-tool X] [--payload-file F]` | Fire every matching hook against a synthetic payload and print the parsed response |
 | `hermes hooks revoke <command>` | Remove every allowlist entry matching `<command>` (a running gateway stops running it within about 30 seconds) |
-| `hermes hooks doctor` | For every configured hook: check exec bit, allowlist status, mtime drift, JSON output validity, and rough execution time |
+| `hermes hooks doctor` | For every configured hook: check exec bit, allowlist status, whether the script changed since approval, JSON output validity, and rough execution time |
 
 ### Security
 
@@ -28842,7 +28882,7 @@ vision:
 
 The session database stores user messages as text, with one `[screenshot]` line per attached image. A turn whose history is rebuilt from the database (every request to the [API server](https://hermesagent.com/docs/user-guide/features/api-server) that continues a session with `X-Hermes-Session-Id`, `hermes chat --resume`, a gateway restart) used to show the model that placeholder, so a follow-up question about a photo sent one message earlier got a guess.
 
-When the model takes images natively (see [Image Routing](#image-routing-vision-capable-vs-text-only-models)), Hermes now sends the most recent images again, in their original message:
+When the model takes images natively (see [Image Routing](#image-routing-vision-capable-vs-text-only-models)), Hermes now sends the most recent of your images again, in their original message:
 
 ```yaml
 vision:
@@ -28850,6 +28890,7 @@ vision:
 ```
 
 - The bytes come from the copy Hermes already keeps for every attached image under `cache/documents/native-inputs/` in the agent's Hermes home. The database and session messages API stay text only. On filesystems with hard links, new attachments also get a short absolute path such as `/home/alex/.hermes/cache/documents/files/blue-river-fox.png`. This is another name for the same file, not a second copy. The model can pass it directly to tools and scripts. Name collisions add another word. The short path expires with the attachment; a small name reservation prevents reuse for a different file. Older attachments and filesystems without hard links keep their original paths. Remote backends that sync files individually rather than mounting the cache can transfer the attachment twice, once per name.
+- Images the agent opened itself (a native `vision_analyze` result or browser screenshot) are kept in the same folder and re-sent too. The window does not apply to them: all of them go back, up to the same request limits as within a turn, so the prompt cache survives into your next message. The 24-hour cleanup below removes them like an image attached in chat.
 - A re-sent message is byte-identical to the request that first carried the image, so the provider's prompt cache stays valid. Older images leave the window in batches: with the default 3, the newest 3 to 5 images are re-sent, and every third new image drops the oldest batch at once. An earlier message is rewritten at most once per batch, not on every new photo, and an image that left the window does not come back.
 - Replay reaches only images whose kept copy still exists. On the gateway, the kept copy of an image attached in chat is removed once it is older than the media-cache age (24 hours), so a follow-up more than a day later sees `[screenshot]` again. The removal can also happen in the middle of a session, which changes the request once. Images sent to the API server stay with the API request record that carried them and are not removed by that 24-hour cleanup.
 - Images outside the window, images sent as remote URLs (they can expire, which would fail every later turn), and retained files that are missing or changed keep the `[screenshot]` text.
@@ -29041,9 +29082,9 @@ pages. Direct FAL requires a funded `FAL_KEY`; managed-gateway availability
 depends on that gateway's endpoint allowlist and is not implied by FAL availability.
 Existing provider and model defaults are unchanged.
 
-## OpenAI API: GPT Image 2.5
+## OpenAI API: GPT Image 2.5 and 2.6
 
-The **OpenAI** provider supports GPT Image 2.5 Flare (fast everyday creation)
+The **OpenAI** provider supports GPT Image 2.5 and 2.6 Flare (fast everyday creation)
 and Sunburst (precision generation and editing), using `OPENAI_API_KEY`.
 Select them through `hermes tools` → Image Generation → OpenAI, or set:
 
@@ -29052,24 +29093,32 @@ hermes config set image_gen.provider openai
 hermes config set image_gen.openai.model gpt-image-2.5-flare
 ```
 
-`gpt-image-2.5-flare` and `gpt-image-2.5-sunburst` use automatic quality.
-Append `-low`, `-medium`, `-high`, `-xhigh`, or `-max` to select a fixed quality,
-for example `gpt-image-2.5-sunburst-high`. Both support generation and editing
-with up to 16 reference images. Existing GPT Image 2 selections and the
-`gpt-image-2-medium` default are unchanged.
+`gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare` and
+`gpt-image-2.6-sunburst` use automatic quality. Append `-low`, `-medium`, `-high`,
+`-xhigh`, or `-max` to select a fixed quality, for example
+`gpt-image-2.6-sunburst-high`. All four support generation and editing with up
+to 16 reference images. Hermes requests raster PNG output from 2.6; its SVG, animated GIF and `complexity` options are not exposed.
 
-This is paid API usage, separate from a ChatGPT/Codex subscription. Both models
+OpenAI retires `gpt-image-2` on February 10, 2027 and recommends 2.6 Sunburst or
+Flare instead ([deprecations](https://developers.openai.com/api/docs/deprecations)).
+The `gpt-image-2-medium` default is unchanged until then. Once OpenAI refuses
+`gpt-image-2`, Hermes makes the image with 2.6 Flare at the same quality, so no
+settings change is needed. Pick a 2.6 tier to move early.
+
+This is paid API usage, separate from a ChatGPT/Codex subscription. All four models
 cost $5 per million text-input tokens, $8 per million image-input tokens, and
 $30 per million image-output tokens (cached input rates are $1.25 and $2,
 respectively). Per-image cost varies with usage; the GPT Image 2 calculator
 does not estimate 2.5 token consumption. See the official
 [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.5-flare) and
-[Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst) docs.
+[Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst) docs, and
+[2.6 Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) /
+[2.6 Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst).
 
-The **OpenAI (Codex auth)** provider does not offer 2.5. The Codex backend
+The **OpenAI (Codex auth)** provider does not offer 2.5 or 2.6. The Codex backend
 accepts any `model` value (including nonexistent ids) and generates with its
 own server-managed engine, so a "selected" Flare or Sunburst tier would be a
-label with no effect. Pick the direct OpenAI API provider or FAL for 2.5.
+label with no effect. Pick the direct OpenAI API provider or FAL for those.
 
 ### Custom OpenAI-compatible image endpoint
 
@@ -29170,7 +29219,7 @@ Two inputs drive the edit:
 | Backend | Image-to-image | Reference cap | How |
 |---|---|---|---|
 | **FAL.ai** (edit-capable models below) | ✓ | up to 16 (per model) | routes to the model's `/edit` endpoint; on the Nous Tool Gateway (paid plans) local files are uploaded to FAL's CDN at full size (see the note below), otherwise they are embedded in the request and downscaled to fit 3.5 MB in total |
-| **OpenAI** (GPT Image 2 / 2.5 Flare / Sunburst) | ✓ | up to 16 | `images.edit()` |
+| **OpenAI** (GPT Image 2 / 2.5 & 2.6 Flare / Sunburst) | ✓ | up to 16 | `images.edit()` |
 | **xAI** (Grok Imagine) | ✓ | 1 | `/v1/images/edits` (`grok-imagine-image-quality`) |
 | **Krea** (`Krea 3`) | ✓ | up to 4 | instruction-following edit of the pictures given (`image_urls`); local files are embedded in the request, up to 3 MB in total |
 | **Krea** (`Krea 2`) | ✓ | up to 10 | reference-guided generation (`image_style_references`); local files are embedded in the request, up to 3 MB in total |
@@ -29354,7 +29403,7 @@ tts:
     voice_id: "pNInz6obpgDQGcFmaJgB"  # Adam
     model_id: "eleven_multilingual_v2"
   openai:
-    model: "gpt-4o-mini-tts"
+    model: "gpt-4o-mini-tts"    # retires 2027-01-06; Hermes then uses gpt-realtime-2.1-mini (see below)
     voice: ""                   # unset: marin for gpt-*-tts on OpenAI or Nous, alloy for tts-1/tts-1-hd and a custom base_url. gpt-4o-mini-tts: marin, cedar, alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer, verse (tts-1 has no marin/cedar)
     instructions: "Speak warmly and conversationally, at a natural, relaxed pace."  # Delivery direction for gpt-*-tts models only; "" sends nothing
     base_url: "https://api.openai.com/v1"  # Override for OpenAI-compatible TTS endpoints
@@ -29376,10 +29425,11 @@ tts:
     model: "voxtral-mini-tts-2603"
     voice_id: "c69964a6-ab8b-4f8a-9465-ec0925096ec8"  # Paul - Neutral (default)
   gemini:
-    model: "gemini-2.5-flash-preview-tts"  # or gemini-3.1-flash-tts-preview
+    model: "gemini-3.8-flash-tts"  # or gemini-3.8-flash-lite-tts
     voice: "Kore"               # 30 prebuilt voices: Zephyr, Puck, Kore, Enceladus, Gacrux, etc.
     audio_tags: false           # Enable hidden Gemini 3.1 TTS audio-tag insertion
     persona_prompt_file: ""      # Optional Markdown/text file with Gemini voice direction
+    style: ""                    # Gemini 3.8: optional concise delivery style
   xai:
     voice_id: "eve"             # or a custom voice ID — see docs below
     language: "en"              # BCP-47 code (e.g. "en", "pt-BR") or "auto" for detection
@@ -29428,6 +29478,12 @@ Gemini TTS can follow natural-language performance direction. Set `tts.gemini.pe
 
 If the file contains `{transcript}` or `{{ transcript }}`, Hermes replaces that placeholder with the live TTS text. Otherwise, Hermes appends a labeled `TRANSCRIPT` section automatically. The persona prompt stays local and is not shown in the chat reply.
 
+**Gemini 3.8 Flash and Flash-Lite** use a different request format: `parts[].text` is only the spoken transcript, while voice direction goes into `parts[].speech_metadata.style`. The `persona_prompt_file` is used as style, including existing scene/director notes; `tts.gemini.style` overrides that file, and non-empty per-call `instructions` override both. For best results, migrate long persona descriptions to [Voice design](https://ai.google.dev/gemini-api/docs/voice-design) and use the resulting `voice_...` ID in `tts.gemini.voice` with short style direction. A file written for 2.5/3.1 with `{transcript}` / `{{ transcript }}` keeps working: Hermes leaves out the placeholder and a `TRANSCRIPT` heading above it. Legacy 2.5/3.1 prompt composition is unchanged.
+
+Gemini 3.8 supports point-in-time angle-bracket events (`<laugh>`, `<sigh>`, `<short pause>`) in the transcript; sustained directions belong in style. When `audio_tags` is enabled, Hermes uses an auxiliary model to insert only supported momentary events for 3.8 and rejects any rewrite that changes the spoken text or adds unsupported tags. The existing square-bracket rewrite remains limited to 3.1. Unary 3.8 returns WAV by default; Hermes also accepts L16 PCM by response MIME.
+
+**Retirement:** Google shuts down `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` and `gemini-3.1-flash-tts-preview` on 2027-01-30 ([Gemini deprecations](https://ai.google.dev/gemini-api/docs/deprecations)); `gemini-3.8-flash-tts` is the default. A config still holding the old seeded default (`gemini-2.5-flash-preview-tts`) is moved to the new default automatically on update. The 3.1 square-bracket tag example below also stops working on that date.
+
 ```yaml
 tts:
   provider: gemini
@@ -29453,6 +29509,14 @@ tts:
 The rewrite uses `auxiliary.tts_audio_tags` and defaults to your main chat model. Override that auxiliary task if you want tag insertion handled by a cheaper or faster model.
 
 **Streaming sample rate (OpenAI-compatible endpoints)**: streaming playback receives headerless raw PCM, so Hermes must know its sample rate. The official OpenAI API emits 24 kHz. A compatible server that reports its rate — the `X-Audio-Sample-Rate` response header, or `rate=` in the `Content-Type` (`audio/pcm; rate=44100`) — is honored automatically: the speaker, the temp-WAV player and the gateway audio stream all open at the reported rate once the response arrives. For servers that report nothing, set `tts.openai.pcm_sample_rate` to the endpoint's output rate (e.g. `22050` for Piper-backed servers); otherwise speech plays at the wrong speed and pitch. Invalid values log a warning and fall back to `24000`. The Desktop's client-direct speech honours the same header and key.
+
+**OpenAI speech models retire on January 6, 2027**: OpenAI [shuts down](https://developers.openai.com/api/docs/deprecations#2026-10-01-text-to-speech-models) `gpt-4o-mini-tts`, `tts-1` and `tts-1-hd` that day. With your own OpenAI key you don't have to change anything: they keep speaking until OpenAI refuses them, then Hermes speaks with the replacement, `gpt-realtime-2.1-mini`, and logs one warning. To switch earlier, set `tts.openai.model: gpt-realtime-2.1-mini`. Three things differ on the new model:
+
+- `onyx`, `fable` and `nova` don't exist there. Hermes speaks with `cedar`, `ballad` and `coral` instead.
+- `speed` stops at 1.5.
+- It is a conversational model told to read your text aloud, so on rare occasions a word can differ from the text.
+
+A custom `tts.openai.base_url` is never switched. The Nous Subscription route has its own model list and is not covered by this switch.
 
 **Language (OpenAI-compatible endpoints)**: `tts.openai.language` is forwarded to the endpoint as a `lang_code` request parameter. It is intended for OpenAI-compatible TTS servers that support `lang_code` — for example [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI), where `language: "es"` selects the Spanish phonemizer instead of the English default. Leave it unset when using the official OpenAI API, which does not accept this parameter. When unset, nothing extra is sent.
 
@@ -36797,17 +36861,27 @@ hermes pm install --extra matrix-e2ee
 
 With E2EE set to `optional` or `required` (`MATRIX_E2EE_MODE`, or the agent's `platforms.matrix.e2ee_mode` in `config.yaml`), the gateway also installs it when the adapter connects, and `hermes update` adds it, both judged by the same E2EE mode the adapter connects with. The `[matrix]` extra on its own is the plain client: it never resolves `python-olm`, so an E2EE-off deployment installs no crypto dependency and needs no C++ toolchain. `python-olm` ships wheels only for Linux on Python 3.11/3.12; elsewhere it compiles the bundled libolm, which needs `cmake` and a C++ compiler.
 
-You also need `libolm` installed on your system:
+`python-olm` has no wheel for the Python Hermes runs on, so it builds from source, compiling the copy of `libolm` it bundles (a system `libolm` is not used). The build needs GCC and CMake (or GNU make), and it only succeeds on **Linux**: on Windows and macOS the bundled `libolm` does not compile, so `[matrix-e2ee]` is gated to Linux. Encrypted rooms on macOS or Windows need Proxy Mode (see below).
+
+The build prerequisites are:
 
 ```bash
 # Debian/Ubuntu
-sudo apt install libolm-dev
-
-# macOS
-brew install libolm
+sudo apt install build-essential cmake
 
 # Fedora
-sudo dnf install libolm-devel
+sudo dnf install gcc gcc-c++ make cmake
+```
+
+Hermes' Python records Clang as its compiler. Hermes builds with GCC instead when
+Clang isn't installed, but keeps Clang when it is, and current Clang cannot compile
+`libolm`, so point the build at GCC. With CMake 4 or newer, also accept the bundled
+project's old CMake minimum:
+
+```bash
+export CC=gcc CXX=g++
+export CMAKE_POLICY_VERSION_MINIMUM=3.5   # CMake 4 or newer only
+hermes pm install --extra matrix-e2ee
 ```
 
 ### Enable E2EE
@@ -36921,7 +36995,7 @@ Other Matrix clients (Element, matrix-commander) may cache the old device keys. 
 
 **Info**
 
-If `mautrix[encryption]` (the `[matrix-e2ee]` extra) cannot be installed or `libolm` is missing, `optional` mode falls back to a plain (unencrypted) client with a warning in the logs, and `required` mode refuses to start the Matrix adapter with an error. With `MATRIX_E2EE_MODE=off` (the default) nothing is installed and no warning is logged.
+If the E2EE dependencies are missing (always the case on macOS and Windows), `MATRIX_E2EE_MODE=optional` falls back to a plain (unencrypted) client and logs a warning. `required` mode, which `MATRIX_ENCRYPTION=true` also selects, refuses to connect instead; set `MATRIX_E2EE_MODE=off` or `optional` to run Matrix unencrypted.
 
 ## Home Room
 
@@ -37053,10 +37127,10 @@ cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['matrix'], expl
 
 ### Encryption errors / "could not decrypt event"
 
-**Cause**: Missing encryption keys, `libolm` not installed, or the bot's device isn't trusted.
+**Cause**: Missing encryption keys, `python-olm` not installed, or the bot's device isn't trusted.
 
 **Fix**:
-1. Verify `libolm` is installed on your system (see the E2EE section above).
+1. Verify the E2EE dependencies are installed (Linux only; see [Requirements](#requirements)).
 2. Make sure `MATRIX_ENCRYPTION=true` is set in your `.env`.
 3. In your Matrix client (Element), go to the bot's profile -> Sessions -> verify/trust the bot's device.
 4. If the bot just joined an encrypted room, it can only decrypt messages sent *after* it joined. Older messages are inaccessible.
@@ -37147,10 +37221,14 @@ history, so other clients trust it immediately.
 
 ## Proxy Mode (E2EE on macOS)
 
-The `matrix` extra is gated to Linux. On macOS or Windows, run the Matrix
-adapter and encryption dependencies in a Linux container and forward requests
-to the native agent. The example below uses a macOS host; the same separation
-applies to Windows with the corresponding host address and authentication.
+For unencrypted rooms on macOS or Windows, run `hermes pm install --extra matrix`
+and restart the gateway. The base extra works natively with `MATRIX_E2EE_MODE=off`.
+
+Matrix E2EE needs `python-olm`, which only installs on Linux (the `matrix-e2ee`
+extra). For encrypted rooms on macOS or Windows, run the Matrix adapter and its
+encryption dependencies in a Linux container and forward requests to the native
+agent. The example below uses a macOS host; the same separation applies to Windows
+with the corresponding host address and authentication.
 
 ### How It Works
 
@@ -37182,6 +37260,14 @@ API_SERVER_ENABLED=true
 API_SERVER_KEY=your-secret-key-here
 API_SERVER_HOST=0.0.0.0
 ```
+
+**Warning — Keep Matrix off the host**
+
+Remove `MATRIX_ACCESS_TOKEN` and `MATRIX_PASSWORD` from the Mac's `~/.hermes/.env`.
+The host can run plaintext Matrix itself, so leftover credentials would connect a
+second, unencrypted client next to the container: duplicate replies, and on a shared
+token the host can consume the room keys the container needs. Give the container its
+own access token.
 
 - `API_SERVER_HOST=0.0.0.0` binds to all interfaces so the Docker container can reach it.
 - `API_SERVER_KEY` is required for non-loopback binding. Pick a strong random string.
@@ -40980,9 +41066,11 @@ OAuth JSON state is stored in the active profile's `$HERMES_HOME/mcp-tokens/` di
 
 Hermes restores cached metadata on startup. If it is missing and stored tokens exist, Hermes attempts metadata discovery before refresh; keeping the metadata file avoids that extra discovery step and preserves the discovered token endpoint. Missing metadata does not by itself require a new login, but failed discovery or refresh can still require re-authorization.
 
+If the token endpoint answers a refresh with HTTP 429 or 5xx, Hermes keeps the sign-in and reports a temporary connection error instead of starting a new login. It waits for the server's `Retry-After` (one second when missing or unreadable, at most an hour) before it refreshes again. A rejected grant (`400 invalid_grant`) still requires signing in again.
+
 Refresh tokens are bound to the authorization server that granted them: Hermes records the discovered issuer alongside the cached tokens and, if a server's advertised authorization server ever changes (server migration, metadata edit, or hijack), the stored refresh token is dropped instead of being sent to the new issuer. The current access token keeps working until it expires, then a normal re-authorization runs against the new issuer.
 
-Stored tokens are also tied to the server `url` they were granted for. If you change the `url` but keep the server name, Hermes won't use the old tokens at the new URL. You can switch back to the original URL and reuse valid tokens before starting a new sign-in. To use the new URL, run `hermes mcp login <server>` or select *Authorize* in Desktop or the dashboard. The CLI browser flow clears the old tokens when login starts, even if you cancel. Older token files without a URL record adopt the first URL they're used with.
+Stored tokens are also tied to the server `url` they were granted for. If you change the `url` but keep the server name, Hermes won't use the old tokens at the new URL. You can switch back to the original URL and reuse valid tokens before starting a new sign-in. To use the new URL, run `hermes mcp login <server>` or select *Authorize* in Desktop or the dashboard. The stored sign-in stays in use until the new one succeeds. When a new sign-in fails, times out or is cancelled, Hermes asks whether to keep the previous one: the terminal asks `Keep using your previous sign-in to NAME? [Y/n]`, and Desktop and the dashboard show **Keep** and **Sign out**. It is deleted only when you answer `n` or choose **Sign out**; without a terminal, and for `reauth --all`, Hermes keeps it and prints how to sign out. `hermes mcp login` exits with 0 when you are signed in, 1 when the sign-in did not complete, and 3 when the server is not in the config. Older token files without a URL record adopt the first URL they're used with.
 
 The redirect back from the authorization server is checked against RFC 9207: when the server's metadata advertises `authorization_response_iss_parameter_supported`, a redirect without a matching `iss` is rejected. Figma's authorization server (`https://api.figma.com`) advertises that support and then omits `iss`; Hermes fills the missing value from the discovered issuer for that one issuer and logs a warning, so `hermes mcp login figma` completes. A present-but-different `iss` is still rejected, and no other server gets the exemption.
 
@@ -42666,6 +42754,22 @@ gateway:
 Requests that include an explicit `provider` — and the Hermes-native
 `/v1/runs` and session-chat endpoints — always honor the requested model
 regardless of this flag.
+
+The response's `model` field names the model that actually served the turn,
+never an echo of a value Hermes did not run: a `model_routes` alias reports
+its target model, a bare `model` ignored because `direct_model_requests` is
+off reports the gateway default, and a provider fallback reports the fallback
+model. A request for the advertised agent name (`hermes-agent` or your
+profile name) gets that name back. The first frame of a stream is sent before
+the turn runs, so when the served model is not known yet it carries the
+advertised agent name; the final frame always carries the served model.
+
+When the provider rejects a model the request asked for, Hermes answers with
+OpenAI's `404` `model_not_found` error (`param: "model"`) instead of a `200`
+whose content is the failure. A stream that has already started ends with
+that error on its final frame. The selection is per request: the next request
+without a `model` runs on the gateway default again, and config.yaml is never
+changed.
 
 Example:
 
@@ -50292,8 +50396,10 @@ attempt anyway:
   consecutive overload aborts in one session the overload stops counting as
   terminal and compress() commits the deterministic fallback
   (`failure_class=summary_overload_degraded`) — a bounded middle-window loss
-  instead of letting the transcript grow into `compression_exhausted` and a
-  gateway auto-reset that discards the whole session. A successful summary
+  instead of letting the transcript grow into `compression_exhausted`, which
+  resets a messaging chat to a fresh session (a Desktop, TUI, CLI or API chat
+  is kept: its user can pick a bigger model, `/compress` or `/new`; only a
+  bot's DM still resets its Bot Chat). A successful summary
   resets the budget; `abort_on_summary_failure: true` still hard-aborts every
   attempt.
 - **Provider-proven overflow** — when the provider itself rejects the request
@@ -56165,6 +56271,7 @@ Options:
 | `--all` | On `start` / `restart` / `stop`: act on **every agent's** gateway, not just the active `HERMES_HOME`. Useful if you run multiple agents side-by-side and want to restart them all after `hermes update`. |
 | `-y`, `--yes` | On `stop` / `restart`: when the gateway is running chat turns, cron jobs or background delegations, the command lists them and asks `y/N` before interrupting them. `--yes` skips the question. With no terminal to ask on (scripts, cron) it refuses unless `--yes` is passed. `--interrupt` is an alias. |
 | `--detach` | On `restart`: when no gateway service is installed, start the replacement in the background (the way `hermes gateway ensure` starts one) instead of in the current terminal. The desktop app and the updater's recovery restart pass it so their short-lived restart call never becomes the gateway itself. Service, supervisor and Windows-task restarts are unchanged. |
+| `--when-idle` | On `restart`: when the gateway is running chat turns, cron jobs or background delegations, let them finish. The gateway keeps serving and restarts at its first idle moment, instead of asking or refusing. An idle gateway restarts at once. The desktop app passes it when an update left the old gateway running. On Windows, or when the running gateway is older than v0.23.2, a busy gateway still refuses. |
 | `--no-supervise` | On `run`: inside the s6-overlay Docker image, opt out of auto-supervision and use pre-s6 foreground semantics — gateway runs as the container's main process with no auto-restart. No-op outside the s6 image. Equivalent to setting `HERMES_GATEWAY_NO_SUPERVISE=1`. |
 | `--external-supervisor` | On `run`: declare that a wrapper-provided process manager owns the foreground gateway. Use this when `sudo`, `env -i`, or another wrapper strips launchd/systemd's native environment marker. In-chat restarts and updates exit back to that manager instead of spawning a detached replacement. |
 
@@ -57548,7 +57655,7 @@ Inspect shell-script hooks declared in `~/.hermes/config.yaml`, test them agains
 | `list` (alias: `ls`) | List configured hooks with matcher, timeout, and consent status |
 | `test <event>` | Fire every hook matching `<event>` against a synthetic payload |
 | `revoke` (aliases: `remove`, `rm`) | Remove a command's allowlist entries (takes effect on next restart) |
-| `doctor` | Check each configured hook: exec bit, allowlist, mtime drift, JSON validity, and synthetic run timing |
+| `doctor` | Check each configured hook: exec bit, allowlist, script changed since approval, JSON validity, and synthetic run timing |
 
 See [Hooks](https://hermesagent.com/docs/user-guide/features/hooks) for event signatures and payload shapes.
 
@@ -57611,8 +57718,9 @@ Manage MCP (Model Context Protocol) server configurations. Running Hermes itself
 | `list` (alias: `ls`) | List configured MCP servers. |
 | `test <name>` | Test connection to an MCP server. |
 | `configure <name>` (alias: `config`) | Toggle tool selection for a server. |
-| `login <name>` | Force re-authentication for an OAuth-based MCP server. |
-| `reauth <name>` or `reauth --all` | Re-authenticate one OAuth server, or every OAuth server in turn. |
+| `login <name>` | Force re-authentication for an OAuth-based MCP server. If it does not finish, asks whether to keep the previous sign-in. |
+| `reauth <name>` or `reauth --all` | Re-authenticate one OAuth server, or every OAuth server in turn. `--all` keeps the previous sign-in of each server that fails and lists them. |
+| `logout <name>` or `logout --all` | Sign out: delete the stored OAuth sign-in of one server, or of every server. |
 | `install`, `catalog`, `picker` | Removed with the MCP catalog. They print the `hermes mcp add` command to use instead; `install` exits 1. |
 
 See [MCP Config Reference](https://hermesagent.com/docs/reference/mcp-config-reference), [Use MCP with Hermes](https://hermesagent.com/docs/guides/use-mcp-with-hermes), and [MCP Server Mode](https://hermesagent.com/docs/user-guide/features/mcp#running-hermes-as-an-mcp-server).
@@ -75358,7 +75466,7 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 
 | Old module | Module now |
 |---|---|
-| `agent.compaction_display` | `agent.compaction.compaction_display` |
+| `agent.compaction_display` | `agent.compaction.ui.display` |
 | `agent.context_pin` | `agent.compaction.context_accounting` |
 | `agent.conversation_compression_manual` | `agent.compaction.conversation_compression_manual` |
 | `agent.image_token_cost` | `agent.compaction.context_accounting` |
@@ -77049,7 +77157,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `on_kanban_dispatch_tick` | `hermes_cli/kanban_db.py` `_fire_dispatch_tick_hook` |
 | `gateway_platform_event` | `gateway/run_adapters.py` `GatewayAdapterLifecycleMixin._handle_gateway_platform_event` (events come from the Telegram and Discord adapters) |
 | `pre_command` | `hermes_cli/plugins.py` `fire_pre_command_hook`, called from `cli.py` `HermesCLI.process_command`, `gateway/run_inbound_hooks.py` `GatewayInboundHooksMixin._hm_command_hooks` and `gateway/session_commands.py` |
-| `post_compaction` | `agent/compaction/compaction_events.py` `fire_post_compaction` |
+| `post_compaction` | `agent/compaction/ui/display.py` `fire_post_compaction` |
 | `post_curator_run` | `agent/curator.py` `_notify_post_curator_run` |
 | `pre_background_review` | `agent/background_review.py` `_plugin_skips_skill_review`, called from `_run_review_fork` |
 
@@ -92444,7 +92552,7 @@ Build on the methods the gateway serves. The methods answered by an older handle
 
 **Refused (`-32601`)** (16): `agents.list`, `session.activate`, `session.archive`, `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.close`, `session.compress`, `session.cwd.set`, `session.delete`, `session.set_hidden`, `session.status`, `session.title`, `session.undo`, `session.usage`, `session.workspace.move`
 
-**Served by the gateway** (129): `a2a.forward`, `approval.pending`, `approval.received`, `approval.respond`, `bot_delivery.list`, `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle`, `clarify.lock`, `clarify.respond`, `client.activity`, `client.capabilities`, `client.hello`, `command.dispatch`, `command.observe`, `commands.catalog`, `complete.path`, `complete.slash`, `config.get`, `config.set`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `delegation.pause`, `file.attach`, `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.create`, `groups.disband`, `groups.discard`, `groups.list`, `groups.list_all`, `groups.log`, `groups.members.update`, `groups.peer.invite`, `groups.peer.reachable`, `groups.peer.register`, `groups.peer.revoke`, `groups.peer.seat`, `groups.rename`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop`, `handoff.fail`, `handoff.request`, `handoff.state`, `image.attach_bytes`, `inbox.list`, `inbox.read`, `kanban.run`, `llm.oneshot`, `media.attach_bytes`, `message.react`, `model.options`, `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state`, `ping`, `plugins.list`, `preview.restart`, `process.kill`, `process.list`, `process.stop`, `profiles.list`, `prompt.background`, `prompt.btw`, `prompt.cancel`, `prompt.history.add`, `prompt.history.list`, `prompt.receipt`, `prompt.recheck_detached_hold`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.resume_queue`, `prompt.steer_queued`, `prompt.submit`, `reload.env`, `reload.mcp`, `rollback.diff`, `rollback.list`, `rollback.restore`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.active_list`, `session.automation`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.detach`, `session.events.since`, `session.export`, `session.history`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.prune`, `session.redirect`, `session.resume`, `session.save`, `session.stats`, `session.steer`, `session.transcript`, `session.worktrees`, `setup.runtime_check`, `setup.status`, `shell.exec`, `skills.reload`, `slash.exec`, `subagent.interrupt`, `subagent.list`, `subagent.steer`, `subagent.tail`, `tools.show`, `worker.adopt`, `worker.persist`, `worker.register`
+**Served by the gateway** (132): `a2a.forward`, `approval.pending`, `approval.received`, `approval.respond`, `bot_delivery.list`, `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle`, `clarify.lock`, `clarify.respond`, `client.activity`, `client.capabilities`, `client.hello`, `command.dispatch`, `command.observe`, `commands.catalog`, `complete.path`, `complete.slash`, `config.get`, `config.set`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `delegation.pause`, `file.attach`, `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.create`, `groups.disband`, `groups.discard`, `groups.list`, `groups.list_all`, `groups.log`, `groups.members.update`, `groups.peer.invite`, `groups.peer.reachable`, `groups.peer.register`, `groups.peer.revoke`, `groups.peer.seat`, `groups.rename`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop`, `handoff.fail`, `handoff.request`, `handoff.state`, `image.attach_bytes`, `inbox.list`, `inbox.read`, `kanban.run`, `llm.oneshot`, `media.attach_bytes`, `message.react`, `model.options`, `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state`, `ping`, `plugins.list`, `preview.restart`, `process.kill`, `process.list`, `process.stop`, `profiles.list`, `prompt.background`, `prompt.btw`, `prompt.cancel`, `prompt.history.add`, `prompt.history.list`, `prompt.receipt`, `prompt.recheck_detached_hold`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.resume_queue`, `prompt.send_queued_next`, `prompt.steer_queued`, `prompt.submit`, `reload.env`, `reload.mcp`, `rollback.diff`, `rollback.file_history`, `rollback.file_restore`, `rollback.list`, `rollback.restore`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.active_list`, `session.automation`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.detach`, `session.events.since`, `session.export`, `session.history`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.prune`, `session.redirect`, `session.resume`, `session.save`, `session.stats`, `session.steer`, `session.transcript`, `session.worktrees`, `setup.runtime_check`, `setup.status`, `shell.exec`, `skills.reload`, `slash.exec`, `subagent.interrupt`, `subagent.list`, `subagent.steer`, `subagent.tail`, `tools.show`, `worker.adopt`, `worker.persist`, `worker.register`
 
 **Answered by an older handler** (165): `approval.save_rule`, `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up`, `browser.manage`, `cli.exec`, `clipboard.paste`, `command.resolve`, `config.show`, `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools`, `cron.manage`, `delegation.status`, `diagnostics.share_nous`, `display.install`, `display.lease.acquire`, `display.lease.release`, `display.observe`, `display.start`, `display.status`, `display.stop`, `display.switchSandboxImage`, `display.thumbnail`, `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status`, `gateway.capabilities`, `groups.demote`, `groups.promote`, `groups.replica_state`, `groups.replicate`, `i18n.catalog`, `i18n.languages`, `image.attach`, `image.detach`, `image.generate`, `image.render`, `input.detect_drop`, `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames`, `machine.facts`, `mcp.catalog`, `mcp.servers.add`, `mcp.servers.list`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test`, `media.attach`, `model.disconnect`, `model.save_key`, `paste.collapse`, `pdf.attach`, `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`, `plugins.catalog.lookup`, `plugins.manage`, `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.set_asset`, `project.facts`, `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_agents`, `projects.set_primary`, `projects.tree`, `projects.update`, `provider.auth.refresh`, `provider.auth.status`, `request.answer`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.most_recent`, `shared_metrics.desktop_connections`, `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run`, `skills.manage`, `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save`, `subagent.roster`, `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade`, `system.battery`, `terminal.resize`, `tools.configure`, `tools.list`, `toolsets.list`, `usage.bars`, `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock`, `vault.update`, `verification.status`, `voice.record`, `voice.toggle`, `voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop`
 
@@ -97126,7 +97234,7 @@ tts:
     provider: gemini      # or "auto"
     min_len: 20           # shortest first sentence (chars) spoken on its own; CJK setups use ~6
   gemini:
-    model: gemini-2.5-flash-preview-tts
+    model: gemini-3.8-flash-tts
     voice: Kore
 ```
 
@@ -106217,9 +106325,9 @@ The second command changes the number of saved output files per job. Use `hermes
 | `display.turn_completion_explainer` | `true` | Explain why a turn ended without a normal text reply. |
 | `display.user_message_preview.first_lines` | `2` | Lines retained at the beginning of a shortened user message. |
 | `display.user_message_preview.last_lines` | `2` | Lines retained at the end of a shortened user message. |
-| `paste_collapse_char_threshold` | `2000` | Character threshold for collapsing a long paste in the composer. |
-| `paste_collapse_threshold` | `5` | Line threshold for collapsing a multi-line paste. |
-| `paste_collapse_threshold_fallback` | `5` | Line threshold for the fallback paste detector. |
+| `paste_collapse_char_threshold` | `10000` | A terminal paste with this many characters becomes a file reference instead of staying as text in the input. `0` turns this check off. |
+| `paste_collapse_threshold` | `50` | The same check by number of lines. `0` turns it off. |
+| `paste_collapse_threshold_fallback` | `50` | The line check for terminals without bracketed paste. `0` turns it off. |
 
 ## Messaging and gateway behavior
 
@@ -108043,7 +108151,7 @@ For a named agent, run `hermes -p work webapp`. Agents served by the default gat
 ### How local sign-in and sessions work
 
 - **One-use launch links:** On loopback (`127.0.0.1`), `hermes webapp` mints a link valid for 60 seconds and a single use. The browser exchanges it for a tab-scoped sign-in that survives reloads and gateway restarts. Opening a bare URL or a fresh tab shows sign-in instructions until you run `hermes webapp` again. **New Window**, profile windows, and session pop-outs pass their own one-use links automatically.
-- **OS-level link protection:** On Linux, the gateway verifies that the browser connection belongs to your OS user. On Windows, the link travels only in the browser launcher's command line, which other standard users cannot read. On macOS, BSDs, and illumos, `hermes webapp` writes the link to an owner-only HTML file in the gateway home's `webapp` folder so the launcher only sees a file path.
+- **OS-level link protection:** On Linux, the gateway verifies that the browser connection belongs to your OS user, or to the login you ran `hermes webapp` from: if you SSH in as yourself with a tunnel and switch to the user that runs Hermes with `su` or `sudo`, the link opens through your tunnel (when Linux recorded your login, as SSH logins on most distributions do). Any other user's connection is refused, and the page says so. On Windows, the link travels only in the browser launcher's command line, which other standard users cannot read. On macOS, BSDs, and illumos, `hermes webapp` writes the link to an owner-only HTML file in the gateway home's `webapp` folder so the launcher only sees a file path.
 - **Headless / SSH / WSL:** When `hermes webapp` cannot open a browser (`--no-open`, SSH on BSDs/illumos, or WSL where the Windows browser connects through WSL's relay), it prints the one-use link instead. On macOS over SSH, a browser may open on the Mac's local display; run `hermes webapp --no-open` to print the link in your terminal. Keep printed links private until used.
 - **Signing out (`hermes webapp --sign-out`):** Closes all active Webapp sockets (including Agent Screen viewers), invalidates one-use links, and signs out every browser authenticated through the sign-in gate. Account tokens stored in browser cookies work on the Webapp only as that browser login (the gateway refuses them as standalone bearer tokens, query tokens, or refresh tokens), so signing out ends them completely. Native Hermes apps that signed in on their own stay signed in.
 - **Deployment session tokens:** When `HERMES_DASHBOARD_SESSION_TOKEN` is provisioned and the `session-token` provider is enabled, that token is also accepted on its own as a bearer token, in the `X-Hermes-Session-Token` header (used by Desktop on REST), or on a WebSocket URL. See [Deployment session token](https://hermesagent.com/docs/user-guide/features/webapp-auth#deployment-session-token).
@@ -108225,7 +108333,7 @@ The center of the app. You get:
 - **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works, but a page cannot navigate itself onto a network share on another host; open a page on a share in a new preview tab.
 - **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. Password and hidden field values, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack.
 - **Send an attachment while Hermes is working** — in Interrupt mode, sending an image or file stops the current reply and sends the attachment with your message, even without a caption. It runs alone. Previously queued messages stay in order and are combined as usual afterward. Use `/queue` to wait instead. Attachments also wait in Queue or Steer mode, during compaction, or while an approval is pending.
-- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.) If the connection drops while you **Steer** a queued entry into the running turn, the app never sends it again: it asks the gateway what happened to it and reports that (the agent replied after it, it was sent but the turn ended unanswered, the queue ran it as its own turn instead (and whether that turn failed), or delivery could not be confirmed). While the answer is still open (the app is offline, or the correction is still waiting on the running turn) it asks again when the turn ends, the connection comes back or the entry moves in the queue, and it only says the entry was not sent once the gateway shows it reached no turn at all (it was withdrawn, or the gateway refused the Steer and kept it queued). After five minutes without an answer it stops asking and says delivery could not be confirmed.
+- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. **Next** on an entry (**Send** when nothing is running) stops the current reply and runs that message first, on its own; the others keep their order behind it, and a paused queue resumes. An entry on a gateway that predates this, or a background result, has no such button. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. A message the app itself has to hold (an older gateway, or a chat that is not created yet) is saved on your device; if that save fails, the app tells you to stay open until the message is sent. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.) If the connection drops while you **Steer** a queued entry into the running turn, the app never sends it again: it asks the gateway what happened to it and reports that (the agent replied after it, it was sent but the turn ended unanswered, the queue ran it as its own turn instead (and whether that turn failed), or delivery could not be confirmed). While the answer is still open (the app is offline, or the correction is still waiting on the running turn) it asks again when the turn ends, the connection comes back or the entry moves in the queue, and it only says the entry was not sent once the gateway shows it reached no turn at all (it was withdrawn, or the gateway refused the Steer and kept it queued). After five minutes without an answer it stops asking and says delivery could not be confirmed.
 - **Task progress above the composer** — expand the Tasks header to inspect each phase. Long lists stay bounded above the input; scroll inside the expanded list to reach the final tasks without moving the conversation.
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
@@ -108370,7 +108478,7 @@ While delegated workers are live, a **Subagents** frame appears above the compos
 
 For sessions running inside a Git repository, the app has a built-in source-control surface:
 
-- **Review pane** — **Cmd/Ctrl+G** toggles the working-tree review pane: branch and ahead/behind status, changed files (list or tree view), and diffs scoped to **Uncommitted**, **Branch**, or **Last turn** (just what the agent changed in its most recent turn). Stage/unstage files, revert changes, write a commit message (or **Generate commit message**), then **Commit** or **Commit & Push** — and **Create PR** via the GitHub CLI (`gh`), or hand the whole thing to the agent with **Ask Hermes to open PR**. You can also create and switch branches from here. The **Last turn** scope shows everything changed since the most recent turn in this repo began (including any commits the agent made mid-turn); it is empty until a turn has run here. The **Branch** and **Last turn** scopes are read-only — stage, revert, and commit only apply to uncommitted changes.
+- **Review pane** — **Cmd/Ctrl+G** toggles the working-tree review pane: branch and ahead/behind status, changed files (list or tree view), and diffs scoped to **Uncommitted**, **Branch**, or **Last turn** (just what the agent changed in its most recent turn). Stage/unstage files, revert changes, write a commit message (or **Generate commit message**), then **Commit** or **Commit & Push** — and **Create PR** via the GitHub CLI (`gh`), or hand the whole thing to the agent with **Ask Hermes to open PR**. You can also create and switch branches from here. The **Last turn** scope shows everything changed since the most recent turn in this repo began (including any commits the agent made mid-turn); it is empty until a turn has run here. The **Branch** and **Last turn** scopes are read-only — stage, revert, and commit only apply to uncommitted changes. From the **files changed** card, select a file to see its diff or **Review** to browse the edited repositories. If Git has no matching change, Review shows the edit recorded in the chat as a read-only diff. This can include edits that have since been reverted.
 - **Worktrees** — **Cmd/Ctrl+Shift+B** (or **New worktree** on a project in the sidebar) creates a Git worktree on a new branch so an agent can work on a parallel copy of the repo without touching your checkout. Worktrees show up as their own lanes under the project; removing one offers to delete the worktree directory (the branch stays) or just hide the lane and leave it on disk, with a force option when it has uncommitted changes. A chat also **follows the agent**: when you ask it to make a worktree and work in it, the chat moves to that lane at the end of the turn and the sidebar re-scopes with it. Only a workspace you deliberately switched the chat to (the folder picker, or a project switch) stays put.
 
 ### Memory Graph
@@ -110483,7 +110591,7 @@ These four Hermes tools require the running AIAgent context (mid-loop state) to 
 
 **Works on this runtime.** Goals persist in `state_meta` keyed by session id, the continuation prompt feeds back as a normal user message through `run_conversation()`, and codex executes the next turn natively. The goal judge runs via the auxiliary client (configured via `auxiliary.goal_judge` in config.yaml), independent of which runtime is active. The judge's "blocked, needs user input" verdict is a clean escape if codex stalls on approvals.
 
-**One thing to be aware of:** each continuation prompt is a fresh codex turn, which means codex re-evaluates command approval policy from scratch. If you're doing a long-running goal with lots of writes, expect more approval prompts than you'd see on a single in-session task. Set `default_permissions = ":workspace"` (which Hermes does automatically when you enable the runtime) so simple workspace writes don't require prompting.
+**One thing to be aware of:** each continuation prompt is a fresh codex turn, which means codex re-evaluates command approval policy from scratch. If you're doing a long-running goal with lots of writes, expect more approval prompts than you'd see on a single in-session task. Hermes sets `default_permissions = ":workspace"` when Codex has no user-defined `default_permissions` or `sandbox_mode`; this lets simple workspace writes proceed without prompting while preserving an existing permission choice.
 
 ### Kanban (multi-agent worktree dispatch)
 
@@ -110615,7 +110723,7 @@ That command:
 - Migrates user MCP servers from `~/.hermes/config.yaml` to `~/.codex/config.toml`.
 - **Discovers and migrates installed native Codex plugins** (Linear, GitHub, Gmail, Calendar, Canva, etc.) by querying Codex's `plugin/list` RPC.
 - **Registers Hermes' own tools as an MCP server** so the codex subprocess can call back for tools codex doesn't ship with.
-- **Writes `default_permissions = ":workspace"`** so the sandbox allows writes within the workspace without prompting for every operation.
+- **Writes `default_permissions = ":workspace"` when Codex has no user-defined permission setting** so the sandbox allows writes within the workspace without prompting for every operation.
 - Tells you what was migrated. Takes effect on the **next** session — the current cached agent keeps the prior runtime so prompt caches stay valid.
 
 Synonyms: `/model --runtime on`, `/model --runtime off`, `/model --runtime auto`.
@@ -110750,13 +110858,13 @@ default_permissions = ":workspace"
 Anything **outside** that block is yours. Re-running migration (via `/model --runtime codex_app_server`, whenever you toggle the runtime on, or `hermes codex-runtime migrate`) replaces the managed block in place but preserves user content above and below it verbatim. This means you can:
 
 - Add your own MCP servers Hermes doesn't know about
-- Override `default_permissions` to `:read-only` if you prefer to be prompted
+- Set `default_permissions` or `sandbox_mode` outside the block to choose Codex's permissions; Hermes preserves either setting on subsequent migrations
 - Configure codex-only options (model, providers, otel, etc.)
 - Add user-defined permission profiles in `[permissions.<name>]` tables
 
 Anything you add **inside** the managed block will get clobbered on the next migration. If you need a tweak that requires editing the managed block, file an issue and we'll add the knob.
 
-**Same-name servers.** If your own `[mcp_servers.<name>]` table (outside the block) uses the same name as a server in Hermes' `mcp_servers`, your table wins: Hermes skips its projection for that name instead of emitting a second `[mcp_servers.<name>]` header (which is invalid TOML and would stop codex from starting). The migration report lists such names under "Kept N user-owned MCP server(s)". To let Hermes manage the server, delete your table and re-run the migration. The rendered file is parsed as TOML before it replaces `config.toml`; an unparsable result is reported and the existing file is left untouched.
+**Same-name servers.** If your own `[mcp_servers.<name>]` table (outside the block) uses the same name as a server in Hermes' `mcp_servers`, your table wins: Hermes skips its projection for that name instead of emitting a second `[mcp_servers.<name>]` header (which is invalid TOML and would stop codex from starting). The migration report lists such names under "Kept N user-owned MCP server(s)". To let Hermes manage the server, delete your table and re-run the migration. If you wrote all your servers as one inline table (`mcp_servers = { … }`), the migration rewrites it as `[mcp_servers.<name>]` tables with the same values, because TOML allows nothing to be added to an inline table. The rendered file is parsed as TOML before it replaces `config.toml`; an unparsable result is reported and the existing file is left untouched.
 
 ### Running the migration from a script
 
@@ -112344,6 +112452,8 @@ The agent sees each machine's address, OS, architecture, CPU, cores, memory, GPU
 home folder and your description. `add` and `test` measure the hardware; a machine saved in Settings is
 measured after the agent first uses it. A chat keeps the list it started with, so changes show in new
 chats. A machine needs key-based SSH login and a POSIX shell with `bash`; Hermes itself is not needed there.
+A machine without Hermes shows as **Agent tools only** in Settings → Machines and has no place among your
+agents. Install Hermes on it and it joins them, at once after `hermes machines test`.
 
 ## The shell on your computer
 
@@ -118924,6 +119034,8 @@ hermes webapp --host 0.0.0.0
 
 Running `hermes webapp register` without a target flag also auto-detects the callback URL from `webapp.public_url`, else a specific `webapp.host`, else this machine's LAN IPv4 address and `webapp.port` (default `9120`).
 
+Sign-in is registered for one address. If your router later gives this machine another one, Nous Portal answers sign-in from other devices with `redirect_uri_mismatch`. `hermes webapp`, `hermes webapp --status`, the gateway log and Desktop's **Web Access** pane then name the old address: run `hermes webapp register --lan` again (or **Stop**, then **Start** in the pane) to register the new one. A DHCP reservation in your router keeps the address from changing. Inside a container Hermes cannot see the address other devices use, so it gives no such warning there.
+
 **Caution — What plain HTTP on another host loses**
 
 Browsers disable secure-context APIs on plain `http://` origins other than `localhost` / `127.0.0.1`: the Agent Screen viewer, microphone (dictation, live voice, remote wake word), clipboard reads (terminal paste, pasting images), and system notifications will not work over `http://<lan-ip>:9120`. To keep all features and protect traffic in transit, serve the Webapp over HTTPS using [Tailscale Serve](#example-tailscale-serve), [Cloudflare Tunnel](#example-cloudflare-tunnel), or a TLS reverse proxy (`webapp.public_url`), or reach `127.0.0.1` over an SSH tunnel.
@@ -120515,7 +120627,7 @@ The setup uses two URLs that point in opposite directions — don't confuse them
 
 ### How the webhook is registered
 
-You do **not** need to create a webhook in the BlueBubbles UI. When the gateway connects, Hermes registers the webhook itself via the BlueBubbles REST API (`/api/v1/webhook`) for the `new-message` and `updated-message` events, and removes the registration again on clean shutdown.
+You do **not** need to create a webhook in the BlueBubbles UI. When the gateway connects, Hermes registers the webhook itself via the BlueBubbles REST API (`/api/v1/webhook`) for the `new-message` and `updated-message` events. On clean shutdown it removes the registration again, unless the address is `localhost` or on your local network: that one stays and the next start reuses it (see [why](#webhook-registration-returns-http-400)).
 
 Two details worth knowing:
 
@@ -120592,6 +120704,16 @@ One caveat: "basic messaging works without Private API" assumes BlueBubbles can 
 - Hermes registers the webhook itself on connect — only inspect BlueBubbles Server → Settings → API → Webhooks if the log shows a registration failure
 - A webhook row in the BlueBubbles UI is not proof of delivery; the end-to-end proof is Hermes logging the message and replying
 - If Hermes and BlueBubbles run on different machines, the default webhook bind address `127.0.0.1` is unreachable from the Mac — set `BLUEBUBBLES_WEBHOOK_HOST` to a reachable address and restart the gateway
+
+#### Webhook registration returns HTTP 400
+
+BlueBubbles Server 1.9.10 and newer refuses, by default, to register a callback on `localhost` or a local network address over its REST API, which is how Hermes registers. The gateway then connects and can send, but no iMessage reaches Hermes, and the log says `incoming iMessages will NOT reach Hermes`.
+
+In BlueBubbles Server open **API & Webhooks**, turn on **Allow API webhooks to reach local network addresses**, and restart the gateway. See the [BlueBubbles 1.9.12 release notes](https://github.com/BlueBubblesApp/bluebubbles-server/releases/tag/v1.9.12).
+
+A registration made before the server was updated keeps working, so Hermes leaves a local callback registered when it stops and reuses it on the next start. If you stop using BlueBubbles with Hermes, delete that webhook in BlueBubbles Server.
+
+To check the whole path, look for `webhook registered` or `webhook already registered` in the gateway log, then send an iMessage from an authorized account and wait for the reply.
 
 ### Setup succeeded, but the adapter never starts
 - `hermes gateway setup` saves credentials to `~/.hermes/.env`; it does not set `platforms.bluebubbles.enabled: true`
