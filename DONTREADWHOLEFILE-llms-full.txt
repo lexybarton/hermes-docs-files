@@ -5465,7 +5465,7 @@ In the messaging gateway the compaction does not wait for you to come back: the 
 
 **Compaction before the prompt cache expires** is step 2 of the prompt-cache lifecycle; see [Keeping the prompt cache warm](#keeping-the-prompt-cache-warm) below.
 
-`prepare_ahead` (default `true`; set `false` to write every summary when compaction runs) writes the next compaction summary in the background once the session is close to the trigger, while tools run and between turns. One summary is prepared per compaction. When automatic compaction fires, or you type a plain `/compress`, and the summarized messages are still the same messages (text edits by plugins are fine; a dropped message or a rewind is not), the prepared summary is used instead of a summary call at that moment, and every message newer than it stays outside it, in the uncompressed tail. If the prepared summary is still being written when automatic compaction fires, the next request goes out without it as long as that request, with room for the reply, still fits the context window. Otherwise, and for a plain `/compress`, compaction waits for the summary (within the usual compression time limit) rather than writing it again. If there is no prepared summary or it no longer matches, compaction runs exactly as it does without the option. A prepared summary that would not make the conversation smaller is skipped the same way. A finished summary survives closing the chat or switching to another one: it is saved with the session and used by the next compaction after you come back to it, while `/new` and `/reset` throw it away. `/compress <focus>` and `/compress here [N]` always write a new summary, since they ask for a different one. It spends an auxiliary summary call that may go unused, and it does not apply to plugin context engines or native/app-server compaction. With a memory provider that adds context to compaction summaries it switches itself off after the first compaction, since every prepared summary would be discarded.
+`prepare_ahead` (default `true`; set `false` to write every summary when compaction runs) writes the next compaction summary in the background once the session is close to the trigger, while tools run and between turns. One summary is prepared per compaction. When automatic compaction fires, or you type a plain `/compress`, and the summarized messages are still the same messages (text edits by plugins are fine; a dropped message or a rewind is not), the prepared summary is used instead of a summary call at that moment, and every message newer than it stays outside it, in the uncompressed tail. If the prepared summary is still being written when automatic compaction fires, the next request goes out without it as long as that request, with room for the reply, still fits the context window. Otherwise, and for a plain `/compress`, compaction waits for the summary (within the usual compression time limit) rather than writing it again. If there is no prepared summary or it no longer matches, compaction runs exactly as it does without the option. A prepared summary that would not make the conversation smaller is skipped the same way. A finished summary survives closing the chat or switching to another one: it is saved with the session and used by the next compaction after you come back to it, while `/new` and `/reset` throw it away. `/compress <focus>` and `/compress here [N]` always write a new summary, since they ask for a different one. It spends an auxiliary summary call that may go unused, and it does not apply to plugin context engines or app-server compaction. On a ChatGPT Codex subscription, where the server condenses the chat, Hermes asks for the server's checkpoint in the background in the same way, unless you set `codex_responses_compact_threshold`. With a memory provider that adds context to compaction summaries it switches itself off after the first compaction, since every prepared summary would be discarded.
 
 `proactive_prune_tokens` enables a deterministic, no-LLM prune of old tool-result payloads that runs independently of `threshold`. On large-window models the `threshold` compaction (≈50% of the window) rarely fires, so bulky tool outputs (terminal dumps, file reads, web extracts) ride along in history and get re-sent on every subsequent turn. When re-sent history exceeds `proactive_prune_tokens` (default `0` = off), the prune dedupes identical results and summarizes older oversized tool results, protecting the most recent `protect_last_n` messages and never calling the model. Tool-call arguments are execution records and are never rewritten by pruning; the summary model has a separate bounded serializer for copies included in its prompt. The pressure pass likewise demotes tool-result bodies only. During full semantic compaction the carried head/tail rows keep those tool-result demotions (so an oversized tail can still compress), while tool-call arguments stay byte-exact. Each committed prune rewrites already-sent history and breaks the prompt cache, so `proactive_prune_min_reclaim_tokens` (default `4096`) keeps those commits episodic; `proactive_prune_min_result_chars` (default `8000`, clamped to ≥ 200) sets the size below which a tool result is left untouched.
 
@@ -26640,6 +26640,8 @@ Shell hooks are registered by calling `agent.shell_hooks.register_from_config(cf
 
 ```yaml
 hooks:
+  fail_closed_default: <bool>    # Optional; default false. Entries with no fail_closed of
+                                 # their own inherit this (see "Fail-open vs fail-closed")
   <event_name>:                  # Must be in VALID_HOOKS
     - matcher: "<regex>"         # Optional; used for pre_tool_call/on_tool_start/post_tool_call only
       command: "<shell command>" # Required; runs via shlex.split, shell=False
@@ -26764,6 +26766,22 @@ With `fail_closed: true`, each of these now **blocks** the tool call with `hook 
 | Clean exit, valid no-op JSON (`{}`) | proceed | proceed |
 
 `fail_closed` only applies to blocking-capable events (`pre_tool_call` today); setting it on any other event logs a warning at config-parse time and is ignored. `hermes hooks test` reflects these semantics — the `parsed` line shows exactly the block shape the dispatcher would receive.
+
+An installation that treats several hooks as guards can set `fail_closed_default: true` once instead of annotating every entry:
+
+```yaml
+hooks:
+  fail_closed_default: true      # every entry without its own fail_closed inherits this
+  pre_tool_call:
+    - matcher: "terminal|write_file|patch"
+      command: "~/.hermes/agent-hooks/secret-scan.sh"
+      timeout: 10
+    - matcher: "web_fetch"
+      command: "~/.hermes/agent-hooks/fetch-annotate.sh"
+      fail_closed: false         # explicit opt-out keeps an observability hook fail open
+```
+
+A per-entry `fail_closed` (either spelling) overrides the default; a value that is present but not a boolean is a typo, not an opt-out — the entry warns and falls back to the policy. `fail_closed_default: true` never turns a non-blocking event into a blocker: entries on other events inherit the value, still warn that it is ignored there, and fail open exactly as a per-entry `fail_closed: true` on that event would.
 
 ### Async rewake: wake an idle session
 
@@ -51345,7 +51363,32 @@ it as growing the transcript and strike the anti-thrash breaker, so that compact
 fresh window inline instead. Pass log lines carry `session=<id>`, and
 opt-in shared metrics count adoption and every pass and splice outcome
 (`hermes.prepared_compaction.count`, see the shared-metrics guide). Plugin context engines,
-Codex app-server sessions and native Responses compaction are not prepared.
+Codex app-server sessions and Responses routes where the server compacts by its own threshold are not
+prepared.
+
+#### Server checkpoints on the Codex subscription
+
+On official Codex OAuth, Hermes asks the server for an encrypted checkpoint at its own trigger, so there the
+background pass prepares that checkpoint instead of a summary (`native.checkpoint_ahead`). It uses the same
+12% band, state, matching, waiting, cancelling and saving, with these differences:
+
+- **Request.** It is the chat's last request exactly as built (kept from its send to the next pass hook),
+  without `context_management` and with a final `compaction_trigger` item, so the server reads it from its
+  prompt cache. It goes over HTTP and never uses the chat's WebSocket. The log line `Native compaction
+  checkpoint: in=… cached=… out=…` shows what it read.
+- **What it covers.** Every row before the newest assistant row. At the trigger the checkpoint is attached to
+  that assistant row, so the row, its tool calls and their results, and everything later stay word for word.
+- **Fit.** The model, endpoint, instructions and tools must also be the ones it was asked with. A checkpoint
+  the server wrote on a later row wins, and one that leaves too many rows after it to get below the trigger
+  is dropped. In every such case Hermes asks for a fresh checkpoint while the chat waits.
+- **Cost.** At most one request per approach to the trigger, even when it fails, is stopped or no longer
+  fits. The next one can start only after the prompt has read below the band again.
+- **Stop** closes a running request. A new message does not.
+
+It is off with `prepare_ahead: false`, `codex_responses_native: false`, `checkpoint_required: true` or a
+positive `codex_responses_compact_threshold`, and for chats on Persistent reasoning. Provider-overflow recovery
+and the messaging gateway's hygiene pass need fewer stored rows, so they drop a prepared checkpoint and write a
+summary.
 
 
 ## Before/After Example
@@ -110251,7 +110294,10 @@ stays visible when sessions are hidden. Sessions appear only in Chats; other glo
 use that space, and returning to Chats preserves your sidebar visibility preference.
 
 Enabled plugins that contribute pages appear beneath Routines in the rail.
-Select a page to open it; use the Plugins tab in Capabilities to manage plugin settings. Pinned chats
+Select a page to open it; when you return to Chats you land back in the conversation you left,
+on the same machine and agent. If you were working in a split or a stacked tab, Chats brings that
+conversation back to the front for as long as its tab is open; a tab you closed stays closed, and
+choosing a different chat replaces it. Use the Plugins tab in Capabilities to manage plugin settings. Pinned chats
 live in Pinned and are not duplicated under their agents; pinned rows show the agent name, while
 rows under an agent show age.
 Drag the line under Pinned (or focus it and use the arrow keys, Home and End) to give Pinned more or
