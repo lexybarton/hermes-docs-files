@@ -11715,6 +11715,7 @@ The full set of keys:
 | `approvers` | `["*"]` | Who may answer a pending approval from a messaging chat. `["*"]`: any admitted member. `[]` or a list of user ids: the requester, those ids and the platform admins only — see [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
 | `approvers_only` | `false` | Opt-in for independent approval of dangerous commands: the requester is not automatically trusted, only explicitly listed ids or chat-scope admins may approve. Deny remains available to admitted members. Use a finite `approvers` list (not `["*"]`). |
 | `shared_chat_always` | `true` | Set `false` to drop **Always Allow** from dangerous-command cards in a group, channel or shared thread where `approvers` is narrowed or `approvers_only` is on. A typed `/approve always` there is granted for the session only and writes nothing to `command_allowlist`. See [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
+| `ask_in_local_turns` | `{execute_code: false, browser_exec: false}` | Opt-in, one entry per script tool, written as a nested mapping (`ask_in_local_turns: {execute_code: true}`); a bare `true` on the block does nothing. When a tool's entry is true, a turn you typed in a local CLI, TUI, Desktop or ACP session gets the same whole-script approval for that tool that a messaging turn gets. See [`execute_code` scripts](#execute-code-scripts). |
 | `mcp_reload_confirm` | `true` | When true, `/reload mcp` asks before rebuilding the MCP tool set. Rebuilding invalidates the provider prompt cache (tool schemas live in the system prompt), so the next message re-sends full input tokens. Users who click **Always Approve** flip this key to `false`. |
 | `destructive_slash_confirm` | `true` | When true, destructive session slash commands (`/clear`, `/new`, `/reset`, `/undo`) prompt before discarding conversation state. Three-option dialog (Approve Once / Always Approve / Cancel) routed through native yes/no buttons on Telegram, Discord, and Slack; text fallback elsewhere. Users who click **Always Approve** flip this key to `false`. The TUI also honors this setting for its `/clear`, `/new`, and `/reset` modal; `HERMES_TUI_NO_CONFIRM=1` force-skips that modal regardless of the configured value. |
 
@@ -12066,6 +12067,19 @@ Local sessions (classic CLI, TUI, Desktop, ACP editor) follow the interactive CL
 - `delegate_task` children and `/bg` / `/btw` side tasks
 - a viewer's turn that runs while no viewer who can approve is attached
 
+To be asked in the turns you type as well, turn it on per tool:
+
+```yaml
+approvals:
+  ask_in_local_turns:
+    execute_code: true   # execute_code scripts in the turns I type go through approval too
+    browser_exec: true   # the same for browser_exec
+```
+
+Both entries are off by default, and nothing above changes until one is set. With an entry on, a turn you typed is decided the way a messaging turn is: under `manual` the prompt carries the whole script (the classic CLI shows its first lines and a **Show full command** choice) and a denied or unanswered script never runs; under `smart` the reviewer reads the script first and may approve it without a prompt; YOLO and `mode: off` still skip it. Allowing it for the session covers every later script of that tool in the session, not only the one shown. **Always** saves the tool's name in the profile's `command_allowlist` (when the file can be written), which every session of that profile shares: it ends the prompt in messaging and API sessions too, and an entry already there keeps the prompt from appearing. Each profile reads its own value, and an administrator can pin it in the [managed scope](https://hermesagent.com/docs/user-guide/managed-scope). The key adds no prompt anywhere else: cron jobs, `-q` runs, subagents and side tasks are decided as before.
+
+[`approvals.tools`](#per-tool-approval-policy-approvalstools) is the stricter choice: `execute_code: ask` there needs a person's answer for every script not yet allowed, in every session and under YOLO too. A session or Always answer covers only that exact script, and a script nobody has allowed is blocked where nobody can answer (cron jobs, `-q` runs).
+
 ### Text sent to a background process
 
 A shell or interpreter started as a background `terminal` command reads further commands from its stdin. Text sent there with `process_manage` (`write`, `submit`, `close`) is checked as the text of a `terminal` command is: the deny rules, the hardline blocklist and the patterns above apply, and a flagged line gets the same prompt, or the same `cron_mode`, `single_query_mode` or `unattended_mode` decision. A refused call writes nothing. A process that has exited or has no stdin answers with that error and nobody is asked.
@@ -12324,7 +12338,7 @@ These categories are always denied, even when `HERMES_WRITE_SAFE_ROOT` is unset:
 | Hermes secret stores | `.env`, `.anthropic_oauth.json`, `auth/google_oauth.json`, the google-workspace skill's `google_token.json`, `google_client_secret.json` and `google_oauth_pending.json`, Bitwarden and 1Password caches (`bws_cache.json`, `bws_cache.enc.json`, `op_cache.json`), the Photon sidecar token (`photon-sidecar.json`), `vault/`, `browser-profile/`, `mcp-tokens/`, `pairing/` under HERMES_HOME: the active agent, every agent under `profiles/`, and the global root. Control files (`auth.json`, `config.yaml`, `webhook_subscriptions.json`) are read-denied but stay writable. |
 | Windows NT/device-namespace paths | `\??\...`, `\\.\...`, `\\?\UNC\...`, `\\?\GLOBALROOT...` — rejected for both reads and writes on every platform. On Windows, merely *resolving* such a path (e.g. `\??\UNC\host\share`) triggers outbound SMB authentication and can leak the user's NTLM hash; the prefixes also bypass normal path normalization. Ordinary extended-length local paths (`\\?\C:\...`) and plain UNC shares (`\\server\share`) are unaffected. |
 
-Project-local `.env`, `.env.local`, `.env.production` and `.envrc` files are **read-denied** anywhere on disk (the file tools refuse to read them) but remain writable: the agent can create or edit them for you, it just cannot read the values back.
+Project-local `.env`, `.env.local`, `.env.production` and `.envrc` files, and backup copies of `.env` (`.env.bak*`, `.env.pre-docker-migrate.<stamp>`), are **read-denied** anywhere on disk (the file tools refuse to read them) but remain writable: the agent can create or edit them for you, it just cannot read the values back.
 
 Sensitive paths inside the safe root are still blocked — pointing `HERMES_WRITE_SAFE_ROOT` at `$HOME` does not allow writing `~/.ssh/id_rsa`.
 
@@ -12650,7 +12664,7 @@ A provider plugin that drives Claude Code itself (for example the Claude Code su
 
 | Sandbox | Default Filter | Passthrough Override |
 |---------|---------------|---------------------|
-| **execute_code** | Blocks vars containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PASSWD`, `AUTH` in name and the secrets installed plugins declare (`type: secret` settings; for plugins other than platform plugins also `requires_env` entries marked `secret`/`password`); only allows safe-prefix vars through | ✅ Passthrough vars bypass these checks |
+| **execute_code** | Blocks vars containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PASSWD`, `AUTH` in name, names ending in `_PASS`, database URLs with a password in them, and the secrets installed plugins declare (`type: secret` settings; for plugins other than platform plugins also `requires_env` entries marked `secret`/`password`); only allows safe-prefix vars through | ✅ Passthrough vars bypass these checks |
 | **terminal** (local) | Blocks explicit Hermes infrastructure vars (provider keys, gateway tokens, tool API keys) and the secrets installed plugins declare (`type: secret` settings, `requires_env` entries marked `secret`/`password`) | ✅ Passthrough vars bypass the blocklist |
 | **terminal** (Docker) | No host env vars by default | ✅ Passthrough vars + `docker_forward_env` forwarded via `-e` |
 | **terminal** (SSH) | No host env vars by default | ✅ Passthrough vars forwarded via `SendEnv`; the remote `sshd_config` needs a matching `AcceptEnv` (see [SSH backend](https://hermesagent.com/docs/user-guide/configuration#ssh-backend)) |
@@ -12857,6 +12871,11 @@ keep working; if you did not write the flagged text, treat the warning as a sign
 the file. The exception does not extend to a `SOUL.md` shipped by an agent distribution: `hermes profile
 install <git-url>` and `hermes profile update` copy a third party's `SOUL.md` into the agent home without
 a scan or an approval prompt, so when `distribution.yaml` owns the file a scanner hit still blocks it.
+
+Skill names and descriptions in the system prompt's skills list are scanned too. A flagged description is
+replaced by `[BLOCKED: description contained potential prompt injection]` and the skill still loads by name.
+A skill with a flagged name is listed by its path, or left out if the path cannot be used. Hermes logs a
+warning with the original text.
 
 ## Best Practices for Production Deployment
 
@@ -17191,7 +17210,7 @@ Binary files are detected via MIME type and null-byte scanning. Known text exten
 
 Context references are primarily a **CLI feature**. They work in the interactive CLI where `@` triggers tab completion and references are expanded before the message is sent to the agent.
 
-In **messaging platforms** (Telegram, Discord, etc.) there is no tab completion, but the gateway expands references in the message you send, resolved against the gateway's working directory (`terminal.cwd`). Only your own message, including text files you attach to it, is read for references. Text that surrounds your message in the turn stays literal: quoted replies, recent channel history, sender names, image descriptions, voice transcripts and attachment notes. So does text a platform adds to your message that you did not write: Slack link previews, the display names of people and user groups you mention on Slack, shared contacts (Telegram, WhatsApp), the name and address of a shared place (Telegram, WhatsApp, LINE) and LINE sticker keywords. A text file attached to someone else's message that you reply to, to a message you forward on Discord or Slack, or another member's file you share on Slack, is handed to the agent as a saved file rather than pasted into your message. Some platforms still put other people's text into your message itself, and references in it are read: forwarded messages (Discord, Slack, Telegram and WhatsApp; on Telegram and WhatsApp a forwarded text file's content is included), Slack message links you paste, and the earlier mail quoted in an email reply. The agent itself can still reference files via the `read_file`, `search_files`, and `web_extract` tools.
+In **messaging platforms** (Telegram, Discord, etc.) there is no tab completion, but the gateway expands references in the message you send, resolved against the gateway's working directory (`terminal.cwd`). Only your own message, including text files you attach to it, is read for references. Text that surrounds your message in the turn stays literal: quoted replies, recent channel history, sender names, image descriptions, voice transcripts and attachment notes. So does text a platform adds to your message that you did not write: forwarded messages (Discord, Slack, Telegram and WhatsApp; on Telegram and WhatsApp also the content of a forwarded text file), Slack message links you paste, Slack link previews, the display names of people and user groups you mention on Slack, shared contacts (Telegram, WhatsApp), the name and address of a shared place (Telegram, WhatsApp, LINE) and LINE sticker keywords. A text file attached to someone else's message that you reply to, to a message you forward on Discord or Slack, or another member's file you share on Slack, is handed to the agent as a saved file rather than pasted into your message. The earlier mail quoted in an email reply is still part of your message, and references in it are read. The agent itself can still reference files via the `read_file`, `search_files`, and `web_extract` tools.
 
 ## Interaction with Context Compression
 
@@ -18537,6 +18556,11 @@ What changes in `host` mode:
   drops any `Set-Cookie` header they carry (logging it once per plugin) rather than let a plugin set or
   overwrite the dashboard's cookies. This also applies to another agent's plugins, which always run in
   a host.
+- **No gateway credentials.** A request Hermes forwards to a hosted plugin's API arrives without the
+  dashboard's own `Authorization`, `Cookie`, session-token and gateway-ticket headers and without the
+  query keys the gateway reads itself: `token`, `ticket`, `internal`, `display_ticket`, `attach` and
+  `profile`. Give your own query parameters other names. A route that calls `_require_token` still
+  works: the gateway's decision reaches the host on its private channel.
 
 **What the launcher confines.** `plugins.host.launcher` confines the plugin's own process: the files it opens, the programs it starts and
 the connections it makes, as far as your sandbox runner restricts them. That includes the locale files it
@@ -20703,6 +20727,11 @@ with credential patterns and URL credentials redacted (including previously stor
 This is separate from `last_fire_error` (scheduler handoff) and `last_delivery_error` (delivery).
 Those fields can correctly be empty when the agent itself failed.
 
+For a failed script or monitor source, `last_error` is the script's own captured output. The CLI,
+Desktop and the API show it as stored. The agent's `cronjob_manage` tool and the result of a
+manual run it started show only a short line such as `Script exited with code 1` plus a pointer
+to `hermes cron runs <job_id>`, because what the agent reads can end up in a chat reply.
+
 For a connection failure, inspect the run document under `cron/output/<job_id>/` in the active
 Hermes home. Its `## Error` section includes the chained traceback, with credential patterns
 and URL credentials redacted. The file uses the existing private output-file permissions;
@@ -22456,7 +22485,10 @@ prompt cache. `agent.disabled_toolsets` remains authoritative. Legacy top-level
 `toolsets: [kanban]` is honoured as a fallback only when no platform selection was
 saved; `all` alone is not a Kanban opt-in.
 
-Dispatcher-owned workers receive their task lifecycle tools automatically.
+Dispatcher-owned workers receive their task lifecycle tools automatically, also when the
+profile lists `kanban` under `agent.disabled_toolsets`: that entry removes the tools from its
+chats, not from a card's worker. Other entries, such as `terminal`, stay
+off in the worker.
 `delegate_task` children do not gain permission to mutate the board.
 
 ## How workers interact with the board
@@ -24428,9 +24460,9 @@ The response always includes `status` (success/error/timeout/interrupted), `outp
 
 The child process runs with a **minimal environment**. API keys, tokens, and credentials are stripped by default. The script accesses tools exclusively via the RPC channel — it cannot read secrets from environment variables unless explicitly allowed.
 
-Environment variables containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PASSWD`, or `AUTH` in their names are excluded, and so are the names an installed plugin declares secret (a `type: secret` setting; for plugins other than platform plugins also a `requires_env` entry marked `secret` or `password`). Only safe system variables (`PATH`, `HOME`, `LANG`, `SHELL`, `PYTHONPATH`, `VIRTUAL_ENV`, etc.) are passed through. When one Hermes process serves several profiles, a script run for another profile starts without the values of the profile Hermes was started with (its `.env`), as terminal commands do; process-wide names such as `PATH`, `LANG`, `PYTHONPATH` and `VIRTUAL_ENV` keep the value Hermes was started with, also when that profile's `.env` sets its own.
+Environment variables containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PASSWD`, or `AUTH` in their names are excluded, and so are names ending in `_PASS`, database URLs with a password in them (such as `postgres://user:password@host`; PostgreSQL, CockroachDB, MySQL, MariaDB, SQL Server, Oracle, ClickHouse, MongoDB, Redis and AMQP URLs are checked), and the names an installed plugin declares secret (a `type: secret` setting; for plugins other than platform plugins also a `requires_env` entry marked `secret` or `password`). Only safe system variables (`PATH`, `HOME`, `LANG`, `SHELL`, `PYTHONPATH`, `VIRTUAL_ENV`, etc.) are passed through. When one Hermes process serves several profiles, a script run for another profile starts without the values of the profile Hermes was started with (its `.env`), as terminal commands do; process-wide names such as `PATH`, `LANG`, `PYTHONPATH` and `VIRTUAL_ENV` keep the value Hermes was started with, also when that profile's `.env` sets its own.
 
-Approvals: gateway sessions approve a script as a whole before it runs. In a local CLI, TUI, Desktop or ACP session, a turn you typed gets no whole-script prompt: Python-level file and process operations in the script run unprompted and only its `terminal()` calls ask. Injected and automation turns keep the whole-script prompt. See [`execute_code` scripts](https://hermesagent.com/docs/user-guide/security#execute-code-scripts).
+Approvals: gateway sessions approve a script as a whole before it runs. In a local CLI, TUI, Desktop or ACP session, a turn you typed gets no whole-script prompt: Python-level file and process operations in the script run unprompted and only its `terminal()` calls ask. Injected and automation turns keep the whole-script prompt. Set `approvals.ask_in_local_turns.execute_code: true` to get the whole-script prompt in the turns you type too. See [`execute_code` scripts](https://hermesagent.com/docs/user-guide/security#execute-code-scripts).
 
 ### Skill Environment Variable Passthrough
 
@@ -26978,6 +27010,8 @@ The command string must match the configured hook command exactly. A path-keyed 
 | `hermes hooks revoke <command>` | Remove every allowlist entry matching `<command>` (a running gateway stops running it within about 30 seconds) |
 | `hermes hooks doctor` | For every configured hook: check exec bit, allowlist status, whether the script changed since approval, JSON output validity, and rough execution time |
 
+These commands mask credentials in hook commands, matchers, webhook URLs and hook output, unless `security.redact_secrets: false` is set. `hermes hooks revoke` needs the exact command: if `hermes hooks list` shows it masked, copy it from `config.yaml`.
+
 ### Security
 
 Shell hooks run with **your full user credentials** — same trust boundary as a cron entry or a shell alias. Treat the `hooks:` block in `config.yaml` as privileged configuration:
@@ -28381,6 +28415,11 @@ Get your API key at [firecrawl.dev](https://firecrawl.dev), then select **Firecr
 **Note — Selecting the provider**
 
 The `.env` keys above supply **credentials only**. The active browser is chosen by the `browser.cloud_provider` selection written by `hermes tools` → Browser Automation (`local`, `browserbase`, `browser-use`, `firecrawl`, or `nous` for the Nous Subscription; provider plugins add their own names). Once a selection exists, adding or removing a key does not switch providers — and a selected provider with a missing key errors with guidance to run `hermes tools` instead of silently rerouting. Never-configured setups still autodetect from available credentials.
+
+If the provider can't start a session (rate limit, outage, missing or expired
+key), Hermes uses a local browser for that session instead, so its pages load from
+your own network. Each `browser_exec` result says so in `cloud_fallback`, with the
+provider's error, and asks the agent to tell you.
 
 Cloud sessions consume provider credits. Hermes releases them when the
 conversation ends, after `browser.inactivity_timeout`, and on process exit.
@@ -30914,7 +30953,7 @@ platforms:
 
 A bot sender is admitted only through that platform's `*_ALLOW_BOTS` setting; on the relay, the connector decides who is admitted, and `bot_users` only marks the sender as a bot. Hermes never sends it runtime notices (busy and interrupt acknowledgements, progress, the "not processed" and retry hints, model-fallback and inactivity warnings, failed-delegation notices), only the model's reply, and a bot it is addressed by may still be answered with silence. `gateway.bot_loop_guard` ends the exchange: `max_hops` (default 4) bot messages after your last message, a repeated message counted once, and no answer to a bot answering a reply Hermes delivered to it unless `bot_replies_expect_reply: true`. After a turn fails on billing or authentication (an HTTP 402, an expired or revoked key), no bot message starts a turn in that chat until a human writes (or a turn there succeeds), however long it waits, because each one would fail the same way; a usage limit that says when it resets (a Nous plan window) holds only until that time; `enabled: false` turns the rules off.
 
-**A bot runs a slash command only if a list permits it.** On every platform, a sender known to be a bot (including Slack workflows and Discord webhooks) can run `/help` and `/whoami`, and nothing else until you name it in `allow_admin_from` / `group_allow_admin_from` or allow the command in `user_allowed_commands` / `group_user_allowed_commands` (the [admin lists](#admins-vs-regular-users) below). Without that, Hermes answers *⛔ /new is admin-only here*. The bot's ordinary messages still reach the agent.
+**A bot runs a slash command only if a list permits it.** On every platform, a sender known to be a bot (including Slack workflows and Discord webhooks) can run `/help` and `/whoami`, and nothing else until you name it in `allow_admin_from` / `group_allow_admin_from` or allow the command in `user_allowed_commands` / `group_user_allowed_commands` (the [admin lists](#admins-vs-regular-users) below). Without that, Hermes answers *⛔ /new is admin-only here*. The bot's ordinary messages still reach the agent. Skill and bundle commands (`/<skill>`, `/<bundle>`) are the exception: a bot can run them unlisted wherever no admin list is set, and needs them listed like any regular user where one is.
 
 ```yaml
 platforms:
@@ -30937,7 +30976,7 @@ Every allowed user falls into one of two tiers per scope (DM vs group/channel):
 
 The tiers are configured per platform and per scope. DM admin status does not imply group/channel admin status — each scope has its own admin list.
 
-**What the tiers gate today:** slash commands. The split runs through the live command registry, so it covers built-ins and plugin-registered commands without per-feature wiring. Plain chat is not affected — non-admins can still talk to the agent.
+**What the tiers gate today:** slash commands. The split runs through the live command registry, so it covers built-ins and plugin-registered commands without per-feature wiring. Skill and bundle commands (`/<skill>`, `/<bundle>`) are covered too: add the command without the slash (`my-skill` for `/my-skill`) to `user_allowed_commands` to let regular users run it. A message that stacks several skills needs all of them listed. Plain chat is not affected — non-admins can still talk to the agent.
 
 **What may be gated in the future:** more capability surfaces (tool access, model switching, expensive operations) will hang off the same admin / user distinction as we add them. Configuring the split now means those future restrictions land cleanly without you having to re-model who's an admin.
 
@@ -37120,37 +37159,30 @@ Hermes supports Matrix end-to-end encryption, so you can chat with your bot in e
 
 ### Requirements
 
-E2EE requires the `mautrix` library with encryption extras (the `[matrix-e2ee]` extra) and the `libolm` C library:
+E2EE runs on [vodozemac](https://github.com/matrix-org/vodozemac), the Matrix.org Foundation's audited Rust implementation of Olm/Megolm, through its pre-built Python wheels. No C compiler, CMake or system `libolm` is needed:
 
 ```bash
-# Request the E2EE closure (mautrix[encryption] → python-olm; Linux only)
+# Install the E2EE dependencies
 hermes pm install --extra matrix-e2ee
 ```
 
-With E2EE set to `optional` or `required` (`MATRIX_E2EE_MODE`, or the agent's `platforms.matrix.e2ee_mode` in `config.yaml`), the gateway also installs it when the adapter connects, and `hermes update` adds it, both judged by the same E2EE mode the adapter connects with. The `[matrix]` extra on its own is the plain client: it never resolves `python-olm`, so an E2EE-off deployment installs no crypto dependency and needs no C++ toolchain. `python-olm` ships wheels only for Linux on Python 3.11/3.12; elsewhere it compiles the bundled libolm, which needs `cmake` and a C++ compiler.
+With E2EE set to `optional` or `required` (`MATRIX_E2EE_MODE`, or the agent's `platforms.matrix.e2ee_mode` in `config.yaml`), the gateway also installs it when the adapter connects, and `hermes update` adds it, both judged by the same E2EE mode the adapter connects with. The `[matrix]` extra on its own is the plain client and installs no crypto dependency.
 
-`python-olm` has no wheel for the Python Hermes runs on, so it builds from source, compiling the copy of `libolm` it bundles (a system `libolm` is not used). The build needs GCC and CMake (or GNU make), and it only succeeds on **Linux**: on Windows and macOS the bundled `libolm` does not compile, so `[matrix-e2ee]` is gated to Linux. Encrypted rooms on macOS or Windows need Proxy Mode (see below).
+`MATRIX_E2EE_BACKEND` selects the Olm/Megolm implementation:
 
-The build prerequisites are:
+| Value | Behaviour |
+|-------|-----------|
+| `auto` (default) | vodozemac. Falls back to the legacy python-olm/libolm package only when vodozemac is missing (an environment not re-synced since this change), with a deprecation warning. |
+| `vodozemac` | vodozemac only; never falls back to libolm. |
+| `libolm` | The deprecated python-olm/libolm backend, as a temporary fallback for a vodozemac regression. Linux only: install it with `hermes pm install --extra matrix-libolm`. libolm is unmaintained and has unfixed advisories (CVE-2024-45191, CVE-2024-45192, CVE-2024-45193). |
 
-```bash
-# Debian/Ubuntu
-sudo apt install build-essential cmake
+Any other value selects no backend, so `MATRIX_E2EE_MODE=required` refuses to connect.
 
-# Fedora
-sudo dnf install gcc gcc-c++ make cmake
-```
+**Info — Upgrading an existing E2EE bot from libolm**
 
-Hermes' Python records Clang as its compiler. Hermes builds with GCC instead when
-Clang isn't installed, but keeps Clang when it is, and current Clang cannot compile
-`libolm`, so point the build at GCC. With CMake 4 or newer, also accept the bundled
-project's old CMake minimum:
+The first start on vodozemac migrates `crypto.db` in place: the Olm account (same identity keys and device), Olm sessions and every inbound Megolm session are kept, so existing rooms keep decrypting. Outbound Megolm sessions written by libolm cannot be imported and are rotated: the bot simply shares a fresh room key on its next encrypted message. Before migrating, Hermes copies the store to `crypto.db.libolm-backup-<timestamp>` (mode `0600`; it holds the bot's private keys). If that copy cannot be written, E2EE setup stops and the store is left untouched.
 
-```bash
-export CC=gcc CXX=g++
-export CMAKE_POLICY_VERSION_MINIMUM=3.5   # CMake 4 or newer only
-hermes pm install --extra matrix-e2ee
-```
+The migration is one-way. To go back to libolm on Linux, stop the gateway, install `matrix-libolm`, set `MATRIX_E2EE_BACKEND=libolm`, and [generate a new access token](#upgrading-from-a-previous-version-with-e2ee). The new token gives the bot a new device, so contacts can reach it again; it cannot read messages from before the switch. Do not just restore the backup under the old token: the homeserver still hands out one-time keys the bot created after the backup, and messages from contacts who get one are lost. Keep the backup only as a last resort, and delete it once the bot works.
 
 ### Enable E2EE
 
@@ -37256,7 +37288,7 @@ Hermes detects this condition on startup and refuses to enable E2EE, logging: `d
 
 2. Delete the local crypto store and restart Hermes:
    ```bash
-   rm -f ~/.hermes/platforms/matrix/store/crypto.db*
+   rm -f ~/.hermes/platforms/matrix/store/crypto.db{,-shm,-wal}
    # restart hermes
    ```
 
@@ -37264,7 +37296,7 @@ Other Matrix clients (Element, matrix-commander) may cache the old device keys. 
 
 **Info**
 
-If the E2EE dependencies are missing (always the case on macOS and Windows), `MATRIX_E2EE_MODE=optional` falls back to a plain (unencrypted) client and logs a warning. `required` mode, which `MATRIX_ENCRYPTION=true` also selects, refuses to connect instead; set `MATRIX_E2EE_MODE=off` or `optional` to run Matrix unencrypted.
+If the E2EE dependencies are missing, `MATRIX_E2EE_MODE=optional` falls back to a plain (unencrypted) client and logs a warning. `required` mode, which `MATRIX_ENCRYPTION=true` also selects, refuses to connect instead; set `MATRIX_E2EE_MODE=off` or `optional` to run Matrix unencrypted.
 
 ## Home Room
 
@@ -37396,10 +37428,10 @@ cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['matrix'], expl
 
 ### Encryption errors / "could not decrypt event"
 
-**Cause**: Missing encryption keys, `python-olm` not installed, or the bot's device isn't trusted.
+**Cause**: Missing encryption keys, the E2EE dependencies are not installed, or the bot's device isn't trusted.
 
 **Fix**:
-1. Verify the E2EE dependencies are installed (Linux only; see [Requirements](#requirements)).
+1. Verify the E2EE dependencies are installed (see [Requirements](#requirements)); the gateway log names the active backend.
 2. Make sure `MATRIX_ENCRYPTION=true` is set in your `.env`.
 3. In your Matrix client (Element), go to the bot's profile -> Sessions -> verify/trust the bot's device.
 4. If the bot just joined an encrypted room, it can only decrypt messages sent *after* it joined. Older messages are inaccessible.
@@ -37488,16 +37520,13 @@ clients to distrust the device (they see changed identity keys as a potential
 security breach). A new access token gets a new device ID with no stale key
 history, so other clients trust it immediately.
 
-## Proxy Mode (E2EE on macOS)
+## Proxy Mode (Matrix adapter in a separate environment)
 
-For unencrypted rooms on macOS or Windows, run `hermes pm install --extra matrix`
-and restart the gateway. The base extra works natively with `MATRIX_E2EE_MODE=off`.
-
-Matrix E2EE needs `python-olm`, which only installs on Linux (the `matrix-e2ee`
-extra). For encrypted rooms on macOS or Windows, run the Matrix adapter and its
-encryption dependencies in a Linux container and forward requests to the native
-agent. The example below uses a macOS host; the same separation applies to Windows
-with the corresponding host address and authentication.
+E2EE works natively on Linux, macOS and Windows (vodozemac wheels), so proxy
+mode is no longer required for encryption. It remains useful when the Matrix
+adapter must run somewhere else than the agent (network isolation, a hardened
+container). The example below uses a macOS host; the same separation applies
+to Windows with the corresponding host address and authentication.
 
 ### How It Works
 
@@ -41354,7 +41383,7 @@ If the token endpoint answers a refresh with HTTP 429 or 5xx, Hermes keeps the s
 
 Refresh tokens are bound to the authorization server that granted them: Hermes records the discovered issuer alongside the cached tokens and, if a server's advertised authorization server ever changes (server migration, metadata edit, or hijack), the stored refresh token is dropped instead of being sent to the new issuer. The current access token keeps working until it expires, then a normal re-authorization runs against the new issuer.
 
-Stored tokens are also tied to the server `url` they were granted for. If you change the `url` but keep the server name, Hermes won't use the old tokens at the new URL. You can switch back to the original URL and reuse valid tokens before starting a new sign-in. To use the new URL, run `hermes mcp login <server>` or select *Authorize* in Desktop or the dashboard. The stored sign-in stays in use until the new one succeeds. When a new sign-in fails, times out or is cancelled, Hermes asks whether to keep the previous one: the terminal asks `Keep using your previous sign-in to NAME? [Y/n]`, and Desktop and the dashboard show **Keep** and **Sign out**. It is deleted only when you answer `n` or choose **Sign out**; without a terminal, and for `reauth --all`, Hermes keeps it and prints how to sign out. `hermes mcp login` exits with 0 when you are signed in, 1 when the sign-in did not complete, and 3 when the server is not in the config. Older token files without a URL record adopt the first URL they're used with.
+Stored tokens are also tied to the server `url` they were granted for. If you change the `url` but keep the server name, Hermes won't use the old tokens at the new URL. You can switch back to the original URL and reuse valid tokens before starting a new sign-in. To use the new URL, run `hermes mcp login <server>` or select *Authorize* in Desktop or the dashboard. The stored sign-in stays in use until the new one succeeds. When a new sign-in fails, times out or is cancelled, Hermes asks whether to keep the previous one: the terminal asks `Keep using your previous sign-in to NAME? [Y/n]`, and Desktop and the dashboard show **Keep** and **Sign out**. It is deleted only when you answer `n` or choose **Sign out**; without a terminal, and for `reauth --all`, Hermes keeps it and prints how to sign out. `hermes mcp login` exits with 0 when you are signed in, 1 when the sign-in did not complete, and 3 when the server is not in the config. Older token files without a URL record adopt the first URL they're used with. The cached metadata is tied to the `url` the same way: a sign-in at the new URL uses only what the new server publishes.
 
 The redirect back from the authorization server is checked against RFC 9207: when the server's metadata advertises `authorization_response_iss_parameter_supported`, a redirect without a matching `iss` is rejected. Figma's authorization server (`https://api.figma.com`) advertises that support and then omits `iss`; Hermes fills the missing value from the discovered issuer for that one issuer and logs a warning, so `hermes mcp login figma` completes. A present-but-different `iss` is still rejected, and no other server gets the exemption.
 
@@ -41411,7 +41440,7 @@ hermes config set mcp_servers.<server>.oauth.scope "files:read files:write"
 hermes mcp login <server>
 ```
 
-Signing in again without setting `oauth.scope` usually asks for the same scopes as before. Running chats use the new sign-in without a restart. If the server does not say which scope is missing, the error contains no commands: look the scope up in the server's documentation or ask its admin.
+Signing in again without setting `oauth.scope` usually asks for the same scopes as before. Running chats use the new sign-in without a restart. When you are at a terminal, Hermes opens the consent page by itself, but only if the refusal names a scope that your sign-in is not known to have and that `oauth.scope`, when set, includes. If you approve and the provider still does not grant that scope, Hermes does not ask for it again until you sign in again or restart Hermes. If the server does not say which scope is missing, the error contains no commands: look the scope up in the server's documentation or ask its admin.
 
 **Pitfall — config auto-reload race.** When you edit `~/.hermes/config.yaml` from inside a running Hermes session, the CLI auto-reloads MCP connections with a 30s timeout. That's not enough for an interactive OAuth flow. Add the entry, then run `hermes mcp login <server>` from a fresh terminal — it waits the full 5 minutes for you to complete auth.
 
@@ -42793,7 +42822,10 @@ identity there, such as a fresh request or a retry whose identity was pruned, is
 with `not_found`.
 
 A Chat Completions request without `X-Hermes-Session-Id` derives its session from the
-system prompt and first user message. A deleted session's id is never reused, so a new
+system prompt and first user message, plus `X-Hermes-Session-Key` when it is sent: two
+users with different keys get separate sessions even when their chats open the same way.
+Without either header, chats that open the same way share one session.
+A deleted session's id is never reused, so a new
 conversation that opens like a deleted one gets a new session, and its later turns land
 on that same session, including after a restart. An exact keyed retry of a turn from the
 deleted conversation is not moved; it replays as described above.
@@ -43656,7 +43688,7 @@ In Open WebUI, add each as a separate connection. The model dropdown shows `alic
 
 The API server also serves as the backend for **gateway proxy mode**. When another Hermes gateway instance is configured with `GATEWAY_PROXY_URL` pointing at this API server, it forwards all messages here instead of running its own agent. This enables split deployments — for example, a Docker container handling Matrix E2EE that relays to a host-side agent.
 
-See [Matrix Proxy Mode](https://hermesagent.com/docs/user-guide/messaging/matrix#proxy-mode-e2ee-on-macos) for the full setup guide.
+See [Matrix Proxy Mode](https://hermesagent.com/docs/user-guide/messaging/matrix#proxy-mode-matrix-adapter-in-a-separate-environment) for the full setup guide.
 
 Source: https://hermesagent.com/docs/user-guide/features/api-server
 
@@ -53714,6 +53746,7 @@ describes the parent process even when your code runs in a plugin host.
 | Call an MCP server | `services.mcp.call(server, tool, args)` | The operator must grant the server in the plugin's `mcp_allowlist`. |
 | Schedule work | `services.cron.create(schedule, prompt)` | Only this plugin's jobs can be listed, edited, paused, resumed or removed. A scheduler failure can leave a saved job. Check the list before retrying. |
 | Choose a backend | `services.models` and `services.backends` | Use `update_config` for a backend you registered. Do not edit the profile file. |
+| Offer the user the subagent choices the model has | `services.backends.task_choices()` | The selected backend's per-task fields and values, never its settings. Empty when it offers none or is not loaded. |
 | Fetch data | `services.http.request` | The host checks destinations and applies declared authentication. |
 | Store plugin state | `services.state` ([`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service)) | JSON key-value store separate from `data_dir` files. |
 
@@ -56037,7 +56070,7 @@ skills:
 
 Snippets run with the skill directory as their working directory, and output is capped at 4000 characters. Failures (timeouts, non-zero exits) show up as a short `[inline-shell error: ...]` marker instead of breaking the whole skill.
 
-Trust scoping: community hub installs never auto-execute snippets, even with the flag on — the hub's install scan blocks a community skill carrying this DSL on a caution/dangerous verdict, and a `--force` install (or one from before the scanner caught the pattern) must not re-arm what the gate refused. That covers every `SKILL.md` nested inside a community install and another agent's install reached through `skills.external_dirs`; if a skills tree's hub lock (`.hub/lock.json`) is unreadable, nothing in that tree expands until it is repaired. Bundled, trusted, and your own skills expand as before.
+Trust scoping: community hub installs never auto-execute snippets, even with the flag on — the hub's install scan blocks a community skill carrying this DSL on a caution/dangerous verdict, and a `--force` install (or one from before the scanner caught the pattern) must not re-arm what the gate refused. That covers every `SKILL.md` nested inside a community install and another agent's install reached through `skills.external_dirs`; if a skills tree's hub lock (`.hub/lock.json`) is unreadable, nothing in that tree expands until it is repaired. Bundled, trusted, and your own skills expand as before. The background review that updates skills on its own cannot put a new command into a `SKILL.md`, whether by adding a snippet or by changing the command of one that is there; snippets you or the agent in a chat wrote keep working, and the review can still edit the text around them. The check covers the commands written in a `SKILL.md` only: the review can still edit a skill's other files, including a script that an existing snippet runs.
 
 ### Test It
 
@@ -56497,7 +56530,7 @@ Common options:
 | `--ignore-user-config` | Ignore `~/.hermes/config.yaml` and use built-in defaults. Credentials in `.env` are still loaded. Only commands that leave settings alone run (chat, `acp`, `config get`/`show`/`check`, `status`, `doctor` without `--fix` or `--ack`, `gateway run`/`status`, `logs`, `sessions list`/`browse`/`export`, …); the rest, `dashboard` included, and any settings change attempted inside them, stop with an error. `gateway run` still reads its messaging-platform and `gateway:` settings from config.yaml. Config migrations wait for a normal start. Useful for isolated CI runs, reproducible bug reports, and third-party integrations. |
 | `--ignore-rules` | Skip auto-injection of `AGENTS.md`, `SOUL.md`, `.cursorrules`, persistent memory, and preloaded skills. Combine with `--ignore-user-config` for a fully isolated run. |
 | `--safe-mode` | Troubleshooting mode: disable user customizations — user config, rules/memory injection, user and third-party plugins, shell hooks, and MCP servers (implies `--ignore-user-config` and `--ignore-rules`). Bundled provider profiles still run, so their request rules apply; a broken bundled provider cannot be isolated by safe mode. The gateway freezes code defaults plus your explicit options into the session and runs the turn in an isolated worker process that never reads the agent's config, so a broken `config.yaml` cannot block it. Requires an explicit `--model` (there is no agent default to inherit); pair with `--provider custom --base-url <url> --api-key <key>` for a fully explicit endpoint. |
-| `--base-url <url>` / `--api-key <key>` | Explicit OpenAI-compatible endpoint and launch-only key for `--provider custom`. The key is held in the running gateway's memory for this session and never written to disk. |
+| `--base-url <url>` / `--api-key <key>` | Explicit OpenAI-compatible endpoint and launch-only key for `--provider custom`. The key is held in the running gateway's memory for this session and never written to disk. `--base-url` alone picks the key by address: the endpoint of an entry in `providers:` gets that entry's key, an address on the scheme, host and port your default provider uses now gets its saved key, and any other address gets no saved key or sign-in token. To send one there, add `--api-key`, or name the provider, for example for a proxy: `--provider openrouter --base-url https://proxy.example.com/v1`. If you stored several keys for the provider, one entered for that address is used first. Two sign-ins stay home even then: an xAI sign-in works only at xAI's own address, and a ChatGPT sign-in is not sent to another known provider's address. A MiniMax or xAI sign-in named with `--provider` does not take a typed `--api-key`: the chat stays on the sign-in at its own address. To use your own key at a URL, leave `--provider` out. A `base_url` in `config.yaml` or an environment variable is not affected. |
 | `--source <tag>` | Session source tag for filtering (default: `cli`; one-shot runs default to `oneshot`, which pickers hide). Use `tool` for third-party integrations that should not appear in user session lists. An explicit `--source` is always stored as given, even for a one-shot run launched from inside a TUI or Desktop session. |
 | `--max-turns <N>` | Maximum tool-calling iterations per conversation turn (default: unlimited, or `agent.max_turns` in config). |
 
@@ -58461,7 +58494,7 @@ hermes serve [options]
 
 **Deprecated as a way to host chats:** the gateway is the supported backend for Hermes Desktop, the Webapp and the mobile apps. Started from a terminal, the command says so once on stderr after its ready line (also in `--help`); the ready and port-in-use sentinels stay the first line, a refusal prints what it always did, and a backend an app starts for itself (`--isolated`, or `HERMES_DESKTOP` set) prints no notice.
 
-Start the Hermes **backend server** — the JSON-RPC/WebSocket gateway the [desktop app](https://hermesagent.com/docs/user-guide/desktop) and remote clients connect to. It is the same server `hermes dashboard` runs, but **headless**: it never opens a browser UI. The desktop app launches its own `hermes serve` backend; use this command directly when you want a headless backend on a remote host. Accepts the same `--host` / `--port` / `--insecure` / `--skip-build` / `--stop` / `--status` options as `hermes dashboard` below (a non-loopback bind engages the same auth gate). Requires the `[web]` extra; the embedded Chat socket additionally needs `[pty]` on a POSIX host.
+Start the Hermes **backend server** — the JSON-RPC/WebSocket gateway the [desktop app](https://hermesagent.com/docs/user-guide/desktop) and remote clients connect to. It is the same server `hermes dashboard` runs, but **headless**: it never opens a browser UI. The desktop app launches its own `hermes serve` backend; use this command directly when you want a headless backend on a remote host. Accepts the same `--host` / `--port` / `--insecure` / `--skip-build` / `--stop` / `--status` options as `hermes dashboard` below (a non-loopback bind engages the same auth gate). A client that signs in can run commands as the OS user Hermes runs as, whatever `terminal.backend` is set to (it can change that setting), so never run a server that other machines can reach as `root`. Requires the `[web]` extra; the embedded Chat socket additionally needs `[pty]` on a POSIX host.
 
 Chats a client opens over `/api/ws` run in the gateway for the same agent, which serve starts when none runs. That gateway also runs the agent's scheduled jobs and configured messaging platforms, and keeps running after serve exits when it has such work. Set `dashboard.sessions: legacy` to run them in serve's own process as before ([details](https://hermesagent.com/docs/user-guide/features/web-dashboard#dashboard-chats-run-in-the-gateway-dashboardsessions)). The same applies to `hermes dashboard`.
 
@@ -58804,7 +58837,7 @@ Installed skills are also exposed as dynamic slash commands on both surfaces. (`
 
 ## Permissions and admin/user split
 
-Every messaging platform that supports a per-user allowlist (Telegram, Discord, Slack, Matrix, Mattermost, Signal, …) also supports a two-tier slash command split: **admins** get every registered command, **regular users** only get the names you list in `user_allowed_commands` (plus the always-allowed floor `/help` and `/whoami`). Configure `allow_admin_from` and `user_allowed_commands` (and the per-group equivalents `group_allow_admin_from` / `group_user_allowed_commands`) inside the platform's `extra:` block in `~/.hermes/config.yaml`.
+Every messaging platform that supports a per-user allowlist (Telegram, Discord, Slack, Matrix, Mattermost, Signal, …) also supports a two-tier slash command split: **admins** get every registered command, **regular users** only get the names you list in `user_allowed_commands` (plus the always-allowed floor `/help` and `/whoami`). Configure `allow_admin_from` and `user_allowed_commands` (and the per-group equivalents `group_allow_admin_from` / `group_user_allowed_commands`) inside the platform's `extra:` block in `~/.hermes/config.yaml`. Skill and bundle commands count too: list the command without the slash (`my-skill` for `/my-skill`) to let regular users run it. A message that stacks several skills needs all of them listed.
 
 A few forms that folded into another command keep their own `user_allowed_commands` key, so allowing the parent command does not allow them: `goal-add` (`/goal add`, `/goal remove`, `/goal subgoals`), `model-runtime` (`/model --runtime`), `status-egress` (the egress block of `/status`) and `help-pages` (`/help <page>`). A list that still names the old command (`subgoal`, `codex-runtime`, `egress`, `commands`) grants its new key, and `topup` grants `billing`. `reload-mcp` and `reload-skills` still admit `/reload mcp` and `/reload skills` (one each); `reload` admits both. `/memory approval on|off` and `/skills approval on|off` change the profile's configuration, so allowing `memory` or `skills` allows reviewing staged writes but not that switch; list `memory approval` or `skills approval` to allow it.
 
@@ -59887,7 +59920,7 @@ For native Anthropic auth, Hermes prefers Claude Code's own credential files whe
 | `NOUS_INFERENCE_BASE_URL` | Override Nous inference API URL. Also the only non-production host a Portal response may name: when the Portal's returned inference URL matches this override it is accepted and persisted instead of being healed to production. Per-agent under multiplexing. |
 | `HERMES_NOUS_MIN_KEY_TTL_SECONDS` | Min agent key TTL before re-mint (default: 1800 = 30min) |
 | `HERMES_NOUS_TIMEOUT_SECONDS` | HTTP timeout for Nous credential / token flows |
-| `HERMES_DUMP_REQUESTS` | Dump API request payloads to log files (`true`/`false`) |
+| `HERMES_DUMP_REQUESTS` | Request dumps under `sessions/request_dump_*.json` (the whole request, with credentials masked and long base64 data such as attached media left out). Unset: only a request that failed for good is dumped (a 4xx that cannot be retried, or all retries used up). `true`: every request is also dumped before it is sent. `false`: no request dump is written at all. |
 | `HERMES_PREFILL_MESSAGES_FILE` | Path to a JSON file of ephemeral prefill messages injected at API-call time |
 | `HERMES_TIMEZONE` | IANA timezone override (for example `America/New_York`). On Linux/macOS it is also exported as `TZ` to `execute_code` children; on Windows those children keep the OS zone instead, because the Windows C runtime only understands POSIX-form `TZ` strings and mis-parses an IANA name into a wrong offset |
 
@@ -60278,6 +60311,7 @@ These are set automatically by the Docker terminal backend when `proxy.enabled: 
 | `MATRIX_HOME_ROOM` | Room ID for proactive message delivery (e.g. `!abc123:matrix.org`) |
 | `MATRIX_ENCRYPTION` | Enable end-to-end encryption (`true`/`false`, default: `false`) |
 | `MATRIX_E2EE_MODE` | Matrix E2EE behavior: `off`, `optional`, or `required`. Overrides `MATRIX_ENCRYPTION` when set. |
+| `MATRIX_E2EE_BACKEND` | Olm/Megolm implementation: `auto` (default; vodozemac, libolm only if vodozemac is missing), `vodozemac`, or `libolm` (deprecated fallback, Linux only, `matrix-libolm` extra). Any other value disables E2EE. Process-wide. |
 | `MATRIX_DEVICE_ID` | Stable Matrix device ID for E2EE persistence across restarts (e.g. `HERMES_BOT`). Without this, E2EE keys rotate every startup and historic-room decrypt breaks. |
 | `MATRIX_REACTIONS` | Enable processing-lifecycle emoji reactions on inbound messages (default: `true`). Set to `false` to disable. |
 | `MATRIX_REQUIRE_MENTION` | Require `@mention` in rooms (default: `true`). Set to `false` to respond to all messages. A room with 2 or fewer joined members is auto-classified as a DM and never requires a mention, regardless of this setting — add a third member if you need a deliberately-2-person room to behave like a regular room. |
@@ -60307,7 +60341,7 @@ These are set automatically by the Docker terminal backend when `proxy.enabled: 
 | `API_SERVER_PORT` | Port for the API server (default: `8642`) |
 | `API_SERVER_HOST` | Host/bind address for the API server (default: `127.0.0.1`). `API_SERVER_KEY` is still required on loopback; use a narrow `API_SERVER_CORS_ORIGINS` allowlist for browser access. |
 | `API_SERVER_MODEL_NAME` | Model name advertised on `/v1/models`. Defaults to the agent name (or `hermes-agent` for the default agent). Useful for multi-user setups where frontends like Open WebUI need distinct model names per connection. |
-| `GATEWAY_PROXY_URL` | URL of a remote Hermes API server to forward messages to ([proxy mode](https://hermesagent.com/docs/user-guide/messaging/matrix#proxy-mode-e2ee-on-macos)). When set, the gateway handles platform I/O only — all agent work is delegated to the remote server. Also configurable via `gateway.proxy_url` in `config.yaml`. |
+| `GATEWAY_PROXY_URL` | URL of a remote Hermes API server to forward messages to ([proxy mode](https://hermesagent.com/docs/user-guide/messaging/matrix#proxy-mode-matrix-adapter-in-a-separate-environment)). When set, the gateway handles platform I/O only — all agent work is delegated to the remote server. Also configurable via `gateway.proxy_url` in `config.yaml`. |
 | `GATEWAY_PROXY_KEY` | Bearer token for authenticating with the remote API server in proxy mode. Must match `API_SERVER_KEY` on the remote host. |
 | `MESSAGING_CWD` | Deprecated compatibility fallback for gateway working directory. Prefer `terminal.cwd` in `config.yaml`. |
 | `GATEWAY_ALLOWED_USERS` | Comma-separated user IDs allowed across all platforms |
@@ -60614,7 +60648,7 @@ Advanced per-platform knobs for throttling the outbound message batcher. Most us
 | `HERMES_BUNDLED_SKILLS` | Comma-separated override for the list of bundled skills loaded at startup. |
 | `HERMES_OPTIONAL_SKILLS` | Comma-separated list of optional-skill names to auto-install on first run. |
 | `HERMES_DEBUG_INTERRUPT` | Set to `1`/`true` to log detailed interrupt/cancel tracing to `agent.log`; `0`/`false`/`off` (or unset) keep it off. |
-| `HERMES_DUMP_REQUESTS` | Dump API request payloads to log files (`true`/`false`) |
+| `HERMES_DUMP_REQUESTS` | Request dumps under `sessions/request_dump_*.json` (the whole request, with credentials masked and long base64 data such as attached media left out). Unset: only a request that failed for good is dumped (a 4xx that cannot be retried, or all retries used up). `true`: every request is also dumped before it is sent. `false`: no request dump is written at all. |
 | `HERMES_DUMP_REQUEST_STDOUT` | Dump API request payloads to stdout instead of log files. |
 | `HERMES_OAUTH_TRACE` | Set to `1` to log OAuth token exchange and refresh attempts. Includes redacted timing info. |
 | `HERMES_AGENT_HELP_GUIDANCE` | Append additional guidance text to the system prompt for custom deployments. |
@@ -61945,7 +61979,7 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 | [`claude-code`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-claude-code) | Delegate coding to Claude Code CLI (features, PRs). | `autonomous-ai-agents/claude-code` |
 | [`codex`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-codex) | Delegate coding to OpenAI Codex CLI (features, PRs). | `autonomous-ai-agents/codex` |
 | [`computer-use`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use) | Drive desktop apps using screenshots and UI controls. | `autonomous-ai-agents/computer-use` |
-| [`hermes-agent`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent) | Use, configure, theme, extend, and orchestrate Hermes Agent. | `autonomous-ai-agents/hermes-agent` |
+| [`hermes-agent`](https://hermesagent.com/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-hermes-agent) | Change how you or this app behave; set up and extend Hermes. | `autonomous-ai-agents/hermes-agent` |
 
 ## creative
 
@@ -67289,7 +67323,7 @@ Rules the host enforces so the surface stays safe:
 - First registration wins on a name collision; namespace adventurous names
   with your slug (`myplugin-board`, not `board`).
 
-Core ships one directive as the reference consumer: `::preview{file="…"}`
+Core ships `::preview` as the reference consumer: `::preview{file="…"}`
 renders the workspace HTML file **live inside the message** — a sandboxed
 `srcdoc` iframe with an opaque origin (scripts run and the widget is fully
 interactive; no reach into the app, its storage, or the bridge). The frame
@@ -67303,6 +67337,18 @@ directory fall back to the classic preview card, which
 opens the file only when the user clicks it. Tell the agent about your directive in a skill (that's
 how it learns to emit it).
 
+Core also ships `::setting{key="display.show_reasoning"}`: the Settings row for
+one `config.yaml` key, live in the reply. The directive carries only the key. The
+label, description, control and current value come from the app, read from the
+machine and profile that own that chat, and nothing changes until the user clicks.
+Only everyday switches, numbers and choices from a fixed list the app ships become a
+control. Approvals, security, credentials, URLs, paths, anything that gets run, any
+field that takes typed text, and any provider, engine, model or voice show as a link to
+their Settings page, a key Settings does not have shows as plain text, and an administrator-pinned
+key shows locked. Text your plugin draws with `MessageTextContent` belongs to no chat, so
+the row is a link there unless you pass `owner={{ connectionId, profile }}`, the agent
+that wrote the text.
+
 Previewed widgets can also **talk back**. Inside the frame,
 `window.hermes.send('get-price eth')` (or a declarative
 `<button data-hermes-send="get-price eth">` — no script needed) hands that
@@ -67315,8 +67361,12 @@ throttled to one per second per frame. Nothing is truncated or dropped
 silently: `send()` returns a Promise that resolves `{ ok: true }` once the
 prompt reaches the chat's composer, or `{ ok: false, error }` where `error` is
 `too_long` (with `maxLength`), `throttled` (with `retryAfterMs`), `invalid`,
-or `undelivered` (no visible composer took it). Check it before showing a
-widget as saved.
+`no_user_activity`, or `undelivered` (no visible composer took it). Check it
+before showing a widget as saved. A prompt is taken only within a few seconds
+of a click or key press by the person using the app, and resolves
+`no_user_activity` otherwise. Send from the handler of the click itself: a
+prompt sent on load, from a timer or from a scripted click is refused unless
+the person happens to have just used the app.
 
 ### Tool media renderers — draw the files your own tools produce
 
@@ -78585,6 +78635,12 @@ re-discovery. Every one of those paths runs a **real forced rescan** (`discover_
 - **Deferred** — `tools` and `prompt` sections apply from the **next session** (the running session's
   prompt/tool schema is cache-stable, same rule as `/skills install`); `mcp_servers` (the plugin's
   `mcp.json` servers, by their mcp.json names) connect on `mcp.reload` or the next session.
+- **Hooks and middleware stay in force during the rescan.** Until it finishes, calls on other threads run the
+  callbacks that were registered when it started, so a `pre_tool_call` guard is never missing. A callback can
+  therefore still run after its plugin's `on_unload`. What Hermes gives it stays usable until the rescan
+  finishes (an SDK plugin's `ctx.services` and session, a callback in the plugin host); what the plugin's own
+  `on_unload` closed does not, and a `pre_tool_call` callback that raises then blocks the tool call, as it
+  always does.
 - There is no un-wire: disabling a plugin mid-run keeps its already-wired handlers until the gateway
   restarts, and the surfaces say so.
 
@@ -79876,7 +79932,7 @@ Public imports from `hermes_sdk` and its submodules.
 [`SessionService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-service), [`SessionUsage`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#session-usage),
 [`SettingsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#settings-service), [`SetupContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#setup-context),
 [`SkillInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#skill-info), [`StateService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#state-service),
-[`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service),
+[`TaskChoice`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#task-choice), [`ToolsService`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#tools-service),
 [`CURATED_MEMORY_DELIMITER`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#curated-memory-delimiter),
 [`BlueprintSlot`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#blueprint-slot), [`ClientInfo`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-info),
 [`ClientPresence`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#client-presence),
@@ -89139,7 +89195,7 @@ resolve_output_format(value: Optional[str]) -> str
 
 ## save_b64_image
 
-Decode base64 image data into `$HERMES_HOME/cache/generated/images/`; return the path.
+Decode base64 image data into `$HERMES_HOME/cache/generated/images/`; return the path. Raises `ValueError` when the data is empty or decodes to more than 100 MB.
 
 `from hermes_sdk.providers import save_b64_image`
 
@@ -89234,7 +89290,7 @@ Each family keeps its selection and each backend's own settings in config.yaml:
 - `web`: `web.backend` and `web.<name>`
 - `browser`: `browser.cloud_provider` and `browser.<name>`
 
-`list` and `section` answer for `delegation` only; an unsupported family raises `ValueError`.
+`list`, `section` and `task_choices` answer for `delegation` only; an unsupported family raises `ValueError`.
 Every write goes to the active profile's config.yaml in one locked transaction and raises
 `PermissionError` on a package-manager-managed install. Outside `delegation`, changing a value
 the administrator pins raises it too. A key Remote Config locks refuses the whole write.
@@ -89296,6 +89352,24 @@ Backends.section(family: str) -> Mapping[str, Json]
 ```
 
 See [`Json`](https://hermesagent.com/docs/developer-guide/plugins/sdk/hook-types#json).
+
+### Backends.task_choices
+
+The per-task choices a new session's `delegate_task` offers the model, for a plugin's own form.
+
+Read from the serving profile's current configuration, whichever plugin provides the backend, and
+never its settings. A running chat keeps the choices its tools were built with. Empty when the
+selected backend offers none (`default` never does), cannot run here or fails to answer.
+
+This loads no plugin. A dashboard process may not have loaded the profile's plugins yet: then
+the answer is empty, and `list` lacks the name `selected` returns. Hermes releases without
+this call lack the method: check `hasattr(services.backends, "task_choices")`.
+
+```python
+Backends.task_choices(family: str = 'delegation') -> tuple[TaskChoice, ...]
+```
+
+See [`TaskChoice`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#task-choice).
 
 ### Backends.config
 
@@ -90990,6 +91064,19 @@ Remove the key.
 
 ```python
 StateService.delete(key: str) -> None
+```
+
+## TaskChoice
+
+One `delegate_task` per-task field with a fixed set of values, as the model is offered it.
+
+`parameter` is the field to set, such as `option`. `values` are what it accepts, in the
+backend's order. `description` is the text the model reads for that field.
+
+`from hermes_sdk import TaskChoice` or `from hermes_sdk.services import TaskChoice`
+
+```python
+TaskChoice(parameter: str, values: tuple[str, ...], description: str = '')
 ```
 
 ## ToolsService
@@ -97362,7 +97449,8 @@ at the next stable claim. Scheduled runs pass `--no-require-green` so a red suit
 reports without blocking canary publication once the candidate builds and smokes
 pass, and `stable-release.yml`'s `track-canary-red` job keeps one
 `install-e2e-red` issue open while the latest canary run is red (`install-e2e-red.yml`
-remains available for manual dry-run preview/replay).
+remains available for manual dry-run preview/replay). The `notify-canary-discord`
+job posts one ✅ or ❌ line per finished canary to the project's Discord.
 
 ## Canary and one-off desktop identities
 
@@ -107342,7 +107430,7 @@ sidecar remains separately owned. See the
 The first PM generation that replaces a pre-PM `venv/` or `.venv` also carries
 the extras that venv held (Matrix, FAL, ...), so features that worked keep
 working. Those extras are carried, not requested: if one no longer builds (a
-native package such as Matrix's `python-olm` whose compiler or CMake is
+native package whose compiler or CMake is
 missing), the update installs everything else, prints which extra it left out,
 and records that beside the install's dependency state, so a later scan of the
 old venv does not carry it again. `hermes pm install --extra NAME` adds it back
@@ -107940,7 +108028,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 
 ## Sections
 
-1023 settings in 102 sections, plus [78 without a default](#settings-without-a-default).
+1025 settings in 102 sections, plus [78 without a default](#settings-without-a-default).
 
 [agent](#agent) · [approvals](#approvals) · [attachments](#attachments) · [auth](#auth) · [auxiliary](#auxiliary) · [bedrock](#bedrock) · [bot_desktop](#bot_desktop) · [bot_mode](#bot_mode) · [browser](#browser) · [checkpoints](#checkpoints) · [code_execution](#code_execution) · [command_allowlist](#command_allowlist) · [compression](#compression) · [computer_use](#computer_use) · [context](#context) · [context_file_max_chars](#context_file_max_chars) · [context_file_read_timeout](#context_file_read_timeout) · [credential_pool_strategies](#credential_pool_strategies) · [cron](#cron) · [curator](#curator) · [dashboard](#dashboard) · [database](#database) · [delegation](#delegation) · [desktop](#desktop) · [discord](#discord) · [display](#display) · [doctor](#doctor) · [fallback](#fallback) · [fallback_providers](#fallback_providers) · [file_read_max_chars](#file_read_max_chars) · [gateway](#gateway) · [goals](#goals) · [hooks](#hooks) · [hooks_auto_accept](#hooks_auto_accept) · [hosted_rooms](#hosted_rooms) · [human_delay](#human_delay) · [kanban](#kanban) · [local_runtime](#local_runtime) · [logging](#logging) · [loops](#loops) · [lsp](#lsp) · [matrix](#matrix) · [mattermost](#mattermost) · [max_concurrent_sessions](#max_concurrent_sessions) · [max_live_sessions](#max_live_sessions) · [mcp](#mcp) · [mcp_discovery_timeout](#mcp_discovery_timeout) · [mcp_single_query_discovery_timeout](#mcp_single_query_discovery_timeout) · [memory](#memory) · [moa](#moa) · [model](#model) · [model_catalog](#model_catalog) · [model_overrides](#model_overrides) · [models_dev](#models_dev) · [monitoring](#monitoring) · [network](#network) · [nous](#nous) · [onboarding](#onboarding) · [openrouter](#openrouter) · [paste_collapse_char_threshold](#paste_collapse_char_threshold) · [paste_collapse_threshold](#paste_collapse_threshold) · [paste_collapse_threshold_fallback](#paste_collapse_threshold_fallback) · [personalities](#personalities) · [platform_hints](#platform_hints) · [plugins](#plugins) · [prefill_messages_file](#prefill_messages_file) · [privacy](#privacy) · [prompt_caching](#prompt_caching) · [providers](#providers) · [proxy](#proxy) · [quick_commands](#quick_commands) · [runtime](#runtime) · [secrets](#secrets) · [security](#security) · [session](#session) · [session_search](#session_search) · [sessions](#sessions) · [skills](#skills) · [slack](#slack) · [streaming](#streaming) · [stt](#stt) · [telegram](#telegram) · [telemetry](#telemetry) · [terminal](#terminal) · [timezone](#timezone) · [tool_loop_guardrails](#tool_loop_guardrails) · [tool_output](#tool_output) · [tools](#tools) · [toolsets](#toolsets) · [tts](#tts) · [updates](#updates) · [vault](#vault) · [vertex](#vertex) · [vision](#vision) · [voice](#voice) · [wake_word](#wake_word) · [web](#web) · [webapp](#webapp) · [whatsapp](#whatsapp) · [worktree_min_free_gb](#worktree_min_free_gb) · [worktrees](#worktrees) · [x_search](#x_search)
 
@@ -108013,6 +108101,8 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 |---|---|---|---|---|
 | `approvals.approvers` | `["*"]` |  |  | [Messaging Gateway](https://hermesagent.com/docs/user-guide/messaging) |
 | `approvals.approvers_only` | `false` |  |  | [Security](https://hermesagent.com/docs/user-guide/security) |
+| `approvals.ask_in_local_turns.browser_exec` | `false` |  |  | [Security](https://hermesagent.com/docs/user-guide/security) |
+| `approvals.ask_in_local_turns.execute_code` | `false` |  |  | [Code Execution](https://hermesagent.com/docs/user-guide/features/code-execution) |
 | `approvals.cron_mode` | `"deny"` |  |  | [Computer Use](https://hermesagent.com/docs/user-guide/features/computer-use) |
 | `approvals.denial_breaker_threshold` | `3` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `approvals.deny` | empty |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
@@ -110576,6 +110666,8 @@ Changing any of these values invalidates only that agent's disk-discovery cache 
 
 With **Group by → Projects**, each project row previews its three most recent sessions. A project with more ends in a **Show all N sessions** row that expands the rest in place; the sidebar menu's **Show all sessions** toggle removes the preview cap for every project at once.
 
+In Advanced mode, a new chat's composer carries a **project tab** on its top-left edge. It shows the project and folder the chat will start in. Open it to search your projects, create one (name and folder), open a folder (which joins the project that already holds it, or makes a new one named after it), or choose **No project**. The list, and the folders you browse, are those of the machine and agent the chat is for. Choosing keeps the message you were writing. The tab leaves with the first message: it never moves a chat that has started. It sets where the agent starts working, not what it may reach. Use approvals or a sandboxed terminal backend for that.
+
 To reorder projects, drag a project row onto another, or use **Move up** / **Move down** in the project's menu. The order is saved per agent.
 
 #### Choosing a model
@@ -110584,7 +110676,7 @@ The model picker lives in the **composer**, just left of the microphone. Click i
 
 The **microphone** is dictation; hover it and the other voice toggles fan out above it — **Read replies aloud** and the **wake word** ear. A toggle that is on shows as a solid disc. Starting a full voice conversation stays on the primary button to the right. In the HUD and in narrow tiles the same controls fold into one menu behind the mic instead. When dictation talks to the speech-to-text provider directly (client-direct voice), the request honours the same `stt.openai.timeout` budget (default 60 s) as the gateway's own transcription client, so a slow endpoint fails with "Transcription timed out" instead of leaving the mic stuck on transcribing.
 
-- **The composer picker is sticky UI state and never touches your default.** It's remembered locally (per device) and **follows** across new chats and restarts instead of snapping back to the default — pick a model once and the next `Cmd/Ctrl+N` opens on it. With a live chat, switching models scopes the change to that **current chat**; either way the selection rides along when the session is created/switched and is **never** written to the agent default — with one exception: on a fresh agent that has no `model.default`/`model.provider` configured yet, the first pick is persisted so the app has a real default instead of falling through to a stray API-key env var on restart. Persistence follows the same rule as `/model` (`model.persist_switch_by_default`); use **Settings → Model** to change the default deliberately. (Switching [agents](#sessions--profiles) reseeds to that agent's own default.)
+- **The composer picker is sticky UI state and never touches your default.** It's remembered locally (per device) and **follows** across new chats and restarts instead of snapping back to the default — pick a model once and the next `Cmd/Ctrl+N` opens on it. With a live chat, switching models scopes the change to that **current chat**; either way the selection rides along when the session is created/switched and is **never** written to the agent default — with one exception: on a fresh agent that has no `model.default`/`model.provider` configured yet, the first pick is persisted so the app has a real default instead of falling through to a stray API-key env var on restart. Persistence follows the same rule as `/model` (`model.persist_switch_by_default`); use **Settings → Model** to change the default deliberately. The reasoning effort and speed you pick are remembered the same way, per agent; without a pick, new chats follow that agent's settings, `agent.reasoning_overrides` included. **Use Settings default** in the model list of a new chat clears all three. Opening a chat that runs at other values changes neither. (Switching [agents](#sessions--profiles) reseeds to that agent's own default.)
 - **Set the default in Settings → Model → Main model.** Choose a provider and model in their labeled rows, then click **Apply** below the model selector. Controls align to the right on wide windows and stack below their labels on narrow windows. The **Defaults** section has separate reasoning and speed controls where the model supports them. That "main" model is your **per-agent global default**, which new chats, crons, subagents, and auxiliary tasks start from. Each [agent](#sessions--profiles) keeps its own default.
 - **Per-model effort/fast presets.** Each model remembers its own reasoning effort and fast-mode choice in the desktop app, re-applied to the session whenever you pick that model. These presets are a desktop convenience and don't change crons or subagents.
 - **Favorite models.** Click the star on the left of a model row (or shift-click the row, the same gesture that pins a chat in the sidebar; Shift+Enter from the search box) to lift it into a **Favorites** section at the top of the picker. Starring never selects the model or closes the menu, so the same gesture undoes it. The section only appears once something is starred. Favorites show in the composer, in session tiles, and anywhere else a model is picked, because they are one stored preference. They persist per device, keep the order you starred them, and ignore the **Edit models** shortlist (a star IS an explicit "always show me this one"); a favorite for a provider that is not connected is kept and reappears when it reconnects. Searching is unaffected — a query lists every match in its provider's place.
@@ -111355,7 +111447,7 @@ clearing the entry — the latch resets and the next boot dials fresh.
 
 The build downloads the Electron runtime (~114&nbsp;MB) from `github.com/electron/electron/releases`. If the installer hangs on the **Build desktop app** step with the live output repeating `retrying attempt=…`, GitHub is being blocked or throttled on your network (firewall, proxy, or region).
 
-The build does not fall back to a mirror on its own and does not retry a failed download: a build that fails for any reason leaves the previous app untouched (stage-and-swap, see [Updating](https://hermesagent.com/docs/getting-started/updating#what-happens-during-an-update)), the update itself fails, and `hermes desktop --build-only --force-build` (or the next `hermes update`) runs the build again. If the failure was a corrupt cached Electron zip, delete it from `@electron/get`'s cache (`~/.cache/electron/` on Linux, `~/Library/Caches/electron/` on macOS, `%LOCALAPPDATA%\electron\Cache` on Windows) before rebuilding. `@electron/get` SHASUM-checks every download, but the checksums come from the same host, so a mirror you point it at is trusted for both.
+The build does not fall back to a mirror on its own and does not retry a failed download: a build that fails for any reason leaves the previous app untouched (stage-and-swap, see [Updating](https://hermesagent.com/docs/getting-started/updating#what-happens-during-an-update)), the update itself fails, and `hermes desktop --build-only --force-build` (or the next `hermes update`) runs the build again. If the failure was a corrupt cached Electron zip, delete it from `@electron/get`'s cache (`~/.cache/electron/` on Linux, `~/Library/Caches/electron/` on macOS, `%LOCALAPPDATA%\electron\Cache` on Windows) before rebuilding. The Electron zip is checked against the SHA-256 list inside the lock-pinned `electron` npm package, so a mirror has to serve the original release files. If yours serves its own Electron build on purpose, set `electron_use_remote_checksums=1` (lower case) as well: the checksums then come from the mirror, which is trusted for both.
 
 To **use a mirror** (e.g. a corporate one, or `npmmirror.com`, the de-facto Electron community mirror), set `ELECTRON_MIRROR` before installing or rebuild manually — the build honors it and never overrides one you've set:
 
@@ -113700,8 +113792,9 @@ and the agent delivers the real image as a native attachment, not just a
 description. On the CLI there is no attachment channel, so the agent gives
 you the saved file's path instead.
 
-Only the 20 most recent capture files are kept, and screenshots are never
-sent automatically — only when you ask for one.
+Only the 20 most recent capture files are kept, and a new capture removes
+those older than 24 hours. Screenshots are never sent automatically — only
+when you ask for one.
 
 ### Whole screen vs. desktop surface
 
@@ -115531,7 +115624,7 @@ Routes are mounted under `/api/plugins/<name>/`, so the above becomes:
 - `GET  /api/plugins/my-plugin/data`
 - `POST /api/plugins/my-plugin/action`
 
-Plugin API routes sit behind the dashboard's normal auth gate. Unauthenticated HTTP requests get a `401` before the plugin route runs. When sign-in is required, the dashboard also rejects WebSocket upgrades without a credential before the plugin handler runs. Uvicorn returns HTTP `403` for a refused handshake. Requests to a disabled plugin's routes are rejected at request time. Still, **don't expose the dashboard on a public interface with `--host 0.0.0.0` if you run untrusted plugins** — an authenticated session can reach their routes too.
+Plugin API routes sit behind the dashboard's normal auth gate. Unauthenticated HTTP requests get a `401` before the plugin route runs. The dashboard also rejects WebSocket upgrades without a credential before the plugin handler runs, on a loopback address as well as behind the sign-in gate. A plugin page gets a URL that carries the credential from `SDK.buildWsUrl(path)`; a script of your own sends the session token as `?token=` on a loopback address, or a one-use `?ticket=` from `POST /api/auth/ws-ticket` behind the sign-in gate. Uvicorn returns HTTP `403` for a refused handshake. Requests to a disabled plugin's routes are rejected at request time. Still, **don't expose the dashboard on a public interface with `--host 0.0.0.0` if you run untrusted plugins** — an authenticated session can reach their routes too.
 
 #### Don't block the event loop
 
@@ -116219,7 +116312,7 @@ Examples:
 | `/loop [interval] <prompt> [--times N] [--forever] [--later] [--until <cond>]` | Start (or replace) the loop for this session. The first wakeup fires immediately (with `--later`, after one interval); later ones follow the cadence. |
 | `/loop` or `/loop status` | Show cadence, ticks fired, and time to the next wakeup. |
 | `/loop pause` | Stop firing without losing the loop. |
-| `/loop resume` | Pick it back up. |
+| `/loop resume` | Pick it back up. In a chat with an [admin list](https://hermesagent.com/docs/user-guide/messaging), a loop over a slash command is resumed only by the member who set it or by an admin. |
 | `/loop stop` (or `/loop off`) | End the loop. |
 
 Works on the CLI, the TUI (`hermes --tui`), the web dashboard chat, the desktop app, and every gateway platform (Telegram, Discord, Slack, WhatsApp, …). On messaging platforms the gateway fires wakeups even between your messages — the loop belongs to the chat's session, and its results arrive as ordinary replies — also when that session is open in the TUI / Desktop app, which leaves the routed wakeup to the gateway.
@@ -119534,7 +119627,7 @@ For remote sign-in on new setups, use [Webapp Authentication](https://hermesagen
 hermes dashboard
 ```
 
-This starts a local web server and opens `http://127.0.0.1:9119` in your browser. The dashboard runs entirely on your machine — no data leaves localhost.
+This starts a local web server and opens `http://127.0.0.1:9119` in your browser. The dashboard itself is served from your machine; chats, the agent and its tools still contact the model providers and services you configured.
 
 On a loopback address the dashboard's pages never carry its session token, so another account on the machine (or a sandbox that can reach this port) cannot read it from `http://127.0.0.1:9119`. `hermes dashboard` instead prints a one-use link (valid for 60 seconds) and opens it in your browser; on macOS, the BSDs and WSL it opens the link through a page only you can read, or you open the printed link yourself. The link is printed only to a terminal: when the output goes to a log or a pipe (a service manager), the dashboard prints only a reminder to run `hermes dashboard` in a terminal. The link signs that browser tab in, and reloading the tab keeps working. A tab opened by typing the address, or a tab left open across a dashboard restart, asks you to run `hermes dashboard` again: with a dashboard already running, that command prints a new link for it (valid for 30 seconds). Scripts that read the token from the page must provision it instead with `HERMES_DASHBOARD_SESSION_TOKEN`, and `hermes serve` no longer serves a token page at `/`.
 
@@ -119970,7 +120063,7 @@ Creating a shell hook (note the consent checkbox and the run-arbitrary-commands 
 
 **Warning — Security**
 
-The web dashboard reads and writes your `.env` file, which contains API keys and secrets. It binds to `127.0.0.1` by default — only accessible from your local machine, with no login required. Binding to any non-loopback address (including `0.0.0.0`) engages the [sign-in gate](https://hermesagent.com/docs/user-guide/features/webapp-auth): the server refuses to start until an auth provider (Nous Portal OAuth, username/password, or OIDC) is configured.
+The web dashboard reads and writes your `.env` file, which contains API keys and secrets, and a signed-in browser can run commands as the OS user Hermes runs as. That holds even when `terminal.backend` sends the agent's own commands to a container or another host, because the dashboard can change that setting and create shell hooks, which run on the Hermes host. It binds to `127.0.0.1` by default — only accessible from your local machine, with no login required. Binding to any non-loopback address (including `0.0.0.0`) engages the [sign-in gate](https://hermesagent.com/docs/user-guide/features/webapp-auth): the server refuses to start until an auth provider (Nous Portal OAuth, username/password, or OIDC) is configured. Signing in does not limit what a person can do afterwards, so never run a dashboard that other machines can reach as `root`.
 
 ## Reporting dashboard background services
 
@@ -120591,6 +120684,13 @@ gateway it starts (that gateway outlives the dev session). Only a connection tha
 renderer's Origin to a backend Desktop did not start (for example a remote backend you start
 yourself and reach directly) needs that backend started with `HERMES_DESKTOP_DEV_SERVER` set to the
 build's renderer URL.
+
+## Showing the dashboard in a frame
+
+The dashboard's pages and its sign-in page load in an `<iframe>` only on their own origin (the same
+scheme, host and port). A proxy that serves the dashboard under a path of its own site, such as Home
+Assistant ingress, keeps working. A portal on another host or port cannot embed the dashboard: link
+to it instead, or serve both from one origin. The Webapp's page allows no frame at all.
 
 ## Development
 
@@ -121259,7 +121359,7 @@ Browsers disable secure-context APIs on plain `http://` origins other than `loca
 
 ## One owner per Hermes
 
-Hermes is a personal agent with one owner. Sign-in only decides whether a browser or remote app may open the Webapp; it never creates a second identity. **Everyone who signs in acts as you**: they see and resume the same chats, share the same memory, drive the same agent with the same tools, and get the same terminal on this machine. There are no per-user chat lists, memories, or permissions inside one profile, and none are planned.
+Hermes is a personal agent with one owner. Sign-in only decides whether a browser or remote app may open the Webapp; it never creates a second identity. **Everyone who signs in acts as you**: they see and resume the same chats, share the same memory, drive the same agent with the same tools, and get the same terminal on this machine, running as the OS user the gateway runs as (so never run a gateway that other machines can reach as `root`). There are no per-user chat lists, memories, or permissions inside one profile, and none are planned.
 
 To give several people Hermes, give each person their own:
 
@@ -122509,6 +122609,12 @@ loudly and ignored — it never blocks startup, but the admin should check
 - **The managed `.env` is world-readable** (`0644`), so any local user can read
   secrets pushed through it. Use it for shared, non-sensitive values (an org API
   base URL, feature defaults) rather than high-sensitivity secrets.
+- **A remote config backend does not read the managed `config.yaml`.** A user's
+  own `~/.hermes/.env` can select it (`HERMES_CONFIG_BACKEND=remote`, see
+  [Remote config](https://hermesagent.com/docs/user-guide/remote-config)). To keep a file deployment on the managed
+  `config.yaml`, pin `HERMES_CONFIG_BACKEND=file` in the managed `.env`, which
+  wins over the user's, also when `/reload`, `hermes send` or a running gateway
+  reads the user's file again.
 - **The agent's own tools are not hard-blocked from a managed *env* value.** A
   managed environment variable is applied at startup, but nothing stops the
   agent from setting a different value inside its own subprocess shell. v1 is a
@@ -122655,6 +122761,7 @@ Secure by default; every widening step is explicit:
 - **`@` references stay literal** — `@` context references in a peer's text are not expanded: the gateway attaches no file, folder, git or URL content for them.
 - **Outbound redaction** — credential-shaped strings (API keys, JWTs, tokens) are scrubbed from replies.
 - **Peer calls stay on the configured origin** — a peer's Agent Card may choose the RPC path and tenant on the scheme, host and port of its `a2a_agents` URL. A card that names another origin, including one served from another host after a redirect, is ignored with a warning, and the call goes to the configured URL; point `url:` at the origin the card advertises if that peer's RPC endpoint lives there.
+- **Activity counters need the token** — with a token configured, `GET /metrics` answers `401` unless the request sends `Authorization: Bearer <token>`, so a monitor that reads it must send the token. `GET /health` still answers without one, for up/down checks.
 - **Audit log** — every exchange appends to `~/.hermes/a2a_audit.jsonl`.
 - **Anti-loop** — per-context turn caps stop two agents ping-ponging forever.
 - **Peer Agent Card signatures** (A2A v1.0 §8.4) — off until you set `A2A_TRUSTED_SIGNERS` to a JWKS of the public keys you trust. A peer card whose signature does not verify against one of them is refused by `a2a_discover`, `a2a_call` and `a2a_orchestrate`. An attacker who controls the card can also just drop its signature, so set `A2A_REQUIRE_CARD_SIGNATURE=true` to refuse unsigned or unfetchable cards too; without it an unsigned card is still accepted.
@@ -129368,7 +129475,8 @@ loads, or the managed one), or the process environment. If a `secrets:` source
 start. The same holds for `HERMES_PORTAL_BASE_URL`, `NOUS_PORTAL_BASE_URL` and
 `HERMES_SHARED_AUTH_DIR` (they decide where the Cloud token is read and sent).
 A multi-agent process (gateway, dashboard) that serves an agent whose
-`secrets:` source supplies one of these names refuses to serve that agent.
+`secrets:` source supplies one of these names refuses to serve that agent. A
+top-level line with one of these names in the served config is ignored.
 
 A Hermes process started for another agent (a `hermes -p <name>` worker, a
 agent's cron job or chat child) keeps the `HERMES_CONFIG_*` deployment of the
@@ -130603,8 +130711,6 @@ unavailable; WSL is an alternative, not a requirement of the current design.
 
 ### Optional dependency limits
 
-- Matrix's native encrypted adapter is Linux-only; use a supported proxy route
-  or a Linux backend on Windows.
 - Native Windows ARM64 excludes the `google-chat` SDK extra and
   the openWakeWord engine. Sherpa supports native Windows ARM64 and is the
   automatic wake-word default on that target.
