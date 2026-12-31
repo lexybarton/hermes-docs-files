@@ -613,8 +613,8 @@ For Docker sandboxes, you can also enable the **egress credential-injection prox
 
 Run `hermes tools` and configure the Voice providers. Then enable `/voice on`
 in the CLI and press `Ctrl+B` to record. PM handles missing supported
-requirements; a dependency change can require a restart. Local Faster-Whisper
-is not available on every architecture. See [Voice Mode](https://hermesagent.com/docs/user-guide/features/voice-mode).
+requirements; a dependency change can require a restart. Speech is turned
+into text on your own machine by default, with no API key. See [Voice Mode](https://hermesagent.com/docs/user-guide/features/voice-mode).
 
 ### Skills
 
@@ -2655,7 +2655,8 @@ requirements can still fail that resolution. The table lists common groups;
 | `messaging` | Discord, Telegram, Slack |
 | `matrix` | Matrix/Element (mautrix with encryption; Linux only) |
 | `feishu` | Feishu/Lark |
-| `voice` | Local speech-to-text (faster-whisper) |
+| `voice` | Microphone recording and playback |
+| `whisper` | Whisper models for local speech-to-text (the default engine, TinyASR, is always included) |
 | `edge-tts` | Edge TTS provider |
 | `tts-premium` | ElevenLabs TTS |
 | `anthropic` | Native Anthropic SDK (not needed via OpenRouter) |
@@ -4841,6 +4842,8 @@ TERMINAL_SSH_USER=ubuntu
 
 **How it works:** Connects at init time with `BatchMode=yes` and `StrictHostKeyChecking=accept-new`, then captures the remote login shell's environment once into a snapshot file. Every command runs as a fresh `bash -c` that sources that snapshot, `cd`s to the tracked working directory, and runs your command.
 
+**Slow hosts and jump hosts:** `TERMINAL_SSH_HOST` can be an alias from your `~/.ssh/config`. Hermes gives a host 10 seconds to connect (5 in `hermes doctor` and the connection test in `hermes setup terminal`). If yours needs longer, for example behind a slow jump host, set `ConnectTimeout` for it in your SSH config.
+
 **Skill / config env passthrough:** Set `terminal.ssh_passthrough_env: false` in `config.yaml` to disable Hermes environment forwarding independently of file sync. By default (`true`), variables a skill declares in `required_environment_variables`, or that you list under `terminal.env_passthrough`, are forwarded with OpenSSH `SendEnv` — the names go on the `ssh` command line and the values travel in the client's environment, never in the remote command text. The remote `sshd` must accept them; add to `/etc/ssh/sshd_config` on the server and reload sshd:
 
 ```
@@ -6991,9 +6994,10 @@ stt:
   cloud_trim_keep_ms: 300      # how much of each pause survives the trim (keeps natural pacing)
   # prompt: "Hermes, Teknium, Nous Research, kanban"   # Static vocabulary hint (see below)
   local:
-    model: "base"              # tiny, base, small, medium, large-v3, turbo
-    language: ""               # blank inherits stt.language, then HERMES_LOCAL_STT_LANGUAGE
-    initial_prompt: ""         # optional whisper prompt to bias vocabulary/script (e.g. Simplified Chinese)
+    model: "tinyasr"           # tinyasr, or a Whisper size: tiny, base, small, medium, large-v3, turbo
+    language: ""               # blank: detected per clip (Whisper inherits stt.language)
+    initial_prompt: ""         # optional names and terms to expect
+    # Whisper only, as is everything below:
     vad: true                  # Silero VAD filter (default on) — silence never reaches whisper; false = raw behavior (music/ambient)
     vad_min_silence_ms: 500    # min silence (ms) that splits speech chunks when vad is on
     no_speech_prob_threshold: 0.6  # drop a segment only when no_speech_prob > this...
@@ -7020,6 +7024,8 @@ stt.<provider>.language -> stt.language -> HERMES_LOCAL_STT_LANGUAGE -> no langu
 
 A blank value means **continue to the next source**, not "force auto-detection". ElevenLabs also accepts `stt.elevenlabs.language_code` as a provider-specific alias. **The global default is `stt.language: "en"`**, so leaving only the provider language blank still resolves to English. To pin another language, set a provider or global language code such as `"zh"`, `"es"`, or `"uk"`.
 
+The default local engine, TinyASR, is the exception: it detects the language of every clip, so it treats the shipped `stt.language: "en"` as "not set". Any other value there, or any value in `stt.local.language` (`"en"` included), pins the language.
+
 Without a request-level plugin hook override:
 
 | Provider language | Global language | `HERMES_LOCAL_STT_LANGUAGE` | Resolved hint |
@@ -7029,13 +7035,14 @@ Without a request-level plugin hook override:
 | `""` | `""` | `en` | `en` |
 | `""` | `""` | unset | none |
 
-For automatic language detection with **local faster-whisper**, use:
+For automatic language detection with a **Whisper model** on your machine, use:
 
 ```yaml
 stt:
   provider: local
   language: ""
   local:
+    model: small
     language: ""
 ```
 
@@ -7043,7 +7050,7 @@ Also remove any `HERMES_LOCAL_STT_LANGUAGE` override from the process environmen
 
 When no hint is resolved, faster-whisper and the native cloud handlers omit the language argument; plugin providers receive `None`.
 
-Command backends have additional behavior. `local_command` uses `stt.local.language` as its provider setting. Named command providers first use `language` from their command configuration (`stt.providers.<name>`, or the legacy `stt.<name>` block), then fall back through the shared resolver. Both paths use `en` for the `{language}` placeholder if no language is resolved. Custom templates may omit that placeholder or use their own engine's detection option. If `local` falls back to a Whisper CLI because faster-whisper is unavailable, the same blank settings therefore do not currently guarantee auto-detection. See [command providers](https://hermesagent.com/docs/user-guide/features/tts#stt-custom-command-providers) for their configuration.
+Command backends have additional behavior. `local_command` uses `stt.local.language` as its provider setting. Named command providers first use `language` from their command configuration (`stt.providers.<name>`, or the legacy `stt.<name>` block), then fall back through the shared resolver. Both paths use `en` for the `{language}` placeholder if no language is resolved. Custom templates may omit that placeholder or use their own engine's detection option. If `local` falls back to a Whisper CLI because no local engine is available, the same blank settings therefore do not currently guarantee auto-detection. See [command providers](https://hermesagent.com/docs/user-guide/features/tts#stt-custom-command-providers) for their configuration.
 
 `stt.openai.timeout` and `stt.openai.max_retries` shape the OpenAI-SDK transcription client that the `openai`, `groq` and `deepinfra` providers share (there are no per-provider siblings yet, and the SDK reads no environment variables for these). The defaults are `60` / `1` rather than the previous fixed 30 s / no retries because a self-hosted OpenAI-compatible endpoint can take longer than 30 s to load its model on the first request, which used to lose that voice message outright. The trade-off: an unreachable backend now holds a voice message for up to two attempts × the timeout before Hermes gives up; set `timeout: 30` and `max_retries: 0` for the old shape.
 
@@ -7051,7 +7058,8 @@ Set `stt.echo_transcripts: false` when the gateway should transcribe voice notes
 
 Provider behavior:
 
-- `local` uses `faster-whisper` running on your machine. Install it separately with `python -c "import pm; pm.sync_venv(['stt-whisper'], explicit=True)"`. Silence-hallucination hardening is on by default: a Silero VAD filter keeps silence/noise from ever reaching Whisper, cross-window conditioning is disabled, and segments the model itself flags as probably-not-speech *and* low-confidence are dropped. Set `stt.local.vad: false` to transcribe non-speech audio (music, ambient) with the raw behavior. The model stays loaded in memory between voice messages for low-latency transcription; set `stt.local.unload_after_idle_seconds` (e.g. `300` for 5 minutes) to automatically release the model when idle. This frees GPU memory on CUDA hosts (the main win when a local LLM shares the GPU); on CPU the memory becomes reusable by the process, though the OS-visible footprint may not shrink until the process needs the space for something else. The next voice message reloads the model transparently.
+- `local` runs on your machine. The default model, `tinyasr` ([TinyASR](https://github.com/dkaraush/tinyasr) through [hermes-asr](https://github.com/NousResearch/hermes-asr)), covers 75 languages, detects which one is spoken, and works on every platform Hermes supports. Its engine comes with Hermes; the model for a language (about 35 MB) downloads the first time you speak it.
+- `local` with a Whisper size in `stt.local.model` (`tiny`, `base`, `small`, `medium`, `large-v3`, `turbo`) runs `faster-whisper` instead, installed on first use. Hermes also uses Whisper `base` when you set a language TinyASR does not cover, such as Catalan or Swahili. Whisper models are not available on Intel Macs; Windows ARM64 has `base` only. Silence-hallucination hardening is on by default: a Silero VAD filter keeps silence/noise from ever reaching Whisper, cross-window conditioning is disabled, and segments the model itself flags as probably-not-speech *and* low-confidence are dropped. Set `stt.local.vad: false` to transcribe non-speech audio (music, ambient) with the raw behavior. The model stays loaded in memory between voice messages for low-latency transcription; set `stt.local.unload_after_idle_seconds` (e.g. `300` for 5 minutes) to automatically release the model when idle. This frees GPU memory on CUDA hosts (the main win when a local LLM shares the GPU); on CPU the memory becomes reusable by the process, though the OS-visible footprint may not shrink until the process needs the space for something else. The next voice message reloads the model transparently.
 - `groq` uses Groq's Whisper-compatible endpoint and reads `GROQ_API_KEY`. Set `stt.groq.language` or `stt.language` to pin a hint; `HERMES_LOCAL_STT_LANGUAGE` is used only when both are empty.
 - `openai` uses the OpenAI speech API and reads `VOICE_TOOLS_OPENAI_KEY`.
 - `gemini` uses Gemini Transcribe 1 (`stt.gemini.model`, default `gemini-transcribe-1`) and reads `GEMINI_API_KEY` or `GOOGLE_API_KEY`. `stt.gemini.mode: smart` drops filler words and applies spoken self-corrections; the default `verbatim` keeps every word. `stt.gemini.language` wins over `stt.language`; blank auto-detects.
@@ -7060,7 +7068,7 @@ Cloud providers (groq, openai, mistral, xai, elevenlabs, deepinfra, gemini) get 
 
 Recordings over the provider's per-request upload limit (25 MB for OpenAI/Groq/DeepInfra, 500 MB for Mistral and xAI, 70 MB for Gemini (inline audio), about 5 GB for ElevenLabs, plus per-model length limits for OpenAI's `gpt-4o-transcribe` family and `whisper-1`) are re-encoded to compact AAC and, if still too large, split at pauses and transcribed piece by piece. See [Long recordings and upload limits](https://hermesagent.com/docs/user-guide/features/voice-mode#long-recordings-and-upload-limits).
 
-An explicitly selected `stt.provider` is honored strictly — if it's unavailable, transcription errors with guidance to run `hermes tools` rather than switching providers. When no provider has ever been selected, Hermes uses the Nous Subscription route if this profile is signed in to a Nous Portal plan that includes speech-to-text, and Local Whisper otherwise (installed on first use). A cloud API key alone (Groq, OpenAI, Mistral, xAI, ElevenLabs, DeepInfra, Gemini) never selects that paid provider: set `stt.provider` to use it.
+An explicitly selected `stt.provider` is honored strictly — if it's unavailable, transcription errors with guidance to run `hermes tools` rather than switching providers. When no provider has ever been selected, Hermes transcribes on your machine, whether or not you are signed in to Nous Portal. Only where no local engine can run does it use the Nous Subscription route, if your plan includes speech-to-text. A cloud API key alone (Groq, OpenAI, Mistral, xAI, ElevenLabs, DeepInfra, Gemini) never selects that paid provider: set `stt.provider` to use it.
 
 Groq and OpenAI model overrides are environment-driven:
 
@@ -7088,7 +7096,7 @@ stt:
 
 | Provider | Prompt parameter | Behavior |
 |----------|-----------------|----------|
-| `local` (faster-whisper) | `initial_prompt` | Forwarded unchanged to the local model |
+| `local` | context (Whisper: `initial_prompt`) | Given to the local model as names and terms to expect |
 | `openai` | `prompt` | Forwarded unchanged in the transcription request |
 | `groq` | `prompt` | Forwarded unchanged in the transcription request |
 | `mistral` | `prompt` | Forwarded unchanged in the transcription request |
@@ -7104,7 +7112,7 @@ stt:
 
 **Warning — Prompts are uploaded with your audio**
 
-The final prompt is sent to the configured STT provider alongside the audio file. Keep secrets and session-derived context out of `stt.prompt` and out of anything a `pre_transcription` hook returns, especially when the provider is a hosted API rather than local `faster-whisper`.
+The final prompt is sent to the configured STT provider alongside the audio file. Keep secrets and session-derived context out of `stt.prompt` and out of anything a `pre_transcription` hook returns, especially when the provider is a hosted API rather than `local`.
 
 ## Voice Mode (CLI)
 
@@ -9614,7 +9622,9 @@ freshest of live activity, latest message, or session start — so a long-lived
 conversation used recently is not deleted merely because it began before the
 retention window. The same holds for a conversation that compression split into
 several sessions: its older segments are kept while any later segment is, and
-are pruned together with it once the whole conversation qualifies.
+are pruned together with it once the whole conversation qualifies. The finished
+subagents of a chat that stays are kept too. `hermes sessions prune` still
+deletes them when they match its filters.
 
 **Stale open sessions from automation.** Some producers — cron jobs, kanban
 workers, subagents, one-shot CLI runs — can die without ever marking their
@@ -10481,6 +10491,11 @@ Restore puts the branch back when it is missing or still points at the
 archived `HEAD`; otherwise the tree comes back detached at that commit.
 Archives older than `worktrees.archive_retention_days` are deleted by the
 sweep.
+
+Run from inside one of the trees (`cd .worktrees/lane-x`), `hermes worktree`,
+`/worktree` and `hermes -w` work on the main checkout's `.worktrees/`, as if you
+had run them from the repository root. A new tree still starts from the branch of
+the tree you are standing in, and that tree is always kept.
 
 ```yaml
 worktrees:
@@ -11634,6 +11649,24 @@ The first boot with a new `PUID` re-owns the files UID 10000 left in the data di
 
 `docker exec hermes <cmd>` automatically drops to UID 10000 too — see [`docker exec` automatically drops to the `hermes` user](#docker-exec-automatically-drops-to-the-hermes-user) for details and the per-invocation opt-out.
 
+### Starting the container non-root (`--user`, Kubernetes `runAsNonRoot`)
+
+Root is the default start because it lets the boot hook remap the `hermes` user (`PUID`/`PGID`) and fix the owner of the data volume. The container also starts as **UID 10000**, the `hermes` user, and then runs the same boot steps (settings upgrade, dependency refresh, default plugins, skills sync) without root:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10000
+  runAsGroup: 10000
+  fsGroup: 10000
+```
+
+With Docker, run `chown -R 10000:10000 ./data` once (use a folder that holds only Hermes data), then `docker run --user 10000:10000 -v ./data:/opt/data …`.
+
+- The data volume must already be writable by UID 10000; nothing in the container can change its owner. Any other UID is refused at boot.
+- Bot Screen also needs a private runtime directory. The one in the image belongs to root on this start, so set `XDG_RUNTIME_DIR=/opt/data/run`; Hermes creates it.
+- Dropping all capabilities or setting `allowPrivilegeEscalation: false` stops the container before Hermes starts, unless `/run` is also a volume UID 10000 can write.
+
 ### Shared data directory keeps resetting to `0700`
 
 Outside a container Hermes locks `HERMES_HOME` (and its `cron/`, `sessions/`, `logs/`, `memories/` subdirectories) to owner-only `0700` on every start. Inside a container it leaves directory modes alone, so a bind mount shared with a sibling container running as a different UID (a web UI, a permissions fixer) keeps whatever mode and ACLs you set on the host. To force a specific directory mode anyway, set `HERMES_HOME_MODE` (octal, e.g. `HERMES_HOME_MODE=0755`); it is applied in containers too.
@@ -11787,7 +11820,7 @@ When YOLO is active, Hermes shows two persistent visual reminders so it's hard t
 
 **Danger**
 
-YOLO mode disables **all** dangerous command safety checks for the session — **except** the hardline blocklist (see below). Use only when you fully trust the commands being generated (e.g., well-tested automation scripts in disposable environments).
+YOLO mode disables **all** dangerous command safety checks for the session — **except** the hardline blocklist and the question before [erasing a disk](#erasing-a-disk) (see below). Use only when you fully trust the commands being generated (e.g., well-tested automation scripts in disposable environments).
 
 YOLO and `approvals.mode: off` also skip the [`trust: untrusted`](https://hermesagent.com/docs/reference/mcp-config-reference) MCP prompt: a write-capable tool on an untrusted server runs without asking, with each source's usual reach. `/yolo` covers only the chat it was typed in (another chat is still asked); `--yolo` and `HERMES_YOLO_MODE` cover the sessions of the Hermes process they were given to; `approvals.mode: off` covers every chat and cron job of that agent. They do **not** skip:
 
@@ -11836,7 +11869,7 @@ does not change the terminal guard's policy.
 
 ### Hardline Blocklist (Always-On Floor)
 
-Some commands are so catastrophic — irreversible filesystem wipes, fork bombs, direct block-device writes — that Hermes refuses to run them **regardless** of:
+Some commands are so catastrophic — irreversible filesystem wipes, fork bombs, shutting the machine down — that Hermes refuses to run them **regardless** of:
 
 - `--yolo` / `/yolo` toggled on
 - `approvals.mode: off`
@@ -11851,17 +11884,45 @@ The blocklist is the floor below `--yolo`. It trips **before** the approval laye
 | `rm -rf /` and obvious variants | Wipes the filesystem root |
 | `rm -rf --no-preserve-root /` | The explicit "yes I mean root" variant |
 | `:(){ :\|:& };:` (bash fork bomb) | Pegs the host until reboot |
-| `mkfs.*` on a mounted root device | Formats the live system |
-| `dd if=/dev/zero of=/dev/sd*` | Zeroes a physical disk |
 | `format C:`, `Format-Volume`, `Clear-Disk`, `rd /s /q C:\`, `Remove-Item -Recurse C:\` (a literal `-Include *.tmp` filter and a plain `Clear-Disk -WhatIf` preview stay approvable) | Windows analogues: format/wipe a volume or recursively delete a drive root |
 | `Restart-Computer` / `Stop-Computer` (a plain `-WhatIf` preview stays approvable) | Windows analogue of `shutdown`/`reboot` |
 | Piping untrusted URLs to `sh` at the rootfs top level | Remote-code-execution attack vector too broad to approve |
 
-If you hit the blocklist, the tool call returns an explanatory error to the agent and nothing runs. If a legitimate workflow needs one of these commands (you're the operator of a wipe-and-reinstall pipeline, for example), run it outside the agent.
+If you hit the blocklist, the tool call returns an explanatory error to the agent and nothing runs. If a legitimate workflow needs one of these commands, run it outside the agent. Erasing or formatting a disk (`mkfs`, `dd of=/dev/sda`, `wipefs -a`) is not on this list: a person can approve it, see [Erasing a disk](#erasing-a-disk).
 
 The floor also fails closed on a command whose shell quoting cannot be parsed (`grep 'unterminated`): the error says `malformed executable payload`. Quoting is judged on the command exactly as written, so shell-valid escapes inside a quoted pattern (`grep -o "[^\"]*" file`) are not malformed, and an escaped quote before a separator (`echo "a\"b"; reboot`) does not hide the command that follows it.
 
 Where the dangerous-command checks are active (not in the isolated container backends under **Container bypass** below, where only deny rules apply), a command that may expand a variable as a prompt string (any `${name@P}`, quoted, commented or not) or that contains the text `PS4` anywhere (it is expanded as a prompt string for each `set -x` trace line, and a name glued to an option such as `printf -vPS4` still sets it) is handled like a command too complex to scan fully; both are also looked for after `$'…'` escapes are decoded (`bash -c $'${a@\x50}'`). Only a person may approve such a command, once (smart approval does not decide it), and YOLO, `approvals.mode: off` and unattended approve modes refuse it. With Bash's `promptvars` option (on by default), prompt expansion runs command substitutions held in such a value, which the scan reads as plain data. Because quoting cannot be judged reliably here, a literal `@P}` or `PS4` in a quoted argument (a `grep` pattern, an `echo` text) gets the same prompt. The other `${name@…}` transforms (`@Q`, `@E`, `@A`, `@U` and so on) do not perform prompt expansion and are unaffected.
+
+### Erasing a disk
+
+Erasing, formatting or overwriting a disk is not on the blocklist, because wiping a spare disk is a normal job, but
+Hermes asks a person every single time:
+
+| Command | On |
+|---|---|
+| `wipefs -a`, `sgdisk --zap-all`/`--clear`, `blkdiscard`, `shred`, `mke2fs`, `mkswap`, `newfs_*`, `diskutil eraseDisk`/`zeroDisk`/`partitionDisk` | A whole disk, partition or LVM/RAID volume (`/dev/sda1`, `/dev/disk0`, `/dev/mapper/*`) |
+| `mkfs`, `mkfs.ext4` and the other `mkfs.*` | Anything, a disk image included |
+| `dd of=` and `>` (`cat x > /dev/sda`) | A disk or partition named `/dev/sd*`, `/dev/nvme*`, `/dev/hd*`, `/dev/vd*`, `/dev/xvd*` or `/dev/mmcblk*` |
+
+- **With a person there** (CLI, TUI, Desktop, a messaging app) the card shows the full command and the disk, also under
+  `--yolo`, `/yolo` and `approvals.mode: off`. The answer is **once** or **deny** and covers that one command. It cannot
+  be saved, a `command_allowlist` entry does not skip it, and smart approval does not decide it.
+- **With nobody there** (cron, `-q`, `hermes -z`, webhook and API sessions without a client that answers, turns Hermes
+  starts itself, a pre-confirmed internal command) it is refused, also with `cron_mode`, `single_query_mode` or
+  `unattended_mode` set to `approve`. The message says to run it from an interactive chat. The direct `!command` route
+  has no prompt, so it is refused there too: ask the agent to run it.
+
+Hermes recognizes these commands by their text. It does not look up what a path points to, so a relative path
+(`../dev/sda`), a symlink to a disk, or a device name held in a variable can get past the question. It guards against
+accidents and is not a security boundary: to protect a disk from the agent, run Hermes as a user or in a container that
+cannot write to it.
+
+Rehearsals (`wipefs -n`, `mke2fs -n`, `sgdisk --pretend`), disk images and loop devices (except with `mkfs`), and
+commands sent to another machine (`ssh host '...'`, `adb shell ...`, `fastboot ...`) are not affected, and neither is an
+isolated container backend. `dd` or `>` onto any other disk path (`/dev/rdisk4`, `/dev/disk/by-id/*`), as when flashing an SD card, is an
+ordinary prompt that YOLO skips and a saved approval covers. A line that also holds a command from the blocklist above
+(`mkfs.ext4 /dev/sdb1 && reboot`) is refused.
 
 ### User-Defined Deny Rules (`approvals.deny`)
 
@@ -11884,7 +11945,7 @@ Details:
 - In the additional executable candidates, whitespace **between** words is collapsed, but quoted argument content and argument paths are retained. An exact rule such as `git status` therefore also matches `env git\tstatus; echo done` (where `\t` represents a tab). Quoted mentions such as `echo 'sudo -n id'` are not promoted to commands. Existing whole-input globs such as `*sudo*` still intentionally match mentions anywhere.
 - **YAML quoting:** always quote patterns. A bare leading `*` is a YAML alias and fails to parse; `{`, `!`, and `: ` have their own YAML meanings. Single quotes are safest for shell-ish content.
 - User-defined deny rules apply to all terminal backends, including isolated containers, before any backend-specific approval shortcut.
-- A pre-confirmed internal command (`terminal(force=True)`) skips the approval layer (the prompt, smart approval, the allowlist, and the `cron_mode` / `single_query_mode` / `unattended_mode` deny) but not the floor: deny rules, the hardline blocklist and the `sudo -S` guard still apply, and a command too long or complex for the hardline scan to read to the end is refused, as it is under YOLO and `approvals.mode: off`. In an isolated container only the deny rules apply, as for any other command there.
+- A pre-confirmed internal command (`terminal(force=True)`) skips the approval layer (the prompt, smart approval, the allowlist, and the `cron_mode` / `single_query_mode` / `unattended_mode` deny) but not the floor: deny rules, the hardline blocklist and the `sudo -S` guard still apply, a command that [erases a disk](#erasing-a-disk) is refused, and a command too long or complex for the hardline scan to read to the end is refused, as it is under YOLO and `approvals.mode: off`. In an isolated container only the deny rules apply, as for any other command there.
 - A denied command returns a BLOCKED error to the agent telling it not to retry or rephrase. Nothing runs.
 - A `config.yaml` that cannot be read or parsed keeps its rules through the last-known-good copy. When there is none (typically a file that has never loaded on this machine) and the file might declare a `deny` or `tools` key, or cannot be read at all, **every** terminal command is blocked until the file is fixed (`hermes config check`): rules that could not be read are not treated as an empty list. A file that isn't UTF-8 text (for example UTF-16, which Windows PowerShell 5.1's `>` writes) counts as unreadable. A broken file that never mentions `deny` or `tools` keeps working as before.
 
@@ -11945,9 +12006,9 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 | `chmod 777/666` / `o+w` / `a+w` | World/other-writable permissions |
 | `chmod --recursive` with unsafe perms | Recursive world/other-writable (long flag) |
 | `chown -R root` / `chown --recursive root` | Recursive chown to root |
-| `mkfs` | Format filesystem |
+| `mkfs` | Format raw block device (asked every time, see [Erasing a disk](#erasing-a-disk)) |
 | `dd if=` | Disk copy |
-| `> /dev/sd` | Write to block device |
+| `tee`, `cp`, `mv` or `install` onto a disk, and `dd of=` or `>` onto a disk, partition or RAID volume such as `/dev/rdisk4`, `/dev/disk/by-id/*` or `/dev/mapper/*` (`/dev/sda` and the like: see [Erasing a disk](#erasing-a-disk)) | Write to block device |
 | `DROP TABLE/DATABASE` | SQL DROP |
 | `DELETE FROM` (without WHERE) | SQL DELETE without WHERE |
 | `TRUNCATE TABLE` | SQL TRUNCATE |
@@ -11962,8 +12023,10 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 | `bash <(curl ...)` / `sh <(wget ...)` | Execute remote script via process substitution |
 | `tee` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via tee |
 | `>` / `>>` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via redirection |
+| `git checkout --force`, `git switch --discard-changes` / `--force` | Discards uncommitted changes |
+| `git push --mirror` / `--prune` (not with `--dry-run`) | Deletes remote branches missing locally |
 | `xargs rm` | xargs with rm |
-| `find -exec rm` / `find -delete` | Find with destructive actions |
+| `find -exec rm` / `find -delete` | Find with destructive actions, in any `-exec` and behind a wrapper (`-exec sudo rm`) |
 | `cp`/`mv`/`install` to `/etc/` | Copy/move file into system config |
 | `sed -i` / `sed --in-place` on `/etc/` | In-place edit of system config |
 | `pkill`/`killall` hermes/gateway | Self-termination prevention |
@@ -11978,6 +12041,20 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 **Info**
 
 **Container bypass**: When running in `docker`, `modal`, `daytona`, or `vercel_sandbox` backends (or a container plugin backend such as `singularity` or `sprites`), dangerous command checks are **skipped** because the container itself is the security boundary. Destructive commands inside a container can't harm the host. On Docker Desktop and OrbStack a networked container can still reach services on the host's loopback address; set `terminal.docker_network: false` to cut it off.
+
+A cron job or `-q` run with nobody to answer refuses these commands. If a job needs a forced checkout (for example
+`git fetch origin main && git checkout -f FETCH_HEAD`), allow only that instead of setting `cron_mode: approve`:
+
+```yaml
+command_allowlist:
+  - "git checkout --force (discards uncommitted changes)"
+```
+
+The entry also applies when the checkout follows other harmless commands, as in `cd repo && git checkout -f main`.
+
+For a mirror or prune push the refusal names the entry to add. `git push --all/--mirror (includes the default branch)`
+allows `git push --mirror`, and `git push --mirror/--prune (deletes remote branches missing locally)` is needed for
+`--prune`. **Upgrading:** a mirror job you already allowed with the first entry keeps running unchanged.
 
 ### Remote repository writes with nobody present
 
@@ -12015,6 +12092,9 @@ issues is ordinary unattended work. `gh repo sync --force` and `gh release uploa
 either: the rules for these subcommands do not read options.
 To let an unattended job run a refused command, add its rule key (shown in the refusal, e.g.
 `git push to main/master (default branch)`) to `command_allowlist`, or set the context's mode to `approve`.
+
+All of this comes on top of the dangerous-command rules above, which still apply to every push, your own `-q` runs
+included: a force, mirror or prune push asks first, and is refused where nobody can answer.
 
 ### What a connected-app action will do
 
@@ -12717,7 +12797,20 @@ Only these variables are passed through from the host to MCP stdio subprocesses:
 PATH, HOME, USER, LANG, LC_ALL, TERM, SHELL, TMPDIR
 ```
 
-Plus any `XDG_*` variables. All other environment variables (API keys, tokens, secrets) are **stripped**.
+Plus any `XDG_*` variables and `NODE_EXTRA_CA_CERTS`, which adds your company's CA to the ones a Node server already trusts. All other environment variables (API keys, tokens, secrets) are **stripped**.
+
+Proxy settings are not passed, because a proxy address may contain a password and `NO_PROXY` lists internal hosts. `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` are not passed either, because they replace the CAs a server trusts instead of adding to them. If a server needs any of these, name them in that server's `env`:
+
+```yaml
+mcp_servers:
+  github:
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env:
+      HTTPS_PROXY: "${HTTPS_PROXY}"
+      NO_PROXY: "${NO_PROXY}"   # left out when it is not set
+      SSL_CERT_FILE: "${SSL_CERT_FILE}"
+```
 
 Variables supplied by an [external secret source](https://hermesagent.com/docs/user-guide/secrets) (Bitwarden, 1Password, a command helper) are also passed, except Hermes-managed credentials: model-provider keys, tool keys Hermes uses itself, and bot, gateway and relay tokens. That covers every name Hermes reads such a credential by: the numbered rotation keys (`DEEPSEEK_API_KEY_2`), any variable a [credential pool](https://hermesagent.com/docs/user-guide/features/credential-pools) entry points at (`source: env:MY_KEY`), any variable the agent's `config.yaml` names as a provider key (`key_env` / `api_key_env` on `model`, `custom_providers`, `providers`, `auxiliary` or fallback entries, or a credential field such as `api_key` written as `${VAR}` / `${env:VAR}`), any variable a remote MCP server's `headers` reference as `${VAR}` or `${env:VAR}`, and the agent-suffixed form the active agent uses (`TELEGRAM_BOT_TOKEN_<PROFILE>`). Those are stripped wherever they are stored. If a server needs one, declare it in that server's `env` (for example `OPENAI_API_KEY: "${OPENAI_API_KEY}"`).
 
@@ -13346,6 +13439,7 @@ With a container terminal backend (`docker`, `modal`, `daytona`, `vercel_sandbox
 - **Git availability** — if `git` is not found on `PATH`, checkpoints are transparently disabled.
 - **Directory scope** — Hermes skips overly broad directories: root `/`, your home `$HOME`, and every directory that contains your home (such as `/home` or `/Users`). It also never snapshots its own checkpoint store, even when the project is `~/.hermes` itself.
 - **Repository size** — directories with more than 50,000 files are skipped. Excluded directories (`node_modules/`, `.venv/`, `build/`, Hermes' own browser profiles and the rest of the exclude list) do not count, so a small project with a large `node_modules` is still checkpointed.
+- **Files your git settings ignore** — a rollback leaves files matched by `.git/info/exclude` or your global `core.excludesFile` as they are, with `--all` too. The snapshot still holds them: `/rollback <N> <file>` restores one by name.
 - **Per-file size cap** — files larger than `max_file_size_mb` (default 10 MB) are excluded from the snapshot. Prevents accidentally swallowing datasets, model weights, or generated media.
 - **Total store size cap** — when the store exceeds `max_total_size_mb` (default 500 MB), the oldest commit per project is dropped round-robin. Each drop is reclaimed before deciding whether another is necessary. Every project keeps at least one snapshot. A failed Git operation stops pruning and is reported; maintenance never discards more history to compensate for failed reclamation.
 - **Real pruning, off the hot path** — `max_snapshots` and the size cap are enforced by rewriting the per-project ref at checkpoint time (cheap); the store is then marked `.gc-pending` and the periodic prune runs `git gc --prune=now` once, so loose objects don't accumulate and a tool call never waits on a full repack.
@@ -14424,6 +14518,31 @@ future reuse. In practice that covers:
 - When it worked out a multi-step workflow worth repeating
 - When it hit errors or dead ends and found the working path
 - When the user corrected its approach
+
+### When the background review runs
+
+After some turns Hermes looks back over the chat in the background and updates your skills. It looks for signs that
+something was learned, by what happened rather than by what was said:
+
+- you had it redo a file it wrote in an earlier turn
+- a tool failed more than once and then worked
+- a tool failed after a skill was loaded
+
+How soon it looks depends on the length of the chat, because it rereads all of it. `skills.creation_nudge_interval` counts
+the agent's steps since the last skill review (default 10); `0` turns the review off.
+
+| | With a sign | Without a sign |
+|---|---|---|
+| Short chat (up to 80 messages) | after that turn | after half the interval once you have replied to its work, otherwise after the interval |
+| Long chat | once per interval | after four intervals |
+
+The review changes a skill only when the chat gives a reason: a correction from you, something it had to find
+out, or a skill that turned out wrong. Changing nothing is a normal outcome.
+
+In a short chat the same review also looks at [memory](https://hermesagent.com/docs/user-guide/features/memory). A plain fact you mention, such as a new price or who
+handles what, goes there; how a kind of task is done goes in a skill. That stops once you have sent
+`memory.nudge_interval` messages (default 10): from then on memory has its own, fuller review at that interval. Setting
+it to `0` keeps every automatic review out of memory; skills are still reviewed.
 
 ### What a skill entry looks like
 
@@ -18151,6 +18270,10 @@ never delays starting a session, and an offline check costs one warning.
 Code the scheduled check updates loads in new sessions; a running session keeps
 the code it already imported. The setting is per agent.
 
+**An open Desktop app needs no restart.** When a plugin is updated on the same computer, from a terminal or by
+auto-update, its page changes in every open window within about ten seconds. Other plugins and your chats are left
+alone. A window where you have typed something that is not sent yet keeps its page until the text is sent, cleared or closed.
+
 **Desktop connected to Hermes on another computer.** A plugin's page runs in the app, so Desktop keeps
 its own copy. When the plugin is updated on the other computer, from its terminal, by auto-update or from
 Desktop, the app fetches the same commit from the plugin's repository the next time it connects, within an
@@ -18712,8 +18835,11 @@ The CLI reports these states:
 | `invalid manifest` | Enabled, but `plugin.yaml` cannot be parsed. `list --enabled` keeps this row; `--plain` and `--json` send the reason to stderr. | Yes | No |
 | `disabled` | Explicitly off — won't load even if also in `enabled` | (irrelevant) | Yes |
 | `not enabled` | Discovered but never opted in | No | No |
+| `missing` | Enabled, but its folder under `~/.hermes/plugins/` was deleted, so nothing loads | Yes | No |
 
 The default for a newly-installed or bundled plugin is `not enabled`. `hermes plugins list` shows these states so you can tell what's been explicitly turned off vs. what's just waiting to be enabled.
+
+For a `missing` plugin, `hermes plugins list` and `hermes doctor` print the command that reinstalls it. To forget it instead, run `hermes plugins remove <name>`, which also drops its settings, its sign-ins and its `plugins.enabled` entry.
 
 In a running session, `/plugins` shows which plugins are currently loaded.
 
@@ -20071,7 +20197,10 @@ passes. Unknown attempts are audit records and are never automatically rerun.
 
 Inspect recent attempts with `hermes cron runs [job-id] --limit 20` (alias:
 `history`); each row shows the run's status and what happened to its message
-(`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded; active attempts are never pruned. The
+(`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded: the newest
+1,000 runs across all jobs, plus at least the newest 30 of every recurring job, so a
+frequent job cannot push out a weekly one. Deleted and one-time jobs get no extra
+share. Active attempts are never pruned. The
 ledger is included in quick backups.
 
 Scheduled attempts also record their exact scheduled instant, separately from
@@ -20607,6 +20736,8 @@ Otherwise, report the issue.
 A whole reply that is a damaged marker also stays silent: one dropped, extra, swapped or wrong letter (`[SLENT]`, `[SLIENT]`), a missing closing bracket, padding or invisible characters inside the brackets, code formatting (`` `[SILENT]` ``), or a reply cut off mid-marker (`[`, `[SIL`). A reply with any other words in it (`[SLENT] extra words`) or a different bracketed word (`[URGENT]`, `[SILVER]`) is delivered.
 
 Failed jobs always deliver regardless of the `[SILENT]` marker — only successful runs can be silenced. For quiet monitoring jobs, prompt the agent to reply with only `[SILENT]` when there is nothing to report.
+
+Hermes also tells the agent to report a check that failed or did not finish instead of staying silent, unless the job sets its own rule for failures. Smaller models can still miss this, so say it in the prompt when it matters (`Tell me if any check fails`). If you want fewer alerts, put your rule in the prompt, for example `Alert me only after 3 failures in a row` or `Ignore the staging site when it is unreachable`.
 
 ### Declaring a failed run
 
@@ -24524,7 +24655,7 @@ On the local terminal backend, `execute_code` does not start a fresh interpreter
 
 What ends a kernel:
 
-- **Timeout or interrupt.** A cell that hits the timeout (or is interrupted) kills the kernel process and its state is lost on purpose; the result says so and the next call starts a fresh kernel.
+- **Timeout or interrupt.** A cell that hits the timeout (or is interrupted) kills the kernel process and its state is lost on purpose; the result says so, includes what the cell had printed up to that point (the first million characters), and the next call starts a fresh kernel.
 - **`reset=true`.** The agent can pass `reset: true` to discard the kernel's state and start clean. This is also the way to pick up environment changes: a kernel's environment is frozen when it spawns, so a newly allowlisted passthrough variable is invisible until the kernel is reset.
 - **Idle timeout and eviction.** Kernels die with the session, after `code_execution.kernel_idle_timeout` idle seconds (default 1800), or when more than `code_execution.max_session_kernels` (default 4) top-level sessions' kernels are alive and the oldest is evicted (running subagents' kernels do not count against the cap). A kernel can also exit on its own. In each of these cases the session's next call that starts a replacement reports `state_lost: true` and a `note` naming the cause, so the agent knows why its earlier variables are gone instead of guessing from a `NameError`. A report that cannot be delivered (the replacement fails to start and the call falls back to a one-shot run) waits for the following call. `reset=true`, `/new` and session close are deliberate and report nothing.
 
@@ -24542,6 +24673,8 @@ code_execution:
 ```
 
 **Remote backends** (Docker, SSH, Modal) run a remote session kernel with the same contract. If the kernel cannot be spawned on the backend, Hermes falls back to running each call as a standalone script and says so in the result.
+
+**Large command output.** Inside a script, `terminal()` returns the command's output whole up to 5,000,000 characters, so `json.loads(terminal("gh api ...")["output"])` parses. If you changed [`tool_output.max_bytes`](https://hermesagent.com/docs/user-guide/configuration) from its default of 50,000, your limit applies inside scripts too. What a script prints is still limited as below.
 
 **Large output.** Stdout over 50 KB, including what subprocesses print, is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
 
@@ -25511,9 +25644,9 @@ def my_callback(session_id: str, user_message: str, assistant_response: str,
 | Key | Type | Meaning |
 |-----|------|---------|
 | `tool_iterations_since_skill_review` | `int` | Agent-loop iterations since the last skill review or `skill_manage` call (the value the trigger compared; it resets after the hook when `skill_review_due`). Leaving a chat and resuming it keeps the count |
-| `user_turns_since_memory_review` | `int` | User turns since the last memory review or `memory` call (already reset to `0` on a turn where `memory_review_due`) |
-| `skill_review_due` | `bool` | The skill trigger fired this turn (`skills.creation_nudge_interval` reached and `skill_manage` available) |
-| `memory_review_due` | `bool` | The memory trigger fired this turn (`memory.nudge_interval` reached, built-in memory available) |
+| `user_turns_since_memory_review` | `int` | User turns since the last memory review or `memory` call (already reset to `0` on a turn where the interval was reached) |
+| `skill_review_due` | `bool` | A skill review is due after this turn: it showed something worth learning, or enough iterations passed (see [when the background review runs](https://hermesagent.com/docs/user-guide/features/skills#when-the-background-review-runs)), and `skill_manage` is available |
+| `memory_review_due` | `bool` | The memory trigger fired this turn (`memory.nudge_interval` reached, or a skill review is due in a short chat before that; built-in memory available) |
 | `background_review_enabled` | `bool` | A due trigger actually forks the review: `auxiliary.background_review.enabled`, not a cron run, not a subagent |
 | `skill_nudge_interval` | `int` | `skills.creation_nudge_interval` (0 = off) |
 | `memory_nudge_interval` | `int` | `memory.nudge_interval` (0 = off) |
@@ -26542,7 +26675,7 @@ def register(ctx):
     ctx.register_hook("pre_transcription", add_vocab)
 ```
 
-Not every backend accepts a prompt. `local` maps it to faster-whisper's `initial_prompt`; `openai`, `groq`, `mistral`, and `deepinfra` send it as `prompt`; `xai`, `elevenlabs`, `local_command`, and `type: command` providers log at DEBUG and transcribe without it. See the [provider support table](https://hermesagent.com/docs/user-guide/configuration#transcription-prompt-vocabulary-hints) for the full matrix and the privacy boundary. Hook-plumbing errors are fail-open: the dispatch continues with the unmodified request.
+Not every backend accepts a prompt. `local` uses it as names and terms to expect (Whisper's `initial_prompt`); `openai`, `groq`, `mistral`, and `deepinfra` send it as `prompt`; `xai`, `elevenlabs`, `local_command`, and `type: command` providers log at DEBUG and transcribe without it. See the [provider support table](https://hermesagent.com/docs/user-guide/configuration#transcription-prompt-vocabulary-hints) for the full matrix and the privacy boundary. Hook-plumbing errors are fail-open: the dispatch continues with the unmodified request.
 
 ---
 
@@ -27131,7 +27264,7 @@ The command string must match the configured hook command exactly. A path-keyed 
 | `hermes hooks list` | Dump configured hooks with matcher, timeout, and consent status |
 | `hermes hooks test <event> [--for-tool X] [--payload-file F]` | Fire every matching hook against a synthetic payload and print the parsed response |
 | `hermes hooks revoke <command>` | Remove every allowlist entry matching `<command>` (a running gateway stops running it within about 30 seconds) |
-| `hermes hooks doctor` | For every configured hook: check exec bit, allowlist status, whether the script changed since approval, JSON output validity, and rough execution time |
+| `hermes hooks doctor` | Name entries Hermes could not read (unknown event, missing command, bad matcher), then for every configured hook check exec bit, allowlist status, whether the script changed since approval, JSON output validity, and rough execution time |
 
 These commands mask credentials in hook commands, matchers, webhook URLs and hook output, unless `security.redact_secrets: false` is set. `hermes hooks revoke` needs the exact command: if `hermes hooks list` shows it masked, copy it from `config.yaml`.
 
@@ -27522,14 +27655,14 @@ select the required extras in the
 
 | Extra | Packages | Required For |
 |-------|----------|-------------|
-| `voice` | `sounddevice`, `numpy`, and Faster-Whisper where supported | CLI audio and optional local STT |
+| `voice` | `sounddevice`, `numpy` | CLI microphone and playback |
+| `whisper` | `faster-whisper` | Optional Whisper models |
 | `messaging` | `discord.py[voice]`, `python-telegram-bot`, `aiohttp` | Discord & Telegram bots |
 | `tts-premium` | `elevenlabs` | ElevenLabs TTS provider |
 
-Local Faster-Whisper is excluded on native Windows ARM64 and Intel macOS.
-Use a cloud or command-based STT provider on those targets. `audio-io` contains
-the microphone/playback dependencies without local STT. The `all` extra does
-not mean every voice or wake engine.
+Local speech-to-text needs no extra: its engine, TinyASR, comes with Hermes on every
+platform. The optional Whisper models are not available on Intel macOS, and Windows
+ARM64 has `base` only. The `all` extra does not mean every voice or wake engine.
 
 NeuTTS is a separate optional runtime and downloads models on first use.
 Do not install its dependencies into a signed app or system Python.
@@ -27563,7 +27696,7 @@ Add to `~/.hermes/.env`:
 
 ```bash
 # Speech-to-Text — local provider needs NO key at all
-# PM prepares local Faster-Whisper on supported targets; no STT API key is needed.
+# The local engine comes with Hermes; no STT API key is needed.
 GROQ_API_KEY=your-key                 # Groq Whisper — fast, free tier (cloud)
 VOICE_TOOLS_OPENAI_KEY=your-key       # OpenAI Whisper — paid (cloud)
 
@@ -27574,7 +27707,7 @@ ELEVENLABS_API_KEY=***           # ElevenLabs — premium quality
 
 **Tip**
 
-If `faster-whisper` is installed, voice mode works with **zero API keys** for STT. The model (~150 MB for `base`) downloads automatically on first use.
+Voice mode works with **zero API keys** for STT. The local model for your language (about 35 MB) downloads automatically on first use.
 
 The first download normally comes from `huggingface.co`. If that host is unavailable on your network, export an accessible mirror in the shell or service that starts Hermes:
 
@@ -27636,7 +27769,7 @@ voice:
   output_device: 3                 # used for beeps, the thinking sound and spoken replies
 ```
 
-The setting covers push-to-talk recording, barge-in listening and the full-duplex listener, in the classic CLI and the TUI. Each one records at the device's own sample rate, so a microphone that refuses 16 kHz still works. If a configured name matches no device, `/voice status` shows `NOT FOUND` with the reason. The wake word has its own `wake_word.input_device`. On macOS, Hermes plays sound through `afplay` (PortAudio output raises a media-library permission prompt there), so `output_device` applies to recording only; elsewhere an MP3/OGG reply is decoded with ffmpeg so it plays on the chosen speaker too.
+The setting covers push-to-talk recording, barge-in listening and the full-duplex listener, in the classic CLI, the TUI, and Desktop voice capture (dictation and Voice Chat). In Desktop, `input_device` matches a browser-listed device by exact ID or by part of its name — the numeric device IDs from `/voice status` are CLI/TUI-only — and a microphone that is not connected falls back to the system default with a notice. Set it when your system default is a virtual device on Linux: the app cannot record from a virtual sink's monitor and hears only silence. Each one records at the device's own sample rate, so a microphone that refuses 16 kHz still works. If a configured name matches no device, `/voice status` shows `NOT FOUND` with the reason. The wake word has its own `wake_word.input_device`. On macOS, Hermes plays sound through `afplay` (PortAudio output raises a media-library permission prompt there), so `output_device` applies to recording only; elsewhere an MP3/OGG reply is decoded with ffmpeg so it plays on the chosen speaker too.
 
 ### Grok Voice in the CLI
 
@@ -27718,7 +27851,7 @@ stt:
 | `elevenlabs` | Scribe v2 realtime | `ELEVENLABS_API_KEY` |
 | plugin | `TranscriptionProvider.streaming_capable` | Plugins opt in with `open_stream_session()` |
 
-Live transcription covers CLI and TUI voice mode and Desktop dictation. Local whisper, Groq, Mistral, DeepInfra and Gemini keep using the file path. If a live session can't open, or fails mid-recording, Hermes transcribes the recording as usual, so turning this on never loses a take.
+Live transcription covers CLI and TUI voice mode and Desktop dictation. Local transcription, Groq, Mistral, DeepInfra and Gemini keep using the file path. If a live session can't open, or fails mid-recording, Hermes transcribes the recording as usual, so turning this on never loses a take.
 
 **Desktop Voice Chat** streams on its own, without `stt.streaming`: `voice.streaming_stt` (default `auto`) streams each spoken turn whenever the STT provider above has a live wire and credentials, so the transcript is ready about when you stop talking. `on` also streams dictation; `off` sends Voice Chat back to the recorded-clip path. While streaming, the end-of-turn hold follows the live transcript: `voice.endpoint_ms` (default `600`) once what you said reads as finished (sentence punctuation, a question or a command), up to `voice.endpoint_max_ms` (default `1400`) while it trails off ("and", "um", "the", or a bare "stop"). A `voice.silence_duration` you changed still sets a fixed hold. A spoken stop phrase ends the chat only when nothing follows it: "Stop. Actually, what time is it in Tokyo?" interrupts the reply and asks the new question.
 
@@ -27743,7 +27876,7 @@ When Hermes Desktop is connected to a **remote machine**, audio does not need to
 
 There is nothing to configure on the client: the agent you're talking to is the single source of truth for providers and keys, exactly as if the machine had done the work itself. Keys are held in the desktop's memory for the session only — never written to disk on the client.
 
-Providers that can only run on the machine (local whisper, `edge` TTS, command providers, plugins) automatically fall back to the relay path (`/api/audio/transcribe` and the speech WebSocket), as does any older backend without the endpoint. The Webapp (the desktop UI in a browser) always relays: a browser tab cannot call a provider that does not allow cross-origin requests (such as Nous-managed audio), and its keys stay on the host. To force the relay for every provider, turn off **Settings → Voice → Conversation → Call Voice Providers Directly**, or set:
+Providers that can only run on the machine (local transcription, `edge` TTS, command providers, plugins) automatically fall back to the relay path (`/api/audio/transcribe` and the speech WebSocket), as does any older backend without the endpoint. The Webapp (the desktop UI in a browser) always relays: a browser tab cannot call a provider that does not allow cross-origin requests (such as Nous-managed audio), and its keys stay on the host. To force the relay for every provider, turn off **Settings → Voice → Conversation → Call Voice Providers Directly**, or set:
 
 ```yaml
 voice:
@@ -28007,7 +28140,7 @@ The bot auto-loads the codec from:
 DISCORD_BOT_TOKEN=your-bot-token
 DISCORD_ALLOWED_USERS=your-user-id
 
-# PM prepares local Faster-Whisper on supported targets; no STT API key is needed.
+# The local engine comes with Hermes; no STT API key is needed.
 # GROQ_API_KEY=your-key            # Alternative: cloud-based, fast, free tier
 
 # TTS — optional. Edge TTS and NeuTTS need no key.
@@ -28124,8 +28257,8 @@ stt:
   provider: "local"                  # "local" (free) | "groq" | "openai" | "mistral" | "xai" | "elevenlabs" | "deepinfra" | "gemini"; unset = autodetect
   language: "en"                     # global hint for every provider; set "" to auto-detect
   local:
-    model: "base"                    # tiny, base, small, medium, large-v3, turbo
-    language: ""                     # optional ISO-639-1 hint; blank = stt.language, then HERMES_LOCAL_STT_LANGUAGE, then auto-detect
+    model: "tinyasr"                 # tinyasr, or a Whisper size: tiny, base, small, medium, large-v3, turbo
+    language: ""                     # optional ISO-639-1 hint; blank = detected per clip (Whisper: stt.language)
   groq:
     language: ""                     # optional ISO-639-1 hint; blank = stt.language, then HERMES_LOCAL_STT_LANGUAGE, then auto-detect
   elevenlabs:
@@ -28169,7 +28302,7 @@ Blank provider language settings inherit the global `stt.language` value (defaul
 
 ```bash
 # Speech-to-Text providers (local needs no key)
-# PM prepares local Faster-Whisper on supported targets; no STT API key is needed.
+# The local engine comes with Hermes; no STT API key is needed.
 GROQ_API_KEY=...                    # Groq Whisper (fast, free tier)
 VOICE_TOOLS_OPENAI_KEY=...         # OpenAI Whisper (paid)
 
@@ -28257,7 +28390,7 @@ The bot requires an @mention by default in server channels. Make sure you:
 
 ### Bot hears me but doesn't respond
 
-- Verify STT is available: install `faster-whisper` (no key needed) or set `GROQ_API_KEY` / `VOICE_TOOLS_OPENAI_KEY`
+- Verify STT is available: run `hermes tools` → Speech-to-Text (local needs no key) or set `GROQ_API_KEY` / `VOICE_TOOLS_OPENAI_KEY`
 - Check the LLM model is configured and accessible
 - Review gateway logs: `tail -f ~/.hermes/logs/gateway.log`
 
@@ -29625,7 +29758,7 @@ Two inputs drive the edit:
 |---|---|---|---|
 | **FAL.ai** (edit-capable models below) | ✓ | up to 16 (per model) | routes to the model's `/edit` endpoint; on the Nous Tool Gateway (paid plans) local files are uploaded to FAL's CDN at full size (see the note below), otherwise they are embedded in the request and downscaled to fit 3.5 MB in total |
 | **OpenAI** (GPT Image 2 / 2.5 & 2.6 Flare / Sunburst) | ✓ | up to 16 | `images.edit()` |
-| **xAI** (Grok Imagine) | ✓ | 1 | `/v1/images/edits` (`grok-imagine-image-quality`) |
+| **xAI** (Grok Imagine) | ✓ | up to 4 (5 source images in total) | `/v1/images/edits` (`grok-imagine-image-quality`) |
 | **Krea** (`Krea 3`) | ✓ | up to 4 | instruction-following edit of the pictures given (`image_urls`); local files are embedded in the request, up to 3 MB in total |
 | **Krea** (`Krea 2`) | ✓ | up to 10 | reference-guided generation (`image_style_references`); local files are embedded in the request, up to 3 MB in total |
 | **OpenAI (Codex auth)** | ✓ | up to 16 | `POST /backend-api/codex/images/edits` with inline `images[]` data URLs (remote URLs are fetched client-side) |
@@ -29921,7 +30054,9 @@ The rewrite uses `auxiliary.tts_audio_tags` and defaults to your main chat model
 - `speed` stops at 1.5.
 - It is a conversational model told to read your text aloud, so on rare occasions a word can differ from the text.
 
-A custom `tts.openai.base_url` is never switched. The Nous Subscription route has its own model list and is not covered by this switch.
+A custom `tts.openai.base_url` is never switched.
+
+With **Nous Subscription** speech you don't have to change anything either. Once the gateway stops serving the OpenAI models, Hermes speaks with Microsoft's MAI-Voice-2.1 Flash on the same Nous plan (the audio is generated through FAL) and logs one warning. Your voice becomes the closest one there, `speed` and `instructions` have no effect, and each clip takes a few seconds to arrive. Every spoken sentence counts as one FAL job, and a finished job keeps its place in your plan's limit of simultaneous jobs for a few minutes. On plans with a low limit, sentence-by-sentence voice chat can pause; a voice message uses one job per reply.
 
 **Language (OpenAI-compatible endpoints)**: `tts.openai.language` is forwarded to the endpoint as a `lang_code` request parameter. It is intended for OpenAI-compatible TTS servers that support `lang_code` — for example [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI), where `language: "es"` selects the Spanish phonemizer instead of the English default. Leave it unset when using the official OpenAI API, which does not accept this parameter. When unset, nothing extra is sent.
 
@@ -30273,14 +30408,14 @@ Voice messages sent on Telegram, Discord, WhatsApp, Slack, or Signal are automat
 
 | Provider | Quality | Cost | API Key |
 |----------|---------|------|---------| 
-| **Local Whisper** (default) | Good | Free | None needed |
-| **Nous Subscription** (default when signed in) | Good–Best | Included with your Nous Portal plan | Nous Portal sign-in |
+| **Local transcription** (default) | Good | Free | None needed |
+| **Nous Subscription** | Good–Best | Included with your Nous Portal plan | Nous Portal sign-in |
 | **Groq Whisper API** | Good–Best | Free tier | `GROQ_API_KEY` |
 | **OpenAI Whisper API** | Good–Best | Paid | `VOICE_TOOLS_OPENAI_KEY` or `OPENAI_API_KEY` |
 
 **Info — Zero Config**
 
-Local transcription needs no setup: if `faster-whisper` is missing, Hermes installs it into its own environment on the first transcription (and downloads the model once). If it can't be installed, Hermes can also use a local `whisper` CLI from common install locations (like `/opt/homebrew/bin`) or a custom command via `HERMES_LOCAL_STT_COMMAND`.
+Local transcription needs no setup: the engine comes with Hermes, and the model for your language (about 35 MB) downloads with your first voice message. If the engine can't be installed, Hermes can also use a local `whisper` CLI from common install locations (like `/opt/homebrew/bin`) or a custom command via `HERMES_LOCAL_STT_COMMAND`.
 
 ### Configuration
 
@@ -30290,8 +30425,8 @@ stt:
   provider: "local"           # "local" | "groq" | "openai" | "mistral" | "xai" | "elevenlabs" | "deepinfra"
   language: "en"              # Global hint; blank falls back to HERMES_LOCAL_STT_LANGUAGE, then auto-detect
   local:
-    model: "base"             # tiny, base, small, medium, large-v3, turbo
-    language: ""              # blank inherits stt.language, then HERMES_LOCAL_STT_LANGUAGE
+    model: "tinyasr"          # tinyasr, or a Whisper size: tiny, base, small, medium, large-v3, turbo
+    language: ""              # blank: detected per clip (Whisper inherits stt.language)
   groq:
     language: ""              # blank inherits stt.language, then HERMES_LOCAL_STT_LANGUAGE
   openai:
@@ -30303,16 +30438,18 @@ stt:
     language: ""              # blank inherits stt.language, then HERMES_LOCAL_STT_LANGUAGE
 ```
 
-Blank provider language settings in this example inherit the global `"en"`; they do not select auto-detection. See [STT language resolution](https://hermesagent.com/docs/user-guide/configuration#speech-to-text-stt) for precedence, an auto-detection example, and command-backend limits.
+Blank provider language settings in this example inherit the global `"en"`; they do not select auto-detection. TinyASR is the exception: it detects the language unless you set one other than `"en"`. See [STT language resolution](https://hermesagent.com/docs/user-guide/configuration#speech-to-text-stt) for precedence, an auto-detection example, and command-backend limits.
 
 ### Provider Details
 
-**Local (faster-whisper)** — Runs Whisper locally via [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Uses the GPU when the NVIDIA CUDA runtime (cuBLAS/cuDNN) loads, otherwise the CPU: if loading or the first transcription fails on a missing CUDA library (for example `cublas64_12.dll` on Windows), Hermes switches to CPU (`int8`) for the rest of the process and logs it once. Pin a device with `stt.local.device` / `stt.local.compute_type`. Model sizes:
+**Local (TinyASR, default)** — Runs on your machine on Windows, macOS, Linux and Android (Termux), on the CPU, usually in well under a second for a voice message. It covers 75 languages and detects which one you spoke, so you can switch languages between messages. Very short clips (a word or two) are judged among English, your interface or system language, and the languages you have recently spoken. To always use one language, set `stt.local.language`. Downloads: about 1 MB for the engine, then about 35 MB for each language group you use, kept in `~/.hermes/models/speech` and shared by all profiles.
+
+**Local (Whisper, optional)** — Set `stt.local.model` to a Whisper size, for example `hermes config set stt.local.model small`, to run it through [faster-whisper](https://github.com/SYSTRAN/faster-whisper), installed on first use. Uses the GPU when the NVIDIA CUDA runtime (cuBLAS/cuDNN) loads, otherwise the CPU: if loading or the first transcription fails on a missing CUDA library (for example `cublas64_12.dll` on Windows), Hermes switches to CPU (`int8`) for the rest of the process and logs it once. Pin a device with `stt.local.device` / `stt.local.compute_type`. Model sizes:
 
 | Model | Size | Speed | Quality |
 |-------|------|-------|---------|
 | `tiny` | ~75 MB | Fastest | Basic |
-| `base` | ~150 MB | Fast | Good (default) |
+| `base` | ~150 MB | Fast | Good |
 | `small` | ~500 MB | Medium | Better |
 | `medium` | ~1.5 GB | Slower | Great |
 | `large-v3` | ~3 GB | Slowest | Best |
@@ -30370,9 +30507,9 @@ Hermes writes the incoming voice message to `{input_path}`, runs the command, an
 An **explicit** `stt.provider` selection (written in `config.yaml`, e.g. via `hermes tools`) is honored strictly — if that provider can't run, transcription fails with a clear error (`stt is configured to use <provider> (set via hermes tools), but <failure>. Run 'hermes tools' to change it.`) instead of silently switching engines. Note that `stt.provider: local` written in your config counts as an explicit selection.
 
 When **no provider has ever been selected**, Hermes uses a default that costs nothing extra:
-- **Signed in to Nous Portal** (a plan that includes speech-to-text) → the Nous Subscription route, billed to your plan
-- **Otherwise** → Local Whisper (faster-whisper, installed on first use), then a local `whisper` CLI or `HERMES_LOCAL_STT_COMMAND`
-- **An API key alone never selects a paid API.** A `GROQ_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `ELEVENLABS_API_KEY`, `DEEPINFRA_API_KEY` or `GEMINI_API_KEY` set for chat or TTS is not used for transcription until you pick that provider (`hermes tools` → Speech-to-Text, Desktop Voice settings, or `hermes config set stt.provider groq`). Before this release Hermes fell back to those keys when Local Whisper was missing; set `stt.provider` to keep that behaviour.
+- **Local transcription** on your machine (or `HERMES_LOCAL_STT_COMMAND`, when you set one), signed in to Nous Portal or not
+- **Where no local engine can run** → a local `whisper` CLI, or the Nous Subscription route if your plan includes speech-to-text
+- **An API key alone never selects a paid API.** A `GROQ_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `ELEVENLABS_API_KEY`, `DEEPINFRA_API_KEY` or `GEMINI_API_KEY` set for chat or TTS is not used for transcription until you pick that provider (`hermes tools` → Speech-to-Text, Desktop Voice settings, or `hermes config set stt.provider groq`).
 - **Nothing available** → Voice messages pass through with an accurate note to the user
 
 ### STT custom command providers
@@ -30533,6 +30670,8 @@ class MySTTProvider(TranscriptionProvider):
     def transcribe(self, file_path, *, model=None, language=None, **extra):
         # Return the standard transcribe envelope:
         #   {"success": bool, "transcript": str, "provider": str, "error": str}
+        # Optional: "language" (a code such as "en") and "language_probability"
+        # (0 to 1, only when your backend detected the language itself).
         # Do NOT raise — convert exceptions to the error envelope so the
         # gateway/CLI caller sees a consistent shape on failure.
         try:
@@ -32302,7 +32441,7 @@ A static sticker reaches the agent as a short text note: its emoji, its pack nam
 
 Voice messages you send on Telegram are automatically transcribed by Hermes's configured STT provider and injected as text into the conversation.
 
-- `local` uses `faster-whisper` on the machine running Hermes — no API key required
+- `local` transcribes on the machine running Hermes — no API key required
 - `groq` uses Groq Whisper and requires `GROQ_API_KEY`
 - `openai` uses OpenAI Whisper and requires `VOICE_TOOLS_OPENAI_KEY`
 
@@ -33385,7 +33524,7 @@ Numeric YAML keys are automatically normalized to strings.
 | Bot not responding at all | Verify `TELEGRAM_BOT_TOKEN` is correct. Check `hermes gateway` logs for errors. |
 | Bot responds with "unauthorized" | Your user ID is not in `TELEGRAM_ALLOWED_USERS`. Double-check with @userinfobot. |
 | Bot ignores group messages | Privacy mode is likely on. Disable it (Step 3) or make the bot a group admin. **Remember to remove and re-add the bot after changing privacy.** |
-| Voice messages not transcribed | Verify STT is available: install `faster-whisper` for local transcription, or set `GROQ_API_KEY` / `VOICE_TOOLS_OPENAI_KEY` in `~/.hermes/.env`. |
+| Voice messages not transcribed | Verify STT is available: run `hermes tools` → Speech-to-Text to set up local transcription, or set `GROQ_API_KEY` / `VOICE_TOOLS_OPENAI_KEY` in `~/.hermes/.env`. |
 | Voice replies are files, not bubbles | Install `ffmpeg` (needed for Edge TTS Opus conversion). |
 | Logs show `Telegram polling conflict` (409) | Another poller holds the bot's `getUpdates` session. This is usually the gateway's own previous long poll, which Telegram expires on its own: the adapter retries for about 200 s, then the gateway reconnects it again about 2, 5 and 10 minutes later (every agent in a multiplexed gateway does this). If the token is still in use after that, `hermes status` shows the platform as `fatal` with `token_in_use_elsewhere` and needs-attention, and the gateway stops retrying. Stop the other poller (another machine, a leftover process, or another bot framework using this token), then run `hermes gateway restart`. Two of your own agents set up with the same token never get this far: the second one is refused at startup with `duplicate_credential` (or `telegram-bot-token_lock` when the other is a separate local gateway). |
 | Bot token revoked/invalid | Generate a new token via `/revoke` then `/newbot` or `/token` in BotFather. Update your `.env` file. |
@@ -34016,7 +34155,8 @@ When enabled, the bot recovers missed channel messages on each `@mention`. With 
 Behavior by surface:
 
 - **Server channels** (with `require_mention: true`): backfill scans the channel since the bot's last response. Useful when other participants posted while the bot wasn't addressed.
-- **Threads**: backfill scans the thread only — Discord's `channel.history()` on a thread returns only that thread's messages, not the parent channel. This is the right scope because threads are usually self-contained conversations.
+- **Threads**: backfill scans the thread only — Discord's `channel.history()` on a thread returns only that thread's messages, not the parent channel. This is the right scope because threads are usually self-contained conversations. On the first scan of a thread opened from a channel message (the bot has not spoken in it yet), the message the thread was opened from is added at the top, marked `(thread starter)`, since it lives in the parent channel.
+- **Forwards and embeds**: a forwarded message is read from its forwarded copy; a message whose only content is an embed (bot alerts, CI notices) is read from the embed's title, description, fields and footer. The same applies to the message you reply to, so replying to a forward or an alert quotes its text. Text that came from a forward or an alert never runs as a command.
 - **DMs**: skipped. Every DM message triggers the bot, so the session transcript is already complete — there's no mention gap to fill.
 - **Free-response channels** and **bot's own auto-created threads**: skipped for the same reason — no mention gating means no gap.
 
@@ -34308,7 +34448,7 @@ Replace the ID with the actual channel ID (right-click → Copy Channel ID with 
 
 Hermes Agent supports Discord voice messages:
 
-- **Incoming voice messages** are automatically transcribed using the configured STT provider: local `faster-whisper` (no key), Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`).
+- **Incoming voice messages** are automatically transcribed using the configured STT provider: local transcription (the default, no key), Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`).
 - **Text-to-speech**: Use `/voice tts` to have the bot send spoken audio responses alongside text replies.
 - **Discord voice channels**: Hermes can also join a voice channel, listen to users speaking, and talk back in the channel.
 
@@ -34812,6 +34952,12 @@ to `message.im`, `app_home_opened`, and `app_context_changed`, so Hermes can
 identify a Messages-tab DM and receive the user's active Slack context with a
 turn. Hermes only supplies that context as a label; it does not read the viewed
 channel's history.
+
+The Agent manifest also subscribes to `agent_session_stopped`, which makes
+Slack show its native **Stop** button while Hermes is working. Clicking it acts
+like typing `/stop`, for that thread only: the turn running there is interrupted
+and the thread's working status clears. Apps on an older manifest can add the
+`agent_session_stopped` bot event by hand under **Event Subscriptions**.
 
 ### Refreshing slash commands after updates
 
@@ -35586,7 +35732,7 @@ Tokens from this file are merged with any tokens specified via `SLACK_BOT_TOKEN`
 
 Hermes supports voice on Slack:
 
-- **Incoming:** Voice/audio messages are automatically transcribed using the configured STT provider: local `faster-whisper`, Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`)
+- **Incoming:** Voice/audio messages are automatically transcribed using the configured STT provider: local transcription (the default, no key), Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`)
 - **Outgoing:** TTS responses are sent as audio file attachments
 
 ---
@@ -36058,7 +36204,7 @@ whatsapp:
 
 Hermes supports voice on WhatsApp:
 
-- **Incoming:** Voice messages (`.ogg` opus) are automatically transcribed using the configured STT provider: local `faster-whisper`, Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`)
+- **Incoming:** Voice messages (`.ogg` opus) are automatically transcribed using the configured STT provider: local transcription (the default, no key), Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`)
 - **Outgoing:** TTS responses are sent as MP3 audio file attachments
 - Agent responses are prefixed with "☤ **Hermes Agent**" by default. You can customize or disable this in `config.yaml`:
 
@@ -36765,7 +36911,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets SMS (Twilio) up after upgrading gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install sms`. The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded SMS (Twilio) appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded SMS (Twilio) use when it reached 66. An agent with SMS (Twilio) settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran SMS (Twilio) that way before upgrading, run `hermes plugins install sms` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded SMS (Twilio) use when it reached 66. An agent with SMS (Twilio) settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran SMS (Twilio) before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install sms` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but SMS (Twilio) stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/sms
 
@@ -39243,7 +39391,7 @@ Text-to-speech and speech-to-text across all messaging platforms:
 | **xAI TTS** | Good | Paid | `XAI_API_KEY` |
 | **NeuTTS** | Good | Free | None needed |
 
-Speech-to-text supports eight providers: local faster-whisper (free, runs on-device), a local command wrapper, Groq, OpenAI Whisper API, Mistral, xAI, ElevenLabs Scribe, and DeepInfra. Voice message transcription works across Telegram, Discord, WhatsApp, and other messaging platforms. See [Voice & TTS](https://hermesagent.com/docs/user-guide/features/tts) and [Voice Mode](https://hermesagent.com/docs/user-guide/features/voice-mode) for details.
+Speech-to-text supports eight providers: local transcription with TinyASR or Whisper (free, runs on-device), a local command wrapper, Groq, OpenAI Whisper API, Mistral, xAI, ElevenLabs Scribe, and DeepInfra. Voice message transcription works across Telegram, Discord, WhatsApp, and other messaging platforms. See [Voice & TTS](https://hermesagent.com/docs/user-guide/features/tts) and [Voice Mode](https://hermesagent.com/docs/user-guide/features/voice-mode) for details.
 
 ## IDE & Editor Integration
 
@@ -41800,19 +41948,27 @@ plugins:
 A pass with more servers than the cap runs in waves; each wave keeps the usual 120 s budget (whole
 pass capped at 300 s), so a slow fleet finishes later rather than timing out.
 
-Discovery runs in the background, so the first turn does not wait for every server. Two top-level keys
-set how long the first turn waits before it goes ahead with the servers that are already connected:
+Discovery runs in the background, and nothing waits for a server whose tools Hermes already knows. After
+every successful connection Hermes saves the server's tool list. A chat, one-shot run or scheduled job starts
+with the saved list at once, whether the server is up, slow or down. The saved list is used only while the
+server's config is unchanged.
+
+- A tool call to a server that is still connecting waits about 1 second in a chat, then says that the server
+  is unreachable. In a one-shot run (`hermes -q` / `hermes -z`) the call waits up to
+  `mcp_single_query_discovery_timeout`, and in a scheduled job until the server has connected or failed
+  (`connect_timeout`), because these have no later turn.
+- If the server turns out to offer other tools, a new chat or `/reload mcp` gets the new list. Open chats keep
+  theirs, so their prompt cache stays valid.
+- A server that never connected before has no saved list. Hermes waits for it, 5 seconds at most (longer if
+  you set `mcp_discovery_timeout` above 5), then starts without it and says so. A new chat or `/reload mcp`
+  adds it.
 
 ```yaml
 mcp_discovery_timeout: 1.5                # interactive sessions, in seconds
-mcp_single_query_discovery_timeout: 15    # one-shot `hermes -q` / `hermes -z` runs
+mcp_single_query_discovery_timeout: 15    # one-shot `hermes -q` / `hermes -z` runs: their tool calls
 ```
 
-In an interactive session a server that misses that window still gets its tools registered and picked up
-between turns. A one-shot run has only one turn, so it waits longer by default. A gateway starts serving
-before its MCP servers have connected. A profile's first turns after a gateway start wait, whatever these
-keys say, until that profile's servers have connected or failed (`connect_timeout` bounds each one).
-Messaging chats, the TUI and API streams say that they are waiting; Desktop does not show it yet. These keys bound only the startup wait. They are not per-server connection timeouts (`connect_timeout`) or tool call timeouts (`timeout`).
+These keys bound only the startup wait. They are not per-server connection timeouts (`connect_timeout`) or tool call timeouts (`timeout`).
 
 ### Lazy start
 
@@ -44574,7 +44730,7 @@ When you set an explicit auxiliary provider (e.g. `auxiliary.vision.provider: gl
 
 Transient HTTP 429 rate limits (`Retry-After: ...`) are treated as request constraints, not capacity problems — they respect your explicit provider choice and do **not** trigger the fallback ladder. Only daily/monthly quota exhaustion, payment errors, and connection failures bypass the explicit-provider gate.
 
-**Auth errors (HTTP 401) on an explicit provider** walk only step 2: if you wrote `auxiliary.<task>.fallback_chain`, its entries are tried in order (and a chain entry that dies mid-request hands off to the next one); the main agent model and the auto-detection chain are never consulted, because you did not opt that task into them. Without a chain the task fails on the auth error as before. Auth is credential-wide, so chain entries on the same provider label are skipped — point the spare at a different provider (a separate `providers:` entry counts).
+**Auth errors (HTTP 401) on an explicit provider** walk only step 2: if you wrote `auxiliary.<task>.fallback_chain`, its entries are tried in order (and a chain entry that dies mid-request hands off to the next one); the main agent model and the auto-detection chain are never consulted, because you did not opt that task into them. Without a chain the task fails on the auth error as before. Auth is credential-wide, so chain entries on the same provider label are skipped unless the entry names a different account with its own `api_key` or `key_env`. A different provider (a separate `providers:` entry counts) works too.
 
 For users on `provider: auto` (no explicit aux provider), the existing auto-detection chain runs in place of steps 2–3. Its first step is already the main agent model, so `auto` users get the same outcome with zero config.
 
@@ -47381,7 +47537,7 @@ voice:
 stt:
   provider: "local"
   local:
-    model: "base"
+    model: "tinyasr"
 
 tts:
   provider: "edge"
@@ -58906,7 +59062,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/stop` | Interrupt the running turn, then end this session's running background processes and its background subagents. Messaging `/stop` does the same for that chat's session: see [Messaging slash commands](#messaging-slash-commands). |
 | `/pause [reason \| off]` | Global emergency stop, the in-session form of [`hermes pause`](https://hermesagent.com/docs/reference/cli-commands): puts new cron, kanban and gateway work (CLI, TUI and Desktop turns included) on hold until `/pause off`. In-flight work finishes normally; slash commands keep working while paused. Same effect and wording as in a messaging chat. |
 | `/discard <admission_id>` | Drop a turn the gateway lost in a restart without re-running it, so your next prompts can run. Hermes prints the id when it pauses on a lost turn; the turn is recorded as interrupted. |
-| `/queue <prompt>` (alias: `/q`) | Queue a prompt for the next turn (doesn't interrupt the current agent response). In the CLI, `/queue` with no arguments lists the pending queue, and `/queue list`, `/queue edit N <new prompt>`, `/queue rm N`, `/queue move A B`, and `/queue clear` inspect and manage queued prompts before they are sent. Prompts that begin with a management word can be force-queued with `/queue add <prompt>`. On the gateway's session, prompts queued mid-run live in the gateway's shared queue for the session: `list`/`rm`/`edit`/`clear` act on every prompt queued there (other windows' too), and `move` is refused for prompts the gateway holds, because it runs them in order. |
+| `/queue <prompt>` (alias: `/q`) | Queue a prompt for the next turn (doesn't interrupt the current agent response). In the CLI, `/queue` with no arguments lists the pending queue, and `/queue list`, `/queue edit N <new prompt>`, `/queue rm N`, `/queue move A B`, and `/queue clear` inspect and manage queued prompts before they are sent. Prompts that begin with a management word can be force-queued with `/queue add <prompt>`. On the gateway's session, prompts queued mid-run live in the gateway's shared queue for the session: `list`/`rm`/`edit`/`clear` act on every prompt queued there (other windows' too), and `move` is refused for prompts the gateway holds, because it runs them in order. Queued commands and prompts run in the order you queued them: a prompt queued after a command such as `/clear` waits in this terminal until the command has run. |
 | `/steer <prompt>` | Inject a mid-run note that arrives at the agent **after the next tool call** — no interrupt, no new user turn. The text is appended to the last tool result's content once the current tool completes, giving the agent new context without breaking the current tool-calling loop. Use this to nudge direction mid-task (e.g. "focus on the auth module" while the agent is running tests). |
 | `/goal <text>` | Set a standing goal Hermes works toward across turns — our take on the Ralph loop. After each turn an auxiliary judge model decides whether the goal is done; if not, Hermes auto-continues. Subcommands: `/goal status`, `/goal show` (print the completion contract), `/goal pause`, `/goal resume [N]` / `/goal continue [N]` (start a fresh round of N turns after a pause; bare form reuses the goal's own budget), `/goal clear`; `/goal draft <text>` drafts a completion contract and sets it; extra criteria: `/goal add <criterion>`, `/goal subgoals` (list), `/goal remove <N>`, `/goal remove all`; `/goal gate add <cmd>` adds a quality gate that must pass first; `/goal wait <pid>` parks the loop until a background process exits and `/goal unwait` resumes it. Use `/goal -- <text>` for goal text that starts with a control word. Budget defaults to 250 turns (`goals.max_turns`); any real user message preempts the continuation loop, and state survives `/resume`. See [Persistent Goals](https://hermesagent.com/docs/user-guide/features/goals) for the full walkthrough. |
 | `/loop [interval] <prompt> [--times N] [--forever] [--later] [--until <condition>]` | Re-run a prompt (or another slash command) on a recurring interval in **this session** — fixed cadence (`/loop 5m check the deploy`; `1.5h`, `10min`, `2hours`, `1d` spellings work too) or self-paced when no interval is given. `--times N` caps the run count (default cap: 100 runs, `loops.max_ticks`); `--forever` removes the cap; `--later` holds the first run one interval instead of firing now; `--until <condition>` lets an auxiliary judge stop the loop when the condition is met. `/loop 10m <prompt> --later --forever` is the old `/heartbeat every 10m <prompt>`. Subcommands: `/loop status`, `/loop pause`, `/loop resume`, `/loop stop` (or `off`). See [Loops](https://hermesagent.com/docs/user-guide/features/loops). |
@@ -60563,6 +60719,9 @@ The Microsoft Teams platform adapter (Bot Framework / Azure AD), distinct from t
 | `TEAMS_CLIENT_ID` | Azure AD application (Bot Framework) client ID. |
 | `TEAMS_CLIENT_SECRET` | Azure AD application client secret. |
 | `TEAMS_TENANT_ID` | Azure AD tenant ID hosting the bot application. |
+| `TEAMS_CLIENT_CERTIFICATE_PATH` | PEM or PFX certificate file used to download files; required for that from March 1, 2027. |
+| `TEAMS_CLIENT_CERTIFICATE_PASSWORD` | Password of that certificate file, when it has one. |
+| `TEAMS_MANAGED_IDENTITY_CLIENT_ID` | Managed identity to download files with, instead of a certificate. |
 | `TEAMS_HOST` | Webhook bind host (default: unset → dual-stack, all interfaces IPv4+IPv6). |
 | `TEAMS_PORT` | Webhook listen port (Bot Framework default: `3978`). |
 | `TEAMS_ALLOWED_USERS` | Comma-separated Teams user IDs / UPNs allowed to talk to the bot. |
@@ -60729,6 +60888,13 @@ Hermes sets these itself to carry state across a boundary where no `config.yaml`
 | `HERMES_SESSION_ID` | **Exported automatically into every tool subprocess** Hermes spawns (`terminal`, `execute_code`, persistent shell, Docker/Singularity backends, delegated subagent runs). Set by the agent to the current session ID; user scripts called from tools can read it to correlate their output, telemetry, or side effects with the originating Hermes session. **You should not set this manually** — overriding it from a parent shell only takes effect outside an agent run, and is overwritten the moment the agent starts a session. |
 | `AI_AGENT` | **Set to `hermes-agent` by the CLI and gateway entry points** (only when not already set by an outer harness), and exported into every terminal-tool shell — including remote backends (Docker, SSH, Modal, Daytona, Singularity, Vercel). The emerging cross-agent standard for child-process attribution — generic tooling (e.g. huggingface_hub's agent detection) reads it to know it runs under an AI agent. The value matches Hermes' id in the public agent-harness registry. Don't set manually. |
 | `HERMES_AGENT` | **Set to `true` by the CLI and gateway entry points** and exported into every terminal-tool shell so child processes can detect they run inside Hermes specifically. Don't set manually. |
+
+Agent shells have no terminal to type into, so there Hermes also sets `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`,
+`GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=Never`: a git command that would open an editor or ask for a password in the
+terminal fails at once with git's own message instead of hanging. A password helper you set yourself (`GIT_ASKPASS`)
+still runs and can wait for you. A do-nothing editor (`true` or `:`) you chose anywhere git looks
+(`core.editor`, `EDITOR`, `git -c core.editor=true`) keeps working, and an editor set on the command itself is used
+(`GIT_SEQUENCE_EDITOR='sed -i ...' git rebase -i HEAD~3`). Background processes started with a PTY keep your editor.
 
 Terminal session snapshots do not persist injected session/agent attribution
 variables. Hermes supplies the current values for each command; an export
@@ -61784,8 +61950,12 @@ an actionable error rather than silently falling back to a different flow.
 Device login requests the device and refresh grants during dynamic registration, or uses
 your configured `oauth.client_id`, `oauth.client_secret`, and `oauth.token_endpoint_auth_method`.
 The registered client must permit device authorization. The browser CIMD document is not used.
-`oauth.scope` is sent on the device authorization request; `oauth.user_agent` also applies
-to token polling. Tokens, registration, and issuer metadata stay in the active agent's
+`oauth.scope` is sent on the device authorization request exactly as you wrote it. If you leave it
+unset and the authorization server lists `offline_access` in `scopes_supported` (and does not exclude
+the `refresh_token` grant), Hermes asks for `offline_access` plus the scope in the server's 401
+challenge, else the scopes the resource advertises, so the sign-in keeps working after the first access
+token expires. If the server refuses that, the request is sent once more without a scope. With your own
+`oauth.scope`, add `offline_access` to it on such a server. `oauth.user_agent` also applies to token polling. Tokens, registration, and issuer metadata stay in the active agent's
 MCP token store and the existing runtime refresh path reuses them after a restart.
 Failed device grants do not replace previously saved credentials.
 
@@ -61836,9 +62006,11 @@ mcp_servers:
 
 `client_metadata_url` must be an HTTPS URL with a path (no bare origin, no fragment, no userinfo, no `.`/`..` segments) that returns `200` and `Content-Type: application/json` with **no redirect** — authorization servers are forbidden from following redirects when fetching it. Hermes still pins its callback to the same `27890`–`27894` range, so a self-hosted document must declare all ten loopback URIs (`http://127.0.0.1:<port>/callback` and `http://localhost:<port>/callback` for each port), and its `client_id` must be its own URL.
 
-`user_agent` replaces the default `User-Agent` on **token-endpoint requests only** (authorization-code exchange, refresh and the device-flow token poll). Without it Hermes sends `Hermes-Agent/<version>` — never a header-less request, which WAF-fronted authorization servers answer with `403`. It never applies to MCP traffic, and no other token-request headers are configurable. Empty or null values are ignored. A failed exchange reports the status plus a short, redacted excerpt of the error body (a WAF's "Request blocked" page vs the issuer's `invalid_grant`), so the cause is visible without packet captures. `hermes mcp login` clears the stale grant and client registration before re-authorizing but keeps the cached authorization-server metadata, so the announced authorize URL stays the discovered one even when the metadata document cannot be re-fetched.
+`user_agent` replaces the default `User-Agent` on **token-endpoint requests only** (authorization-code exchange, refresh and the device-flow token poll). Without it Hermes sends `Hermes-Agent/<version>` — never a header-less request, which WAF-fronted authorization servers answer with `403`. It never applies to MCP traffic, and no other OAuth-only headers are configurable (the server's `headers` reach OAuth requests on its own origin, see below). Empty or null values are ignored. A failed exchange reports the status plus a short, redacted excerpt of the error body (a WAF's "Request blocked" page vs the issuer's `invalid_grant`), so the cause is visible without packet captures. `hermes mcp login` clears the stale grant and client registration before re-authorizing but keeps the cached authorization-server metadata, so the announced authorize URL stays the discovered one even when the metadata document cannot be re-fetched.
 
 OAuth discovery and dynamic-client-registration requests (the `/.well-known/...` metadata documents and the `registration_endpoint` POST) always carry `User-Agent: Hermes-Agent/<version>`. The MCP SDK builds those requests without any client default headers, and WAF-fronted authorization servers answer a header-less request with `403` — the metadata document then looks unreadable, registration falls back to a guessed `/register` on the MCP host, and the login fails with `Registration failed: 404`. When every metadata fetch does fail, the error now leads with those statuses (`Could not read authorization-server metadata (403 from https://…/.well-known/oauth-authorization-server; …)`) before the registration fallback's own error.
+
+A server's configured `headers` also go on every OAuth request to the **MCP server's own origin** (same scheme, host and port as its `url`): metadata discovery, client registration, the token exchange and refresh, and the device flow. This lets `hermes mcp login` reach a server behind an auth proxy that turns away requests without its headers, such as Cloudflare Access service tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) or an API-gateway key. Without them, each OAuth request got the proxy's `302` to its login page. They are never sent to an authorization server on another origin, and OAuth requests do not follow a redirect that leaves the origin. A `User-Agent` in `headers` replaces Hermes' default there; `oauth.user_agent` still wins on token requests. `Accept`, `Authorization`, `Content-Type`, `Host`, `Mcp-Session-Id` and `Mcp-Protocol-Version` are never copied.
 
 ## Add to Hermes link
 
@@ -67664,7 +67836,8 @@ session's `view.$busy`) — never from `gateway`, and never from a process-globa
 busy flag.
 
 ```ts
-host.notify({ kind, message, title?, detail?, action? })  // toast; returns id
+host.notify({ kind, message, title?, detail?, action?, durationMs? })  // toast; returns id. An error or warning without a
+                                          // button closes after a while and is kept in Notifications; durationMs: 0 keeps it up
 host.notifyError(error, fallbackMessage)                   // toast an error
 ctx.os.notify({ title, body?, silent?, icon?, activate?, onActivate?, actions? })
                                            // native OS notification (attributed to your plugin)
@@ -67696,6 +67869,8 @@ host.publishWorkspaceAgent(paneId, { connectionId, profile })
                                            //   `plugin-workspace:<id>` is in front; returns the
                                            //   function that withdraws it. Publish only while the
                                            //   view is on screen (see host.paneVisibility)
+host.paneNeedsUser(paneId)                 // a card in this pane now waits for the user: a page
+                                           //   expanded over it gives the layout back
 host.paneVisibility(paneId)                // ReadableAtom<boolean> — is a contributed pane
                                            //   actually on screen (its zone's active tab)?
 host.onEvent(type, fn)                     // gateway event stream ('*' = all); returns disposer.
@@ -68528,13 +68703,15 @@ is never overwritten.
 
 #### Developing a unified package
 
-The app loads the **copy** in `desktop-plugins/<id>/`, not your package. An
-installed package (catalog, Git URL, `file://` path) is refreshed only when any
-file of its desktop half differs from the copy, or its `plugin.yaml` version
-changed, and something asks — **Rescan** in
-**Capabilities → Plugins**, an install/update through the app, or a restart —
-so editing `~/.hermes/plugins/<id>/desktop/plugin.js` in place does nothing
-on screen until then. Develop from a checkout linked into `plugins/` instead:
+The app loads the **copy** in `desktop-plugins/<id>/`, not your package. The copy
+of an installed package (catalog, Git URL, `file://` path) is replaced when a
+file of its desktop half differs from it, or its `plugin.yaml` version changed.
+The app looks when the package's `plugin.js` or manifest is replaced (an open
+window follows within about ten seconds, and waits for unsent text), when it
+connects, and on **Rescan** in **Capabilities → Plugins**. Files your plugin
+saves in that folder stay only until the copy is replaced, so keep data that
+must survive an update elsewhere. To see each save at once, develop from a
+checkout linked into `plugins/` instead:
 
 ```bash
 ln -s ~/src/my-plugin ~/.hermes/plugins/my-plugin
@@ -76924,11 +77101,18 @@ def repeat_recording(ctx, path: str) -> tuple[str, ...]:
 - `settings()` reports the transcription provider and language, synthesis provider and voice,
   and the wake phrase and eligible surfaces. It never opens a microphone.
 - `transcribe(path, model=...)` uses the configured speech recognizer. `transcribe_local(path)`
-  only tries installed local recognizers. Neither overrides disabled transcription.
+  only tries installed local recognizers. A Whisper size passed as `model` runs where Whisper is
+  installed; otherwise the default engine, TinyASR, answers. Neither overrides disabled transcription.
+  The result's `language` is a code such as `en` and `language_probability` how sure the provider was;
+  either is `None` when the provider does not report it. The
+  [`transcribe` reference](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#media-service-transcribe) lists which providers do. The probability needs detection, so a language set in `stt.language` turns
+  it off, except that TinyASR treats the default `en` as not set.
 - `synthesize(text)` returns the provider, all output paths and whether the files can be sent
   as voice messages. `stream_pcm(text, receive)` calls `receive(chunk, sample_rate)` with mono
   signed 16-bit little-endian audio. Return `False` to stop. If the method returns `False`,
-  no audio was delivered. The plugin decides whether to request file synthesis instead.
+  no audio was delivered. The plugin decides whether to request file synthesis instead. Both accept
+  `previous_text=...`, the text spoken just before, to keep the tone steady across sentences. It is
+  never spoken; only ElevenLabs uses it, and not on its Eleven v3 models.
 - `cache("image", url)` and `cache("video", url)` store generated media under the profile
   cache with the same URL, redirect and size checks as the native providers.
 - `accepts_images()` checks the current model route. `await ctx.media.native_image(source, question)`
@@ -89302,12 +89486,12 @@ resolve_output_format(value: Optional[str]) -> str
 
 ## save_b64_image
 
-Decode base64 image data into `$HERMES_HOME/cache/generated/images/`; return the path. Raises `ValueError` when the data is empty or decodes to more than 100 MB.
+Decode base64 image data into `$HERMES_HOME/cache/generated/images/`; return the path. Without an *extension* the file is named by what its bytes are (xAI answers in JPEG), `png` when unrecognised. Raises `ValueError` when the data is empty or decodes to more than 100 MB.
 
 `from hermes_sdk.providers import save_b64_image`
 
 ```python
-save_b64_image(b64_data: str, *, prefix: str = 'image', extension: str = 'png') -> Path
+save_b64_image(b64_data: str, *, prefix: str = 'image', extension: Optional[str] = None) -> Path
 ```
 
 ## save_url_image
@@ -89957,6 +90141,18 @@ See [`SpeechSettings`](https://hermesagent.com/docs/developer-guide/plugins/sdk/
 
 Transcribe with the profile's selected provider and the host's file and upload checks.
 
+`Transcript.language` is a two-letter ISO 639-1 code (`en`), or the three-letter ISO 639-3 code
+of a language without one (`yue`), whichever provider answered. Region and script are dropped:
+Brazilian Portuguese is `pt`. `Transcript.language_probability` is there only when the provider
+detected the language itself, not when the user set one.
+
+TinyASR, faster-whisper and ElevenLabs Scribe report both. For a short clip TinyASR chooses, and
+rates its choice, among the languages this user is known to speak. xAI, Gemini and OpenAI's
+`gpt-transcribe` report the language only; Gemini and `gpt-transcribe` leave it out when they
+heard several. Other built-in providers and command providers report neither. A transcription
+plugin can report both. A recording split for upload has a language when all its parts agree,
+and no probability.
+
 ```python
 MediaService.transcribe(path: str, *, model: str | None = None) -> Transcript
 ```
@@ -89977,8 +90173,12 @@ See [`Transcript`](https://hermesagent.com/docs/developer-guide/plugins/sdk/serv
 
 Speak with the configured backend. A long reply can produce several files.
 
+`previous_text` is what was said just before, so the tone carries over when a plugin speaks an
+answer sentence by sentence. It is a hint and is never spoken. ElevenLabs uses it, except on its
+Eleven v3 models; every other provider ignores it.
+
 ```python
-MediaService.synthesize(text: str) -> SpeechAudio
+MediaService.synthesize(text: str, *, previous_text: str | None = None) -> SpeechAudio
 ```
 
 See [`SpeechAudio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/services#speech-audio).
@@ -89988,10 +90188,10 @@ See [`SpeechAudio`](https://hermesagent.com/docs/developer-guide/plugins/sdk/ser
 Send mono signed PCM16 chunks and their sample rate to a synchronous receiver.
 
 Return anything but `True` from the receiver to stop after that chunk. The result is
-`False` when no audio was delivered.
+`False` when no audio was delivered. `previous_text` works as in `synthesize`.
 
 ```python
-MediaService.stream_pcm(text: str, receive: Callable[[bytes, int], bool]) -> bool
+MediaService.stream_pcm(text: str, receive: Callable[[bytes, int], bool], *, previous_text: str | None = None) -> bool
 ```
 
 ### MediaService.cache
@@ -91517,12 +91717,18 @@ SpeechSettings(
 
 ## Transcript
 
-Transcribed text and the provider that produced it.
+Transcribed text and the provider that produced it. `language` is the language spoken, as a code such as `en`, and `language_probability` (0 to 1) how sure the provider was when it detected it. Either is `None` when not reported; `MediaService.transcribe` lists who reports what.
 
 `from hermes_sdk.services import Transcript`
 
 ```python
-Transcript(text: str, provider: str)
+Transcript(
+    text: str,
+    provider: str,
+    *,
+    language: str | None = None,
+    language_probability: float | None = None,
+)
 ```
 
 ## TranscriptView
@@ -93264,7 +93470,7 @@ Build on the methods the gateway serves. The methods answered by an older handle
 
 **Method families served by the gateway (one name per pattern)** (1): `plugin.{plugin_id}.{name}`
 
-**Served for a call about a session the client holds; an account-wide call uses the older handler** (4): `connection.respond`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake`
+**Served for a call about a session the client holds; an account-wide call uses the older handler** (5): `connection.respond`, `connection.sign_in`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake`
 
 **Refused (`-32601`)** (16): `agents.list`, `session.activate`, `session.archive`, `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.close`, `session.compress`, `session.cwd.set`, `session.delete`, `session.set_hidden`, `session.status`, `session.title`, `session.undo`, `session.usage`, `session.workspace.move`
 
@@ -96336,9 +96542,15 @@ consumers. They are not interchangeable cleanup targets.
   excludes cached sdist `src/` trees (including Rust `target/` outputs) before
   copying. On macOS and Linux, uv's wheel entries stay relative symlinks into
   `archive-v0/`, so each unpacked wheel ships once; on Windows uv writes
-  pointer files instead. Off Windows, each `archive-v0/` file the payload venv
-  holds byte for byte is then replaced by a relative link to the venv copy.
-  That shrinks the macOS update ZIP, which Squirrel.Mac before Electron 44.7
+  pointer files instead. Each `archive-v0/` file the payload venv holds byte
+  for byte also ships once. Off Windows it becomes a relative link to the venv
+  copy. An MSIX cannot hold links, so `uv-cache.hpkg` leaves the file out and
+  records its venv path and SHA-256 in `.venv-files.json`; the seed reads it
+  back from there (`pm/uv_cache_archive.py`). Signing later rewrites the venv's
+  executables, so the record also keeps the header fields and the original
+  certificate that signing replaces. `payload.py rehash`, which runs after
+  signing, reads the whole cache back and fails the build on a mismatch.
+  Shipping each file once shrinks the macOS update ZIP, which Squirrel.Mac before Electron 44.7
   cannot download at 1 GiB or more. The first-use seed copies those links'
   bytes into the machine cache. The provider cache is unchanged; native
   signing reaches the extracted binaries without scanning build-only artifacts.
@@ -102725,6 +102937,8 @@ Useful evaluation IDs include:
 
 These models are best treated as evaluation options on Gemini API keys. Google's Gemma API pricing is free-tier-only and the usage caps are low compared with production Gemini models, so sustained Hermes agent use should normally move to a paid Gemini model, a self-hosted deployment, or another provider with appropriate quota.
 
+Gemma 4 thinks by default and accepts only two thinking levels. Hermes maps `/reasoning none`, `minimal`, `low` and `medium` to `minimal`, which spends no thought tokens, and `high` and above to `high`.
+
 To use a Gemma model that is hidden from the picker, set it directly:
 
 ```yaml
@@ -105101,7 +105315,7 @@ Because the Tool Gateway includes OpenAI TTS, [voice mode](https://hermesagent.c
 ```bash
 hermes setup tts
 # → pick "Nous Subscription" for TTS
-# → pick a speech-to-text backend (local faster-whisper is free, no setup)
+# → pick a speech-to-text backend (local transcription is free, no setup)
 ```
 
 Then in any messaging-platform session (Telegram, Discord, Signal, etc.), send a voice message and Hermes will transcribe it, respond, and reply with synthesized voice — all on your Portal subscription.
@@ -105334,7 +105548,7 @@ Fresh install, no configuration — these protections are active:
 
 **Approval prompts fail closed.** If you don't respond to an approval prompt within the timeout (default 300 seconds), the command is **denied**. Walking away from your desk never silently approves anything.
 
-**A hardline blocklist is the always-on floor.** Some commands — `rm -rf /`, fork bombs, zeroing a physical disk — are refused **regardless** of approval mode, `--yolo`, or an explicit "allow always". The blocklist trips before the approval layer even sees the command, and there is no override flag.
+**A hardline blocklist is the always-on floor.** Some commands — `rm -rf /`, fork bombs, shutting the machine down — are refused **regardless** of approval mode, `--yolo`, or an explicit "allow always". The blocklist trips before the approval layer even sees the command, and there is no override flag. Erasing or formatting a disk (`mkfs`, `dd of=/dev/sda`) asks a person every time instead, also under `--yolo`, and is refused where nobody can answer.
 
 **File writes to sensitive paths are blocked.** The `write_file` and `patch` tools cannot touch OS credential stores (`~/.ssh/`, `~/.aws/`, `~/.kube/`, `/etc/sudoers`, `~/.netrc`), Hermes credential stores (`auth.json`, `.env`, pairing data), or project secret files (`.env`, `.env.local`, `.envrc`) anywhere on disk. Blocked writes return an error immediately — there is no approval prompt and no way to override from the chat UI.
 
@@ -107086,7 +107300,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | `local_runtime.port` | `0` | Managed local server port. Zero selects an available port at launch. |
 | `mcp.auto_reload_on_config_change` | `true` | Reload changed MCP connections in the classic CLI. If off, use `/reload mcp`. |
 | `mcp_discovery_timeout` | `1.5` | Interactive startup wait in seconds for MCP discovery, not a tool execution timeout. |
-| `mcp_single_query_discovery_timeout` | `15.0` | Discovery wait in seconds for a single query, so slower servers can become available before the request. |
+| `mcp_single_query_discovery_timeout` | `15.0` | How long a tool call of a single-query run waits in seconds for its MCP server's first connection. |
 | `moa.active_preset` | `""` | Selected mixture-of-agents preset, if any. |
 | `moa.save_traces` | `false` | Save mixture-of-agents traces. Treat these files as private conversation data. |
 | `moa.trace_dir` | `""` | Override the trace directory, normally `moa-traces` under the agent home. |
@@ -109347,7 +109561,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `stt.local.initial_prompt` | empty |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `stt.local.language` | empty |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `stt.local.logprob_threshold` | `-1.0` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
-| `stt.local.model` | `"base"` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
+| `stt.local.model` | `"tinyasr"` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `stt.local.no_speech_prob_threshold` | `0.6` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `stt.local.unload_after_idle_seconds` | `0` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
 | `stt.local.vad` | `true` |  |  | [Hermes Agent Configuration](https://hermesagent.com/docs/user-guide/configuration) |
@@ -110756,10 +110970,15 @@ The center of the app. You get:
 - **Export a Markdown report** — open **Export** on a rendered `.md` preview to see which formats the computer running Hermes can write. Word needs the documents environment (`hermes pm environment documents --extra documents`); PDF also needs LibreOffice. Unavailable formats are disabled with a reason. Export saves only the selected formats from the text visible when you opened the menu. Look beside the report for `<name>-export` (a new folder with a suffix on repeat exports). In Word and PDF, `[n]` links to the corresponding Sources entry, HTTP(S) links are clickable, and tables, evidence quotes and local charts are carried over. Failed checks stop publication. Open the PDF or Markdown copy from the notification, or use **Show in folder** for local files. SSH workspace exports aren't supported. The `microsoft-office` skill's `report_export.py` provides the same export from the command line.
 - **Browser address field** — type an address to open it or words to search the web (DuckDuckGo). Text without a space is searched only when it is plainly a word, or two or three short ones joined by a slash (`tcp/ip`). Everything else, such as an address, a sign-in (`name:password@host`), an app link or a file path, opens, or the field turns red. Text with a space is searched, unless it holds `://` or `name@host`. Without a typed scheme, servers on your own machine or network (`192.168.1.20:3000`, `nas.local`, `devbox:5173`) open as `http`, everything else as `https`. While a page loads, the reload button is **Stop**; **Esc** in the address field stops it too.
 - **Recent pages** — pages you visited are suggested while you type in the address field (arrow keys and **Enter**, or a click; **Enter** alone always opens what you typed) and listed on an empty Browser page, where you can remove one or clear them all. Up to 100 are kept per agent and machine, only on this device, and they go when you delete the agent or remove the machine. A page on a remote machine's `localhost` is kept under that address and opens again through a new connection. Pages the agent opened by itself, pages that failed to load, sign-in pages and one-time links (a password reset, an invite, a signed download) whose address carries anything are not kept, and an address is stored without its password and without parameters named like a secret (`code`, `key`, `sig`).
-- **Browser permissions** — pages in the in-app Browser get video fullscreen and can write to the clipboard (a site's own **Copy** buttons work), but their requests for notifications, location, camera, microphone or reading your clipboard are refused. Link-title lookups and remote-gateway sign-in windows get no browser permissions. Open a site in your system browser when it needs any of these.
-- **New tabs and sign-in popups in the in-app Browser** — a link that asks for a new tab opens one beside the page you're on, in the same chat, and the first page stays as it was. **Ctrl/Cmd+click** or a middle-click sends any link to your system browser instead. **Shift+click** a web link in a chat to open it in a new in-app tab rather than replacing the open page. Sign-in popups open as a small window that shares the page's sign-ins, shows the site's address in its title, and closes with its tab. If that page needs a browser password prompt or has an untrusted certificate, it opens as a tab instead, where you can answer. A page can only open something when you click or press a key in it, once per click, and an ad inside the page can't use a click you made elsewhere on it. A Browser popped out into its own window sends new-tab links to your system browser.
+- **Browser keys** — with the keyboard in a page of the in-app Browser: **Cmd/Ctrl+R** or **F5** reloads, **Cmd/Ctrl+Shift+R** reloads without the cache, **Alt+Left** / **Alt+Right** (**Cmd+[** / **Cmd+]** on macOS) and a mouse's side buttons go back and forward, **Cmd/Ctrl+L** goes to the address field, **Cmd/Ctrl+F** finds, **Cmd/Ctrl+T** opens a new Browser tab, **Cmd/Ctrl+W** closes the tab, **Cmd/Ctrl+Shift+T** brings back what you closed last (a page returns to the chat, agent and machine it belonged to, with the address it showed; if that chat is not in front, Hermes opens it), **Ctrl+Tab** / **Ctrl+Shift+Tab** change tabs and **Cmd/Ctrl+P** prints. Keys you changed in the shortcuts panel count here too, and a page that uses one of these keys itself keeps it. The reload and Back/Forward keys also work from the address field. Elsewhere the same keys keep their meaning in the app: **Cmd/Ctrl+T** opens a session tab and **Cmd/Ctrl+P** the command palette. A Browser popped out into its own window has one page, so the tab keys do nothing there.
+- **Print, save and search from a page** — **Cmd/Ctrl+P**, a page's own **Print** button and the right-click menu save the page as a PDF, which you can print from any viewer. A page that prints only a part of itself, such as a shipping label, offers your system browser instead. A page can ask to print only right after you click or press something in it. Right-click a page for Back, Forward, Reload, **Save page as** and **Print to PDF**, or selected text to search the web for it in a new Browser tab. Hermes itself cannot start a print. Browser tabs show the site's own icon.
+- **Browser permissions** — pages in the in-app Browser get video fullscreen and can write to the clipboard (a site's own **Copy** buttons work). When the page you're looking at wants your **camera** or **microphone**, a prompt on its tab names the site and lets you **Allow** or **Block** it; Hermes can neither see nor press it. **Allow** lasts for that site, in that agent's Browser, until you quit the app, and nothing is saved. **Block**, or closing the prompt, lasts until the page is reloaded or left. A page that was given either shows a camera or microphone button in the browser bar: click it to stop the page's access and reload it, without asking about unsaved text. When you leave that page for another chat, another agent or Settings, the call goes on, and a strip at the bottom of the window names the site, with **Show page** and **Stop**. Only `https` sites and `localhost` can ask; another site's frame, a hidden tab and a popup window are refused without a question. On macOS and Windows, the system must also let Hermes use the device. Requests for notifications, location, screen sharing or reading your clipboard are refused. Link-title lookups and remote-gateway sign-in windows get no browser permissions. Open a site in your system browser when it needs any of these.
+- **New tabs and sign-in popups in the in-app Browser** — a link that asks for a new tab opens one beside the page you're on, in the same chat, and the first page stays as it was. **Ctrl/Cmd+click** or a middle-click sends any link to your system browser instead. **Shift+click** a web link in a chat to open it in a new in-app tab rather than replacing the open page. Sign-in popups open as a small window that shares the page's sign-ins, shows the site's address in its title, and closes with its tab. If that page needs a browser password, or runs on your own computer or network with an untrusted certificate, the popup steps aside and the tab that opened it asks, naming the popup's site; the popup then goes on where it was. If that tab is not on screen, or nobody may accept the certificate, the popup's page opens as a tab of its own instead, which asks or explains why. A page can only open something when you click or press a key in it, once per click, and an ad inside the page can't use a click you made elsewhere on it. A Browser popped out into its own window sends new-tab links to your system browser.
+- **Leaving a page with unsaved text** — when a page in the in-app Browser says it has unsaved changes, going to another address, Back, Forward, Reload, a link in the page and closing its tab ask **Leave this page?** first. **Stay** keeps the page and what you typed; **Leave** goes on with what you asked for. When Hermes tries to leave such a page, the page stays, Hermes is told so, and you see the question if the page is on screen.
+- **Fill the workspace with the Browser** — the expand button in the browser bar grows the page over the whole work area, chat included. The same button, or **Esc** while focus is in the app and not in the page, puts everything back at its old size. The page is not reloaded. Switching chats, hiding or closing the Browser, popping it out or restarting the app also ends it. So does a chat under the page that starts waiting for you (an approval, a question, a password): its card is on screen again, and your typing stays in the page. While the page is expanded, no key reaches a terminal or another pane under it; the terminal shortcut brings the layout back and shows the terminal. The classic layout has no such button.
+- **The Browser stays where you put it** — if you hide the Browser, coming back to its chat doesn't open it again. It returns when you or Hermes opens a page. Closing it shuts the side panel if the page had opened it, and puts the dividers back unless you moved one meanwhile. **Pop in** brings the page back to the front of its chat.
 - **Browser page zoom** — a page in the in-app Browser starts at 100% whatever the app's UI scale. With focus in the page, **Cmd/Ctrl** with **+**, **-** or **0** (or Cmd/Ctrl+wheel over it) zooms that page only; anywhere else those keys scale the app. The **···** menu in the browser bar has the same controls, and a page that is not at 100% shows its percent in the bar: click it to reset. The classic layout and a popped-out Browser window have the keys and the wheel only. Zoom is remembered per site. If a wide page doesn't fit, zoom out, or scroll sideways with Shift+wheel.
-- **Sites that ask for a password before the page opens** — a staging server, router or other site behind HTTP Basic or Digest sign-in shows a sign-in prompt over its Browser tab, naming the site that asks. The password goes to that site only: it stays in memory until you quit the app, is never saved, and Hermes cannot see or fill the prompt. **Cancel** shows the site's own 401 page. Only the page itself and requests to its own address can ask, and only in a tab you can see.
+- **Sites that ask for a password before the page opens** — a staging server, router or other site behind HTTP Basic or Digest sign-in shows a sign-in prompt over its Browser tab, naming the site that asks. The password goes to that site only: it stays in memory until you quit the app, is never saved, and Hermes cannot see or fill the prompt. **Cancel** shows the site's own 401 page and answers every other password question that page has waiting. Only the page itself and requests to its own address can ask, and only in a tab you can see.
 - **Certificates that are not trusted** — for a page on your own computer or network (`localhost`, `127.x.x.x`, `::1`, `10.x`, `172.16`–`172.31`, `192.168.x`, `.local`), the error page offers **Open anyway**. It applies to that exact host, port and certificate, for the current agent profile, until you quit the app; a changed certificate asks again. Public sites have no such button. On Linux, the in-app Browser also accepts certificate authorities installed in the system store, not only those in your user NSS database.
 - **What Hermes sees and does on a page** — ask "what am I looking at?" and Hermes knows which part of the page is on your screen and what text you have selected; contents of password and other protected fields are never included. Text it types keeps its line breaks, and in a chat box a line break does not send the message. When something such as a cookie notice covers a button, Hermes says what is in the way instead of clicking it.
 - **Browser work continues in other tabs** — each open chat uses its own page in the in-app Browser, so you can switch to another chat tab while Hermes clicks, types and reads in the first one. Nothing moves in the chat you're looking at. A chat tab in the background leaves pages pinned by other chats alone until you bring it to the front; the main chat can always use them. Saved logins are only filled in the main chat or the chat tab in front. A site that downloads a file still asks where to save it.
@@ -110769,9 +110988,9 @@ The center of the app. You get:
 - **Interactive HTML** — open a self-contained dashboard from a remote agent in Preview. Its built-in JavaScript runs automatically in an isolated frame, so buttons, filters and charts work without switching views. Bundle scripts, styles, fonts and images into the file. The preview blocks external scripts, API requests, pop-ups and form submissions. For links to other sites, use a downloaded copy in your browser.
 - **Large remote HTML files** — for reports over 16 MB and up to 64 MB, choose **Preview anyway** to load the whole page, including embedded images. **Source** shows only the first 512 KB. Both Desktop and the gateway need the full-page preview update.
 - **Local HTML previews stay in their folder** — a local `.html` page in the preview can load stylesheets, scripts, images and `fetch` data from its own folder and its subfolders only. Files elsewhere, and credential files such as `.env` or SSH keys even inside that folder, are refused. A page opened straight from your home folder, a temp folder or a filesystem or drive root, or from anywhere inside the Hermes home or a profile home (chat attachments, uploads, caches, and any project or checkout kept there), loads only itself. A multi-file page that needs its stylesheets, scripts or data files must live outside the Hermes home and every profile home (a linked profile counts as inside). Local pages cannot start web workers. Opening another local file as the page (address bar, link, agent) still works, but a page cannot navigate itself onto a network share on another host; open a page on a share in a new preview tab.
-- **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. Password and hidden field values, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack.
+- **Comment mode in the in-app browser** — click **Annotate** in the preview browser bar, then click any element (or drag a box) on the live page and type a note; each saved comment stays as a numbered pin on the page. Saving a pin never sends a turn — when you're done, **Add N comments** attaches a cropped screenshot per pin and a short prompt naming each comment to the composer, and you still hit send yourself. Each element comment carries its CSS selector, its markup, and the computed styles that matter for layout, so the agent can find the element in your source instead of guessing from the picture. This works inside frames of the same site and inside web components too, and a pin moves with its element when the page or a box in it scrolls. Password and hidden field values, everything inside an element marked `data-secret`, and any attribute that looks like a key or token, are redacted on the page before the markup leaves it. Larger batches arrive grouped by which part of the page each comment sits in, so twenty-odd comments become a handful of pieces of work rather than one task each — and because the groups are separate DOM subtrees they usually touch separate files, which is what makes handing them to parallel workers safe. Pin numbers hold steady if you delete one, and switching chats clears the stack. From a popped-out Browser window the comments go to the chat you popped it out of; if that chat is not on screen, nothing is added and your comments stay in the window until you open it again.
 - **Send an attachment while Hermes is working** — in Interrupt mode, sending an image or file stops the current reply and sends the attachment with your message, even without a caption. It runs alone. Previously queued messages stay in order and are combined as usual afterward. Use `/queue` to wait instead. Attachments also wait in Queue or Steer mode, during compaction, or while an approval is pending.
-- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. **Next** on an entry (**Send** when nothing is running) stops the current reply and runs that message first, on its own; the others keep their order behind it, and a paused queue resumes. An entry on a gateway that predates this, or a background result, has no such button. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. A message the app itself has to hold (an older gateway, or a chat that is not created yet) is saved on your device; if that save fails, the app tells you to stay open until the message is sent. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.) If the connection drops while you **Steer** a queued entry into the running turn, the app never sends it again: it asks the gateway what happened to it and reports that (the agent replied after it, it was sent but the turn ended unanswered, the queue ran it as its own turn instead (and whether that turn failed), or delivery could not be confirmed). While the answer is still open (the app is offline, or the correction is still waiting on the running turn) it asks again when the turn ends, the connection comes back or the entry moves in the queue, and it only says the entry was not sent once the gateway shows it reached no turn at all (it was withdrawn, or the gateway refused the Steer and kept it queued). After five minutes without an answer it stops asking and says delivery could not be confirmed.
+- **Composer history and queue editing** — press the up/down arrow keys in an empty composer to recall and reuse previous prompts, and edit messages you've queued up before they're sent. Pressing Stop (or Esc) while turns are queued pauses the queue and expands it above the composer; resume it from there, or send, edit, and delete individual entries. **Next** on an entry (**Send** when nothing is running) stops the current reply and runs that message first, on its own; the others keep their order behind it, and a paused queue resumes. An entry on a gateway that predates this, or a background result, has no such button. At the next turn, Hermes combines waiting messages and background results in order into one prompt. Anything that arrives after that waits for the next turn. Commands and inputs that need a different author or execution mode run separately. Sending a new message also resumes the queue, adding it after the waiting messages, unless a turn lost during a restart is still waiting for Discard. The pause is saved, so it survives a gateway restart; if the gateway could not save it, Stop says so, and a restart would resume the queue. Stop ends the turn only: background processes and subagents it started keep running (use `/stop` to end them too). The queue itself lives on the gateway, so it survives an app or gateway restart and every window attached to the same chat sees the same list. A message the app itself has to hold (an older gateway, or a chat that is not created yet) is saved on your device; if that save fails, the app tells you to stay open until the message is sent. While that chat's machine is offline the queue says it is waiting to reconnect, and the messages go out once it is connected again, even if another chat is open. Waiting messages never wake a sleeping Hermes Cloud machine: they go out when it is awake and connected, or when you press **Send**. If the connection dropped just as one was sent and an older gateway cannot say whether it arrived, it stays in the queue with a note, and only your **Send** sends it again. If the gateway restarts while a turn is mid-flight, that turn cannot be finished or safely repeated: the queue shows it as **Turn lost during restart** with a single **Discard** button, and the turns queued behind it wait until you discard it. Your text stays in the transcript to resend. (The gateway CLI has the same control as `/discard <admission_id>`.) If the connection drops while you **Steer** a queued entry into the running turn, the app never sends it again: it asks the gateway what happened to it and reports that (the agent replied after it, it was sent but the turn ended unanswered, the queue ran it as its own turn instead (and whether that turn failed), or delivery could not be confirmed). While the answer is still open (the app is offline, or the correction is still waiting on the running turn) it asks again when the turn ends, the connection comes back or the entry moves in the queue, and it only says the entry was not sent once the gateway shows it reached no turn at all (it was withdrawn, or the gateway refused the Steer and kept it queued). After five minutes without an answer it stops asking and says delivery could not be confirmed.
 - **Task progress above the composer** — expand the Tasks header to inspect each phase. Long lists stay bounded above the input; scroll inside the expanded list to reach the final tasks without moving the conversation.
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
@@ -110828,7 +111047,7 @@ The model picker lives in the **composer**, just left of the microphone. Click i
 
 The **microphone** is dictation; hover it and the other voice toggles fan out above it — **Read replies aloud** and the **wake word** ear. A toggle that is on shows as a solid disc. Starting a full voice conversation stays on the primary button to the right. In the HUD and in narrow tiles the same controls fold into one menu behind the mic instead. When dictation talks to the speech-to-text provider directly (client-direct voice), the request honours the same `stt.openai.timeout` budget (default 60 s) as the gateway's own transcription client, so a slow endpoint fails with "Transcription timed out" instead of leaving the mic stuck on transcribing.
 
-- **The composer picker is sticky UI state and never touches your default.** It's remembered locally (per device) and **follows** across new chats and restarts instead of snapping back to the default — pick a model once and the next `Cmd/Ctrl+N` opens on it. With a live chat, switching models scopes the change to that **current chat**; either way the selection rides along when the session is created/switched and is **never** written to the agent default — with one exception: on a fresh agent that has no `model.default`/`model.provider` configured yet, the first pick is persisted so the app has a real default instead of falling through to a stray API-key env var on restart. Persistence follows the same rule as `/model` (`model.persist_switch_by_default`); use **Settings → Model** to change the default deliberately. The reasoning effort and speed you pick are remembered the same way, per agent; without a pick, new chats follow that agent's settings, `agent.reasoning_overrides` included. **Use Settings default** in the model list of a new chat clears all three. Opening a chat that runs at other values changes neither. (Switching [agents](#sessions--profiles) reseeds to that agent's own default.)
+- **The composer picker is sticky UI state and never touches your default.** It's remembered locally (per device) and **follows** across new chats and restarts instead of snapping back to the default — pick a model once and the next `Cmd/Ctrl+N` opens on it. With a live chat, switching models scopes the change to that **current chat**; either way the selection rides along when the session is created/switched and is **never** written to the agent default — with one exception: on a fresh agent that has no `model.default`/`model.provider` configured yet, the first pick is persisted so the app has a real default instead of falling through to a stray API-key env var on restart. Persistence follows the same rule as `/model` (`model.persist_switch_by_default`); use **Settings → Model** to change the default deliberately. The reasoning effort and speed you pick are remembered the same way, per agent; without a pick, new chats follow that agent's settings, `agent.reasoning_overrides` included. **Use Settings default** in the model list of a new chat clears all three. A model picked in an open chat is remembered for that chat's agent, whichever agent the window is on. If the picked provider is later removed from the agent's config, new chats go back to its configured model. Opening a chat that runs at other values changes neither. (Switching [agents](#sessions--profiles) reseeds to that agent's own default.)
 - **Set the default in Settings → Model → Main model.** Choose a provider and model in their labeled rows, then click **Apply** below the model selector. Controls align to the right on wide windows and stack below their labels on narrow windows. The **Defaults** section has separate reasoning and speed controls where the model supports them. That "main" model is your **per-agent global default**, which new chats, crons, subagents, and auxiliary tasks start from. Each [agent](#sessions--profiles) keeps its own default.
 - **Per-model effort/fast presets.** Each model remembers its own reasoning effort and fast-mode choice in the desktop app, re-applied to the session whenever you pick that model. These presets are a desktop convenience and don't change crons or subagents.
 - **Favorite models.** Click the star on the left of a model row (or shift-click the row, the same gesture that pins a chat in the sidebar; Shift+Enter from the search box) to lift it into a **Favorites** section at the top of the picker. Starring never selects the model or closes the menu, so the same gesture undoes it. The section only appears once something is starred. Favorites show in the composer, in session tiles, and anywhere else a model is picked, because they are one stored preference. They persist per device, keep the order you starred them, and ignore the **Edit models** shortlist (a star IS an explicit "always show me this one"); a favorite for a provider that is not connected is kept and reappears when it reconnects. Searching is unaffected — a query lists every match in its provider's place.
@@ -110863,6 +111082,8 @@ On the shared gateway, `/retry` with attachments sends the last question again a
 If Desktop closes before an image message is acknowledged, reopen its original chat. The **Restore image draft** button above the composer restores the saved text and image attachment together; press Send to retry the original submission. It never sends automatically or replaces a newer draft.
 
 The **Artifacts** view collects what your sessions generate — **images, files, and links** — into one searchable, browsable gallery. Open it from the sidebar, the command palette (**Artifacts — Browse generated outputs**), or a `nav.artifacts` shortcut you bind yourself. It indexes the outputs of your 30 most recent sessions automatically. In the redesigned **Library**, the line at the foot says how many chats the items come from, and **Search older chats** looks through 30 more each time you press it. The gateway keeps the list of items it found per chat (names, paths and links, never messages), so another browser or computer opens the Library without reading those chats again; deleting a chat deletes its list. Every artifact shows which session produced it with a jump back to that chat, and images and files open in a preview with download / open-in-browser / copy actions.
+
+In the redesigned layout this view is the **Library**. The menu on each card and row adds an item to **favorites** or to a **collection** you name, or hides it from the Library. The **Saved** menu beside the search field shows your favorites, collections, recently opened and hidden items, and saves the current search so you can run it again later. These lists belong to the connection you are on and are kept in this app or browser, so they do not follow you to another device. Hiding an item or deleting a collection can be undone and never changes a file. Favorites and collected items stay listed after their chat drops out of the recent chats the Library reads; an image that exists only inside its chat is the exception.
 
 ### Windows, tabs & panes
 
@@ -111125,7 +111346,7 @@ chats decide who replies: [Agents](https://hermesagent.com/docs/user-guide/bot-m
 ### Keyboard & navigation
 
 - **Command palette** — press **Cmd+K** or **Cmd+P** (Ctrl+K / Ctrl+P on Windows/Linux) to jump to actions and navigate the app from the keyboard: open any page or settings section, jump to a session by title or id, switch model/theme/color mode, spawn a terminal, restart the gateway, update Hermes, and more.
-- **Rebindable shortcuts** — **Settings → Keyboard Shortcuts** (or **Cmd/Ctrl+/**) opens the shortcuts panel where you can remap almost every binding — agent switching, session navigation, view toggles, and any shortcuts contributed by desktop plugins. Duplicate assignments are flagged as conflicts. A few defaults worth knowing: **Cmd/Ctrl+N** new session, **Cmd/Ctrl+.** Command Center, **Cmd/Ctrl+,** Settings, **Cmd/Ctrl+Shift+F** search sessions, **Cmd/Ctrl+1–9** switch to the Nth tab of the pane under the pointer (or the focused pane) and switch agents when no pane has a tab strip, **Shift+X** toggle light/dark. The panel's **File editor** group lists the editor's own keys, such as **Cmd/Ctrl+/** to comment lines and **Cmd/Ctrl+Shift+K** to delete one. They cannot be remapped, and **Cmd/Ctrl+/** opens the shortcuts panel only when the cursor is outside the editor.
+- **Rebindable shortcuts** — **Settings → Keyboard Shortcuts** (or **Cmd/Ctrl+/**) opens the shortcuts panel where you can remap almost every binding — agent switching, session navigation, view toggles, and any shortcuts contributed by desktop plugins. Duplicate assignments are flagged as conflicts. A few defaults worth knowing: **Cmd/Ctrl+N** new session, **Cmd/Ctrl+.** Command Center, **Cmd/Ctrl+,** Settings, **Cmd/Ctrl+Shift+F** search sessions, **Cmd/Ctrl+1–9** switch to the Nth tab of the pane under the pointer (or the focused pane) and switch agents when no pane has a tab strip, **Shift+X** toggle light/dark. The panel's **File editor** group lists the editor's own keys, such as **Cmd/Ctrl+/** to comment lines and **Cmd/Ctrl+Shift+K** to delete one. The four **Browser page** rows (reload, reload without cache, address field, print) work only while a page has the keyboard and cannot be remapped either. The editor's keys cannot be remapped, and **Cmd/Ctrl+/** opens the shortcuts panel only when the cursor is outside the editor.
 - **Keys in a file preview** — **Cmd/Ctrl+E** opens the editor on the file preview on screen (not while you are typing or in a terminal). With the preview focused, **PageUp**, **PageDown**, **Home** and **End** scroll it; anywhere else PageUp and PageDown scroll the chat.
 - **Custom zoom shortcuts** — zoom the interface in half-step increments for finer control over text size.
 - **UI language switcher** — change the app's interface language in-app: English, Simplified Chinese (zh-Hans), Traditional Chinese (zh-Hant), Japanese, Arabic (RTL), and Russian.
@@ -119723,7 +119944,7 @@ PORCUPINE_ACCESS_KEY=your-key-here
 
 - A working microphone and the `sounddevice` + `numpy` audio stack (shared with
   voice mode).
-- An STT provider for transcribing the spoken command — local `faster-whisper`
+- An STT provider for transcribing the spoken command — the default local engine
   works out of the box; see [Voice Mode](https://hermesagent.com/docs/user-guide/features/voice-mode) for the
   full provider list.
 - A TTS provider for speaking the reply (the default `edge-tts` works with no
@@ -120722,7 +120943,9 @@ Returns token usage, cost, and session analytics. Query parameter: `days` (defau
 
 ### GET /api/cron/jobs
 
-Returns all configured cron jobs with their state, schedule, and run history.
+Returns all configured cron jobs with their state, schedule, and run history. A job id held by two profiles is listed once; with `include_errors=true` the answer is `{"jobs": [...], "errors": [...]}`, lists it once per profile and names the profiles that could not be read.
+
+The calls below that change one job take `profile`, which is a hint: a job found only in another profile is still changed there. Add `exact_profile=true` to get a 404 instead.
 
 ### POST /api/cron/jobs
 
@@ -123471,7 +123694,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets DingTalk up after upgrading gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install dingtalk`. Run it, and answer yes when it asks to enable the plugin (the default is no; `hermes plugins enable dingtalk` turns it on later). The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded DingTalk appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded DingTalk use when it reached 55. An agent with DingTalk settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran DingTalk that way before upgrading, run `hermes plugins install dingtalk` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded DingTalk use when it reached 55. An agent with DingTalk settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran DingTalk before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install dingtalk` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but DingTalk stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/dingtalk
 
@@ -123741,6 +123966,10 @@ limits and avoids formatting that won't render.
 
 Message size limit: 4000 characters per message. Longer agent responses are
 automatically split across multiple messages.
+
+Links in incoming messages: a hyperlink typed in the Chat UI shows only its
+label in the message's plain text. Hermes reads the URL back from Chat's
+formatted text and hands the agent `[label](url)`, so the agent can open it.
 
 Thread support: when a user replies inside a thread, Hermes detects the
 `thread.name` and posts its reply in the same thread, so each thread gets a
@@ -125133,7 +125362,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets Raft up after upgrading gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install raft`. The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded Raft appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded Raft use when it reached 66. An agent with Raft settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran Raft that way before upgrading, run `hermes plugins install raft` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded Raft use when it reached 66. An agent with Raft settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran Raft before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install raft` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but Raft stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/raft
 
@@ -125390,7 +125621,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets SimpleX Chat up after upgrading gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install simplex`. The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded SimpleX Chat appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded SimpleX Chat use when it reached 66. An agent with SimpleX Chat settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran SimpleX Chat that way before upgrading, run `hermes plugins install simplex` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 66 (`_config_version`), or recorded SimpleX Chat use when it reached 66. An agent with SimpleX Chat settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran SimpleX Chat before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install simplex` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but SimpleX Chat stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/simplex
 
@@ -125562,6 +125795,9 @@ Open the printed link in your browser — it opens directly in the Teams client.
 | `TEAMS_CLIENT_ID` | Azure AD App (client) ID |
 | `TEAMS_CLIENT_SECRET` | Azure AD client secret |
 | `TEAMS_TENANT_ID` | Azure AD tenant ID |
+| `TEAMS_CLIENT_CERTIFICATE_PATH` | PEM or PFX file with the certificate and its private key, used only to download files (see [File downloads](#file-downloads)) |
+| `TEAMS_CLIENT_CERTIFICATE_PASSWORD` | Password of that certificate file, when it has one |
+| `TEAMS_MANAGED_IDENTITY_CLIENT_ID` | Managed identity to download files with, instead of a certificate |
 | `TEAMS_ALLOWED_USERS` | Comma-separated AAD object IDs allowed to use the bot |
 | `TEAMS_ALLOW_ALL_USERS` | Set `true` to skip the allowlist and allow anyone |
 | `TEAMS_HOME_CHANNEL` | Conversation ID for cron/proactive message delivery |
@@ -125584,6 +125820,44 @@ platforms:
       port: 3978
     require_mention: false   # true once the app has RSC message-read consent
 ```
+
+---
+
+## File downloads
+
+Today a file someone sends the bot arrives with a download link that works by itself. From **March 1, 2027** Microsoft stops issuing those links, and a bot gets files only when it signs in with a certificate or a managed identity **and** its app manifest asks for permission. A client secret is not accepted for files. Text messages, cards and pasted images are not affected, and the client secret stays in use for them.
+
+A bot that already receives files keeps doing so until March 1 without any change. After that date, a bot that is not set up gets the message without the file, and the agent is told which setting is missing.
+
+**Any time before March 1:**
+
+1. Create a certificate with an RSA key and put both in one file:
+
+   ```bash
+   openssl req -x509 -newkey rsa:2048 -nodes -days 730 -subj "/CN=hermes-teams" \
+     -keyout key.pem -out cert.pem
+   cat key.pem cert.pem > ~/.hermes/teams-bot.pem && chmod 600 ~/.hermes/teams-bot.pem
+   ```
+
+2. In the Azure portal, open the bot's app registration (the one `TEAMS_CLIENT_ID` names) → **Certificates & secrets** → **Certificates** and upload `cert.pem`. Then delete `key.pem` and `cert.pem`. The certificate above lasts two years: replace it before it expires.
+3. Add `TEAMS_CLIENT_CERTIFICATE_PATH=/home/you/.hermes/teams-bot.pem` (the full path) to `~/.hermes/.env`, keep `TEAMS_CLIENT_SECRET`, and restart the gateway.
+4. In the app manifest, check that the bot entry has `"supportsFiles": true`. `teams app create` leaves it off, and without it people cannot attach files in a chat with the bot.
+
+**From January 15, 2027, and published before March 1:**
+
+5. Add the `File.ReadSelected.User` permission to the app manifest, raise the manifest's version and publish it. Users or admins may be asked to approve it. Do not add it earlier: until January 15 Teams rejects a manifest that has it.
+
+   ```json
+   "authorization": {
+     "permissions": {
+       "resourceSpecific": [{ "name": "File.ReadSelected.User", "type": "Application" }]
+     }
+   }
+   ```
+
+**Managed identity instead of a certificate (Azure hosts).** In the bot's app registration open **Certificates & secrets** → **Federated credentials** and add the host's managed identity ([Microsoft's steps](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity)); without that trust the identity cannot act for the bot. Then set `TEAMS_MANAGED_IDENTITY_CLIENT_ID` to the identity's client ID, or to `system` for a system-assigned one, and skip steps 1 to 3. If you set both, the managed identity is used.
+
+Microsoft delivers files to a bot in one-to-one chats only, and not in GCC High, DoD or 21Vianet tenants. See Microsoft's [file authentication guide](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4).
 
 ---
 
@@ -125977,7 +126251,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets WeCom up after upgrading (credentials, or only `enabled: true`) gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install wecom`. Run it, and answer yes when it asks to enable the plugin (the default is no; `hermes plugins enable wecom` turns it on later). The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded WeCom appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded WeCom use when it reached 55. An agent with WeCom settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran WeCom that way before upgrading, run `hermes plugins install wecom` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded WeCom use when it reached 55. An agent with WeCom settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran WeCom before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install wecom` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but WeCom stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/wecom
 
@@ -126008,7 +126284,9 @@ Nothing to do for an agent whose `config.yaml` is from before the move. Every su
 
 An agent that sets WeCom up after upgrading (credentials, or only `enabled: true`) gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install wecom`. Run it, and answer yes when it asks to enable the plugin (the default is no; `hermes plugins enable wecom` turns it on later). The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded WeCom appears there and is configured like any other channel.
 
-"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded WeCom use when it reached 55. An agent with WeCom settings only in `.env` and no stamped `config.yaml` looks exactly like a new setup, so it is told the command instead: if you ran WeCom that way before upgrading, run `hermes plugins install wecom` once.
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 55 (`_config_version`), or recorded WeCom use when it reached 55. An agent with WeCom settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran WeCom before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install wecom` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but WeCom stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/wecom-callback
 
@@ -126287,7 +126565,7 @@ You can have **both** the Baileys (`whatsapp`) and Cloud (`whatsapp_cloud`) adap
 
 - **Text messages** — passed straight to the agent.
 - **Images** — auto-downloaded and attached to the agent's input. Models with native vision (Claude, GPT-4o, Gemini, etc.) read the image directly; non-vision models receive an auto-generated text description.
-- **Voice notes** — auto-downloaded as `.ogg`, transcribed via your configured STT provider (local faster-whisper, OpenAI/Nous, Groq, etc.), then handed to the agent as text.
+- **Voice notes** — auto-downloaded as `.ogg`, transcribed via your configured STT provider (local, OpenAI/Nous, Groq, etc.), then handed to the agent as text.
 - **Documents** — auto-downloaded. Small text-readable files (`.txt`, `.md`, `.json`, `.py`, `.csv`, etc.) up to 100KB get inlined into the agent's input so it can read them without a tool call. Larger files are cached locally for the agent's other tools to access.
 - **Button taps** — when the user taps a button the bot sent earlier (clarify choice, command approval, slash-command confirm), the tap is routed directly to the right handler. Stale taps fall back to being treated as regular text input.
 - **Reply context** — when the user replies to a previous message, the agent sees the original text as context. Quoting an image, voice note, video or document (yours or one the bot sent, e.g. a cron-delivered chart) also attaches that file to the turn, so "what is this?" under a quoted image works. Meta's webhook carries only the quoted message id, so this resolves from a local index of recent sends/receives (last 1000 messages per gateway); older quotes arrive without the attachment.
@@ -126411,7 +126689,7 @@ If the model emits tool-call-shaped text instead of a structured call, it usuall
 
 ### STT (voice note transcription) returns empty / "could not transcribe"
 
-Without a Nous Portal sign-in the default is Local Whisper, which installs faster-whisper on the first transcription; if that install is blocked (`security.allow_lazy_installs: false`), install it with `python -c "import pm; pm.sync_venv(['stt-whisper'], explicit=True)"`.  If you're a Nous subscriber, signing in makes the managed gateway the default; you can also pick it explicitly — select **Nous Subscription** for speech-to-text in `hermes tools`, or set it directly:
+The default is local transcription. If its engine is missing and on-demand installs are blocked (`security.allow_lazy_installs: false`), install it with `hermes pm install hermes-asr`.  Nous subscribers can use the managed route instead — select **Nous Subscription** for speech-to-text in `hermes tools`, or set it directly:
 
 ```bash
 hermes config set stt.provider nous
@@ -130712,8 +130990,8 @@ unavailable; WSL is an alternative, not a requirement of the current design.
 - Native Windows ARM64 excludes the `google-chat` SDK extra and
   the openWakeWord engine. Sherpa supports native Windows ARM64 and is the
   automatic wake-word default on that target.
-- Local Faster-Whisper STT is excluded on native Windows ARM64. Use a cloud
-  or command-based STT provider. Porcupine remains a wake-engine alternative.
+- Local speech-to-text (TinyASR) runs natively on Windows ARM64. Of the optional Whisper
+  models only `base` is available there. Porcupine remains a wake-engine alternative.
 
 The platform markers in `pyproject.toml` define the packaged dependency set.
 A general gateway or voice feature claim does not override those markers.
