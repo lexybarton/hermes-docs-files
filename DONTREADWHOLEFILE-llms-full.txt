@@ -1230,6 +1230,8 @@ The restart happens when the gateway is idle: the running gateway keeps serving 
 
 Chat turns show their session key, model and current tool; cron jobs show the job id, name and the process running them (an external restart-safe worker on systemd installs, otherwise the gateway itself). `hermes gateway status` lists the same units while the gateway is draining. To stop waiting, finish or kill the listed work, or start the update with `hermes update --force`, which stops every gateway at once and interrupts that work (see [Gateway downtime during an update](#gateway-downtime-during-an-update)). A second `hermes update --force` cannot cut short an update that is already waiting: that update holds the update lock, so the second one is refused until it finishes.
 
+On Linux and macOS the update also waits like this before it changes any files. During that first wait you can still open Hermes in a terminal: it connects to the running gateway as usual. Once the files are about to change, new connections are refused until the update finishes. The Desktop app is the exception: on the computer being updated it stays closed until the update is done.
+
 The updater's wait is bounded (the `draining (up to …)` figure), the work is not: when that wait runs out on a gateway that is still doing work, the updater and the gateway restart command leave it running and print one line naming what it is still doing. The gateway keeps its restart pending and exits at its first idle moment; its service (systemd, launchd or an external supervisor) then starts it on the new code, and the update's fleet check lists it as `restart pending`, not stale. A gateway started by hand with `gateway run` exits the same way and needs starting again. The pre-swap pause works the same way: it stops nothing that is still working and the update carries on without the pause.
 
 Wedged work does not hold the restart: a chat turn idle past `agent.gateway_timeout`, or a cron run older than the scheduler's in-flight allowance (`max(2 × the job's interval, cron.inflight_max_minutes)`, 30 minutes by default), is excluded from the wait and interrupted by the restart instead.
@@ -3593,7 +3595,7 @@ display:
   busy_input_mode: "steer"   # or "queue" or "interrupt" (default)
 ```
 
-`"queue"` mode prepares a separate follow-up turn. `"steer"` always waits for the next tool-result boundary. The default `"interrupt"` mode responds sooner during model generation while avoiding cancellation of a running tool; a long foreground `terminal` command (a build, a poller) is handed to the background so the agent sees your message right away instead of after the command exits. Use `/stop` when you want to cancel the turn and its foreground work. Unknown values fall back to `"interrupt"`.
+`"queue"` mode prepares a separate follow-up turn. `"steer"` always waits for the next tool-result boundary. The default `"interrupt"` mode responds sooner during model generation while avoiding cancellation of a running tool; a long foreground `terminal` command (a build, a poller) is handed to the background and a blocking `process` wait is released, including ones the agent starts later in the same tool batch, so the agent sees your message right away instead of after the command exits. Use `/stop` when you want to cancel the turn and its foreground work. Unknown values fall back to `"interrupt"`.
 
 `"steer"` has two automatic fallbacks: if the agent hasn't started yet, or if images are attached, the message falls back to `"queue"` behavior so nothing is lost.
 
@@ -5820,6 +5822,8 @@ agent:
 
 The evidence that feeds this guard (which test/lint/build commands ran, which files were edited since) lives in `~/.hermes/verification_evidence.db`. That ledger is only written or created while the guard is enabled; with `verify_on_stop: false` nothing is recorded and an existing file can be deleted freely.
 
+In a git repository a check also remembers what the files contained. Committing checked work keeps the pass. Changing a file afterwards ends it, even when a shell command or another program made the change. Git-ignored files and submodules are not compared this way.
+
 For a user/plugin policy gate at the same point — keep the agent going with your own checks — see the [`pre_verify` hook](https://hermesagent.com/docs/user-guide/features/hooks#pre_verify).
 
 ## Standing Goals (`/goal`)
@@ -6990,7 +6994,7 @@ stt:
   language: "en"               # Global hint; a nonempty provider language wins. Blank falls back to HERMES_LOCAL_STT_LANGUAGE, then auto-detect
   streaming: false             # live partial text while you speak (openai, xai, elevenlabs); see Voice Mode > Live transcription
   cloud_trim_silence: true     # trim long pauses with ffmpeg before uploading to a cloud provider (default: true)
-  cloud_trim_threshold_db: -40 # audio quieter than this counts as silence
+  cloud_trim_threshold_db: -40 # audio quieter than this counts as silence (lowered for quiet recordings)
   cloud_trim_keep_ms: 300      # how much of each pause survives the trim (keeps natural pacing)
   # prompt: "Hermes, Teknium, Nous Research, kanban"   # Static vocabulary hint (see below)
   local:
@@ -7025,6 +7029,14 @@ stt.<provider>.language -> stt.language -> HERMES_LOCAL_STT_LANGUAGE -> no langu
 A blank value means **continue to the next source**, not "force auto-detection". ElevenLabs also accepts `stt.elevenlabs.language_code` as a provider-specific alias. **The global default is `stt.language: "en"`**, so leaving only the provider language blank still resolves to English. To pin another language, set a provider or global language code such as `"zh"`, `"es"`, or `"uk"`.
 
 The default local engine, TinyASR, is the exception: it detects the language of every clip, so it treats the shipped `stt.language: "en"` as "not set". Any other value there, or any value in `stt.local.language` (`"en"` included), pins the language.
+
+**If you speak more than one language**, separate the codes with commas, for example `stt.language: "en, ko"`:
+
+- TinyASR picks among them for every clip, which helps most with short ones.
+- OpenAI's `gpt-transcribe` and `gpt-live-transcribe`, and Gemini, get the whole list.
+- Every other built-in provider takes one language, so it detects the language instead.
+- A `whisper` command on your machine (`local_command`) gets the first one.
+- Command and plugin providers get the text as you wrote it.
 
 Without a request-level plugin hook override:
 
@@ -7064,7 +7076,7 @@ Provider behavior:
 - `openai` uses the OpenAI speech API and reads `VOICE_TOOLS_OPENAI_KEY`.
 - `gemini` uses Gemini Transcribe 1 (`stt.gemini.model`, default `gemini-transcribe-1`) and reads `GEMINI_API_KEY` or `GOOGLE_API_KEY`. `stt.gemini.mode: smart` drops filler words and applies spoken self-corrections; the default `verbatim` keeps every word. `stt.gemini.language` wins over `stt.language`; blank auto-detects.
 
-Cloud providers (groq, openai, mistral, xai, elevenlabs, deepinfra, gemini) get a **pre-upload silence trim** by default when `ffmpeg` is installed: long pauses in a voice note are collapsed client-side before the file uploads, keeping `cloud_trim_keep_ms` of each pause so natural pacing survives. Shorter audio means faster uploads, lower per-audio-minute billing, and fewer silence hallucinations from the remote model. Clips shorter than 12 seconds skip the trim entirely (savings can't matter there, and several providers bill a per-request minimum anyway). The trim is best-effort — if ffmpeg is missing, the trim fails, the clip is mostly silence, or trimming would save less than ~10%, the original file is uploaded untouched. Set `stt.cloud_trim_silence: false` to always upload the original (e.g. when transcribing music or ambient audio through a cloud provider). Command-type and plugin providers never get trimmed audio.
+Cloud providers (groq, openai, mistral, xai, elevenlabs, deepinfra, gemini) get a **pre-upload silence trim** by default when `ffmpeg` is installed: long pauses in a voice note are collapsed client-side before the file uploads, keeping `cloud_trim_keep_ms` of each pause so natural pacing survives. `cloud_trim_threshold_db` is meant for a recording of normal loudness; for a quieter one it drops by as much as the recording is quieter, so soft speech is not cut out as silence. Shorter audio means faster uploads, lower per-audio-minute billing, and fewer silence hallucinations from the remote model. Clips shorter than 12 seconds skip the trim entirely (savings can't matter there, and several providers bill a per-request minimum anyway). The trim is best-effort — if ffmpeg is missing, the trim fails, the clip is mostly silence, or trimming would save less than ~10%, the original file is uploaded untouched. Set `stt.cloud_trim_silence: false` to always upload the original (e.g. when transcribing music or ambient audio through a cloud provider). Command-type and plugin providers never get trimmed audio.
 
 Recordings over the provider's per-request upload limit (25 MB for OpenAI/Groq/DeepInfra, 500 MB for Mistral and xAI, 70 MB for Gemini (inline audio), about 5 GB for ElevenLabs, plus per-model length limits for OpenAI's `gpt-4o-transcribe` family and `whisper-1`) are re-encoded to compact AAC and, if still too large, split at pauses and transcribed piece by piece. See [Long recordings and upload limits](https://hermesagent.com/docs/user-guide/features/voice-mode#long-recordings-and-upload-limits).
 
@@ -14536,6 +14548,13 @@ the agent's steps since the last skill review (default 10); `0` turns the review
 | Short chat (up to 80 messages) | after that turn | after half the interval once you have replied to its work, otherwise after the interval |
 | Long chat | once per interval | after four intervals |
 
+In a short chat, your reply may also be no more than thanks or a question.
+When that is the only reason to look, Hermes first shows the review's model just your own messages and asks
+whether they hold anything worth keeping. If the answer is no, the review is skipped and counts as done. If the question
+fails, the review runs. It also runs without the question when your messages alone would not show everything you said (you
+answered a question from Hermes, sent an image or a very long message, or the chat was compacted), and when you set
+provider routing or request overrides, which the question would not follow.
+
 The review changes a skill only when the chat gives a reason: a correction from you, something it had to find
 out, or a skill that turned out wrong. Changing nothing is a normal outcome.
 
@@ -16099,7 +16118,7 @@ cloud-scale default would never bite. If the window cannot be resolved, a
 conservative 120,000-token fallback applies. Note the key lives under
 `auxiliary:`; a top-level `background_review:` block is not read.
 
-Fork usage is persisted in `session_model_usage` with `task='background_review'`
+Fork usage, and that of the small question that [may come before it](https://hermesagent.com/docs/user-guide/features/skills#when-the-background-review-runs), is persisted in `session_model_usage` with `task='background_review'`
 and a completion line is written to `agent.log`
 (`Background review complete: thread=bg-review calls=… in=… out=… result=…`).
 
@@ -18019,7 +18038,7 @@ Several categories of plugin bypass `plugins.enabled` — they're part of Hermes
 
 | Plugin kind | How it's activated instead |
 |---|---|
-| **Bundled platform plugins** (IRC, Teams, etc. under `plugins/platforms/`) | Auto-loaded so every shipped gateway channel is available. The actual channel turns on via `gateway.platforms.<name>.enabled` in `config.yaml`. |
+| **Bundled platform plugins** (LINE, Teams, etc. under `plugins/platforms/`) | Auto-loaded so every shipped gateway channel is available. The actual channel turns on via `gateway.platforms.<name>.enabled` in `config.yaml`. |
 | **Bundled backends** (image-gen providers under `plugins/image_gen/`, etc.) | Auto-loaded so the default backend "just works". Selection happens via `<category>.provider` in `config.yaml` (e.g. `image_gen.provider: openai`). |
 | **Memory providers** (`plugins/memory/`) | All discovered; exactly one is active, chosen by `memory.provider` in `config.yaml`. |
 | **Context engines** (`plugins/context_engine/`) | All discovered; one is active, chosen by `context.engine` in `config.yaml`. |
@@ -20075,6 +20094,20 @@ creates a new draft, so check the list first. A retry cannot restore a deleted
 or expired routine. The profile keeps an empty marker named by a hash of the
 draft key, not the routine's name, instructions, or schedule.
 
+To make a routine by typing, open **Routines** and write what should happen and when
+in the field at the top, for example `every weekday at 8, summarize my unread mail`.
+Enter opens a new chat with the agent you are using and sends the request. Hermes asks
+for what is missing or suggests it, then shows a card with the name, the time and the
+first run: Enter or **Allow** saves the routine, and it appears in **Routines**. Without a
+connected model or machine nothing is sent, and the text stays in the field. **New routine** opens the form.
+
+To change a routine in words instead of the form, open it in **Routines** and choose
+**Ask agent to edit**. Desktop opens a new chat with that routine's own agent, on
+the machine it lives on, and fills the composer with an unsent request naming the
+routine and its job id, so another agent's routine with the same name is never the
+one changed. Finish the sentence and send it when ready. The request also asks the
+agent to say so, rather than create a new routine, if the job no longer exists.
+
 Pausing prevents automatic fires, not operator overrides: existing
 explicit **Run now** / force-run behavior remains available and can resume and run
 the job. It is not a security boundary against an operator who can run jobs.
@@ -20495,6 +20528,17 @@ policy is rebuilt once as a fresh chat of that client (the Desktop gets its norm
 rebuilt for it. That one turn re-sends the prompt prefix uncached; afterwards the conversation is
 cached like any other chat. A run that is still executing stays read-only until it finishes, and
 a reply from the CLI or TUI keeps the run read-only.
+
+### Replying in a job's chat
+
+A job's chat only ever runs that job. Type a message into one that is not an Inbox item and it
+continues in a new ordinary chat instead: the job's transcript is copied there, your message runs as
+its next turn with your normal model and tools, in the job's `workdir` when it has one, and the job's
+chat keeps a note saying so. The job is not run again, and each message you send from the job's chat
+starts its own new chat, which the Desktop app opens for you. A reply from the CLI or TUI, which
+cannot follow it there, keeps the run read-only, as does a message sent before a gateway restart
+that was still waiting for the job to finish. A message with attachments is refused with a card
+asking you to start a new chat, and so are messages no person typed, such as a `hermes chat -q` run.
 
 ### Bot Chat delivery (`bot-chat`)
 
@@ -24362,6 +24406,16 @@ Default is 250 continuation turns (`goals.max_turns` in `config.yaml`). When the
 
 If you pause at 8/12, `/goal resume` keeps you at 8/12 with four turns left. At 12/12, resuming gives you another 12 turns. `/goal resume 5` explicitly starts a new five-turn round.
 
+### When the model gives no reply
+
+Sometimes a model ends a goal turn with nothing at all, even after the turn's own retries. There is nothing to judge, so the goal pauses after that one turn instead of paying for more of them, and tells you:
+
+```
+⏸ Goal paused — the model ended this turn without a reply. Use /goal resume to try again, /model to switch model, or /goal clear to stop.
+```
+
+Turns that failed or that you stopped keep their own handling, and a background notice the model had nothing to add to does not pause the goal.
+
 ### User messages always preempt
 
 Any real message you send while a goal is active takes priority over the continuation loop. On the CLI your message lands in `_pending_input` ahead of the queued continuation; on the gateway it goes through the adapter FIFO the same way. The judge runs again after your turn — so if your message happens to complete the goal, the judge will catch it and stop.
@@ -25651,7 +25705,7 @@ def my_callback(session_id: str, user_message: str, assistant_response: str,
 | `skill_nudge_interval` | `int` | `skills.creation_nudge_interval` (0 = off) |
 | `memory_nudge_interval` | `int` | `memory.nudge_interval` (0 = off) |
 
-Hermes forks its review when `background_review_enabled and (skill_review_due or memory_review_due)`. The mapping is shared by every callback and cannot be modified.
+Hermes starts its review when `background_review_enabled and (skill_review_due or memory_review_due)`. In a short chat a small model call may then still find [nothing to keep](https://hermesagent.com/docs/user-guide/features/skills#when-the-background-review-runs) and skip it. The mapping is shared by every callback and cannot be modified.
 
 ```python
 def on_post_llm_call(review_signals=None, side_question_token=None, **kwargs):
@@ -26048,7 +26102,7 @@ def my_callback(session_id: str, kind: str, reason: str, **kwargs):
 
 ### `pre_background_review`
 
-Fires once per **automatic** background review (the memory/skill nudges after a turn), after the review fork is built and before it sends any request. It never fires for `/refine`, which the user asked for. Use it to keep skill edits away from models you do not trust to write skills.
+Fires once per **automatic** background review (the memory/skill nudges after a turn), after the review fork is built and before it sends any request. It does not fire when the [question about your messages](https://hermesagent.com/docs/user-guide/features/skills#when-the-background-review-runs) in a short chat has already skipped the review; that question is asked before the fork is built. It never fires for `/refine`, which the user asked for. Use it to keep skill edits away from models you do not trust to write skills.
 
 **Callback signature:**
 
@@ -26961,11 +27015,18 @@ Each time the event fires, Hermes spawns a subprocess for every matching hook (m
   "tool_name":       "terminal",
   "tool_input":      {"command": "rm -rf /"},
   "session_id":      "sess_abc123",
-  "cwd":             "/home/user/project",
+  "cwd":             "/home/user",
   "profile":         "default",
-  "extra":           {"task_id": "...", "tool_call_id": "..."}
+  "extra":           {"task_id": "...", "tool_call_id": "...", "terminal_cwd": "/home/user/project"}
 }
 ```
+
+`cwd` is the folder the hook itself runs in: the one the Hermes process was started from, the same for
+every chat of a gateway. `extra.terminal_cwd` is the session's folder: where its terminal last `cd`'d, else the
+configured workspace, and `null` while neither is known. Use it to find the project (`git -C`), and read a
+`terminal` call's own `workdir` from `tool_input`. With a container, SSH or remote-device terminal it is a
+path on that machine. Hermes never starts a hook there, because the folder may be a repo whose files you
+have not approved.
 
 `profile` names the Hermes agent that fired the hook (`"default"` outside named agents), so one
 script can serve every agent behind a multiplexed gateway; the subprocess also runs with that
@@ -27070,6 +27131,14 @@ hooks:
 ```
 
 A per-entry `fail_closed` (either spelling) overrides the default; a value that is present but not a boolean is a typo, not an opt-out — the entry warns and falls back to the policy. `fail_closed_default: true` never turns a non-blocking event into a blocker: entries on other events inherit the value, still warn that it is ignored there, and fail open exactly as a per-entry `fail_closed: true` on that event would.
+
+### Background helpers
+
+A hook finishes when **its own process** exits. A helper it leaves running in the background (`some-daemon &`) keeps running, even when it still holds the hook's stdout/stderr; the hook's verdict is read from what it printed before exiting, and only the timeout and Ctrl+C paths kill the hook's whole process tree. Redirect a helper's output (`> /dev/null 2>&1`) when you don't want its later writes to land in the hook's pipes, and to keep the event from waiting up to 2 seconds for them.
+
+### Hooks that print a lot
+
+A hook may print as much as it likes: it runs to its own end or its timeout. Hermes keeps the first **16 MiB** of stdout and of stderr and drops the rest, so a runaway hook cannot fill memory. If a `pre_tool_call` or `pre_llm_call` hook's JSON answer itself is larger than that, Hermes cannot read it and blocks, because the answer may have been a veto. An `async_rewake` hook keeps only its newest output.
 
 ### Async rewake: wake an idle session
 
@@ -27317,7 +27386,7 @@ Secrets: prefer `secret_env` (the name of an environment variable, typically set
 
 ### Wire format
 
-Each firing POSTs a JSON body with the same top-level shape as shell hooks' stdin, plus delivery metadata. `profile` names the Hermes agent that emitted the event (`"default"` outside named agents), so receivers behind a multiplexed gateway can tell agents apart:
+Each firing POSTs a JSON body with the same top-level shape as shell hooks' stdin (without `extra.terminal_cwd`), plus delivery metadata. `profile` names the Hermes agent that emitted the event (`"default"` outside named agents), so receivers behind a multiplexed gateway can tell agents apart:
 
 ```json
 {
@@ -27802,7 +27871,7 @@ voice:
 
 This does not change speech recognition, language hints, editable transcription, TTS, tool use, the `auxiliary.voice_chat` model route, or conversation history.
 
-In a Desktop voice conversation, if the model goes quiet before saying anything (a tool starts, or about 0.7 seconds pass), Hermes says one short line itself ("Checking that now.", "Working on it." or "One moment.") so you know it heard you. The lines are synthesized with your TTS voice when the conversation starts (and again after a TTS provider or voice change), so the line plays the moment it is due instead of waiting on synthesis. It does this at most once per turn and never after the model has started talking. After that line, a tool that keeps running for more than 4 seconds with no reply yet gets a short progress line for what it is doing ("Searching the web.", "Reading that page.", "Running a command.", "Still working on it."), at most one every 10 seconds; talking over it cuts it like any reply. A long answer is not read out whole: Voice Chat speaks about the first 60 words (of a list, the intro and the first item; of a table or code, the intro) and then says "The full answer is in the chat."; the live engines do the same and let the voice close it in a sentence or two ("there are three more; the full comparison is in the chat"). Speaking while a turn is still running does not throw that work away: a side question ("what's twelve squared?") or "how's it going?" is handed to the running turn as a note, and the agent answers it in one short sentence and carries on. Only a cancel ("stop", "cancel that", "never mind") interrupts the turn. The agent runtime's own status lines ("Operation interrupted: …") are never read aloud. When speech fails (for example the TTS provider rejects your key), the voice strip says so ("Can't speak replies: ElevenLabs rejected the key.") and the reply stays in the chat as text.
+In a Desktop voice conversation, if the model goes quiet before saying anything (a tool starts, or about 0.7 seconds pass), Hermes says one short line itself ("Checking that now.", "Working on it." or "One moment.") so you know it heard you. The lines are synthesized with your TTS voice when the conversation starts (and again after a TTS provider or voice change), so the line plays the moment it is due instead of waiting on synthesis. They follow the language you speak (the app's languages and Italian), whatever language the app itself is in. It does this at most once per turn and never after the model has started talking. After that line, a tool that keeps running for more than 4 seconds with no reply yet gets a short progress line for what it is doing ("Searching the web.", "Reading that page.", "Running a command.", "Still working on it."), at most one every 10 seconds; talking over it cuts it like any reply. A long answer is not read out whole: Voice Chat speaks about the first 60 words (of a list, the intro and the first item; of a table or code, the intro) and then says "The full answer is in the chat."; the live engines do the same and let the voice close it in a sentence or two ("there are three more; the full comparison is in the chat"). Speaking while a turn is still running does not throw that work away: a side question ("what's twelve squared?") or "how's it going?" is handed to the running turn as a note, and the agent answers it in one short sentence and carries on. Only a cancel ("stop", "cancel that", "never mind") interrupts the turn. The agent runtime's own status lines ("Operation interrupted: …") are never read aloud. When speech fails (for example the TTS provider rejects your key), the voice strip says so ("Can't speak replies: ElevenLabs rejected the key.") and the reply stays in the chat as text.
 
 ### Voice instructions
 
@@ -27831,6 +27900,14 @@ Both `silence_threshold` and `silence_duration` are configurable in `config.yaml
 Say **"stop"** — and nothing else — to end the voice conversation hands-free. The match is deliberately strict: the whole utterance (case-insensitive, surrounding punctuation ignored) must equal a configured phrase, so "stop doing that and try X instead" still reaches the agent normally. Customize the phrase list with `voice.stop_phrases` in `config.yaml` (e.g. `["stop", "goodbye hermes"]`), or set it to `[]` to disable. Phrases can be in any language (e.g. `["отбой", "стоп"]` with `stt.language: ru`). The desktop app honours the same list; while `voice.stop_phrases` is left at its default it also accepts a few English extras ("goodbye", "never mind", "cancel", …), and a customised list replaces them. A voice chat also ends on its own after three consecutive silent cycles (no speech detected).
 
 **Typing** a bare stop phrase while a voice chat is active works the same way on every surface (CLI, TUI, desktop): the message ends the voice chat instead of being sent to the agent. Outside a voice chat, typed "stop" is an ordinary message.
+
+### Room noise is not a turn
+
+Whisper and the cloud speech-to-text engines often write a sentence for a recording in which nobody speaks. When the microphone is open hands-free (Desktop Voice Chat, CLI and TUI voice mode, a Discord voice channel), Hermes first checks the recording with the voice detector that comes with its local engine, whichever engine transcribes. A recording with no speech in it is dropped, and Hermes keeps listening. There is nothing to set up: the detector (about 6 MB), and `ffmpeg` on a machine that has none, are downloaded in the background the first time they are needed, unless `security.allow_lazy_installs` is off for the agent you talk to.
+
+- Only a clear "nobody spoke" drops a recording. Without the detector, or when it cannot tell within 2 seconds, the recording is transcribed as usual.
+- A turn you end yourself (the record key, the Voice Chat button, Mute) is always transcribed. So are dictation, voice notes and audio files.
+- Speech from a television or from other people is speech, so it can still become a turn. Mute the microphone or end the call when you leave the room.
 
 ### Live transcription (streaming STT)
 
@@ -27871,8 +27948,8 @@ The same pipeline runs in the classic CLI, the TUI, and the desktop app. In a de
 
 When Hermes Desktop is connected to a **remote machine**, audio does not need to be relayed through the machine at all. At voice-session start the desktop fetches the active agent's resolved STT/TTS settings (provider, model, language/voice, and credential) from the machine over the authenticated REST channel (`GET /api/audio/voice-config`) and then calls the providers **directly**:
 
-- **Dictation / voice input:** the mic recording goes straight from your desktop to the agent's STT provider; only the resulting *text* is sent to the machine as the prompt.
-- **Spoken replies:** the reply text is already streaming to the desktop over the chat socket, so the desktop synthesizes it locally with the agent's TTS provider and plays it — the connection to the machine never carries audio.
+- **Dictation / voice input:** the mic recording goes straight from your desktop to the agent's STT provider; the resulting *text* is sent to the machine as the prompt. A Voice Chat recording is also sent to the machine, only to check [whether anybody spoke](#room-noise-is-not-a-turn); your words do not wait for a slow connection.
+- **Spoken replies:** the reply text is already streaming to the desktop over the chat socket, so the desktop synthesizes it locally with the agent's TTS provider and plays it — the connection to the machine never carries the spoken reply.
 
 There is nothing to configure on the client: the agent you're talking to is the single source of truth for providers and keys, exactly as if the machine had done the work itself. Keys are held in the desktop's memory for the session only — never written to disk on the client.
 
@@ -29403,6 +29480,12 @@ Every other tool that hands the model an image uses this same decision: browser 
 
 Responses-style backends (for example `openai-codex`) accept only inline JPEG, PNG, GIF and WebP; any other `data:image/*` part makes them reject the **whole** request, and because the part stays in history every later turn fails the same way. Hermes handles this at the send layer: an inline **SVG** is rasterized to PNG when a rasterizer is installed (`cairosvg`, `svglib`+`reportlab`, `rsvg-convert`, or `inkscape` — the same soft dependencies `vision_analyze` uses), so the model still sees the drawing. Without a rasterizer, an SVG — and any other unsupported inline format such as BMP or TIFF — is replaced by a short text placeholder (`[image omitted: image/svg+xml is not a supported image format]`) while the valid images in the same message are still sent.
 
+### Per-request image count limits
+
+Some endpoints cap how many images one request may carry: vLLM's `--limit-mm-per-prompt`, SGLang, Ollama models that take a single image, DeepInfra, Fireworks (60), DashScope (250 data-URIs), and many OpenAI-compatible gateways. Because the whole conversation is re-sent every turn, a session that crosses that cap would otherwise fail on every later message, even a text-only one.
+
+When a provider rejects a request for carrying too many images, Hermes reads the ceiling from the error (or halves the rejected count, again if needed, when the error names none), drops the **oldest** images from that request, and retries. The ceiling is remembered for that provider and model for the rest of the session, so later turns are trimmed before sending and never hit the same rejection. Your newest message always keeps its images, the dropped ones are replaced by a short note in the request, and the saved session history keeps every image. If your newest message alone carries more images than the provider accepts, the error is shown at once instead of being retried.
+
 ### Native embeds ride the session: `vision.embed_target_bytes` and `vision.max_calls_per_image`
 
 A native `vision_analyze` result bakes the image into the tool result, and that result is re-sent on every later API call of the session. Two `config.yaml` keys bound the recurring cost:
@@ -30770,7 +30853,7 @@ connected. An enabled platform can correctly show **Messaging gateway stopped**.
 | LINE | — | ✅ | ✅ | — | — | ✅ | — |
 | ntfy | — | — | — | — | — | — | — |
 | Raft (Labs plugin) | — | — | — | — | — | — | — |
-| IRC | — | — | — | — | — | — | — |
+| IRC (Labs plugin) | — | — | — | — | — | — | — |
 | Buzz | — | ✅ | — | ✅ | — | — | — |
 | SimpleX (Labs plugin) | ✅ | ✅ | ✅ | — | — | ✅ | — |
 | A2A (agent-to-agent) | — | — | — | — | — | — | — |
@@ -31442,7 +31525,8 @@ Hermes confirms immediately:
 
 Each `/bg` prompt spawns a **separate agent instance** that runs asynchronously:
 
-- **Isolated session** — the background agent has its own session with its own conversation history. It has no knowledge of your current chat context and receives only the prompt you provide.
+- **Isolated session** — the background agent has its own session with its own conversation history. It has no knowledge of your current chat context and receives only the prompt you provide, with anything attached to that message.
+- **Voice notes and files** — sent with `/bg`, they reach the background agent as they would in a normal message: a voice note is transcribed, a picture described, and any other file named by its path. On platforms that allow a caption on a voice note, a bare `/bg` as the caption makes the recording itself the prompt. On Discord and Slack, any audio file sent with `/bg` is transcribed too. Files on a message you reply to are passed along and marked as not yours.
 - **Same configuration** — inherits your model, provider, toolsets, reasoning settings, and provider routing from the current gateway setup.
 - **Non-blocking** — your main chat stays fully interactive. Send messages, run other commands, or start more background tasks while it works.
 - **Result delivery** — when the task finishes, the result is sent back to the **same chat or channel** where you issued the command, prefixed with "✅ Background task complete". If it fails, you'll see "❌ Background task failed" with the error.
@@ -31918,7 +32002,7 @@ Defaults to `false`. Only platforms whose adapter implements `delete_message` ho
 - [SimpleX Chat](https://hermesagent.com/docs/user-guide/messaging/simplex) (Hermes Labs plugin)
 - [Open WebUI + API Server](https://hermesagent.com/docs/user-guide/messaging/open-webui)
 - [Raft](https://hermesagent.com/docs/user-guide/messaging/raft) (Hermes Labs plugin)
-- [IRC Setup](https://hermesagent.com/docs/user-guide/messaging/irc)
+- [IRC](https://hermesagent.com/docs/user-guide/messaging/irc) (Hermes Labs plugin)
 - [Buzz Setup](https://hermesagent.com/docs/user-guide/messaging/buzz)
 - [A2A (Agent-to-Agent) Setup](https://hermesagent.com/docs/user-guide/messaging/a2a)
 - [Webhooks](https://hermesagent.com/docs/user-guide/messaging/webhooks)
@@ -40283,7 +40367,7 @@ echo -e "FROM qwen2.5-coder:32b\nPARAMETER num_ctx 64000" > Modelfile
 ollama create qwen2.5-coder-64k -f Modelfile
 ```
 
-**You cannot set context length through the OpenAI-compatible API** (`/v1/chat/completions`). It must be configured server-side or via a Modelfile. This is the #1 source of confusion when integrating Ollama with tools like Hermes.
+**You cannot set context length through the OpenAI-compatible API** (`/v1/chat/completions`). It must be configured server-side or via a Modelfile. This is the #1 source of confusion when integrating Ollama with tools like Hermes. Hermes asks for the model's full window on every request, but Ollama's `/v1` route drops that field, so the model loads at the server's default and long prompts are cut silently. After a model's first reply Hermes reads the window Ollama really loaded from `/api/ps` and warns you once if it is smaller. It changes nothing else.
 
 **Verify your context is set correctly:**
 
@@ -49898,13 +49982,13 @@ hermes-agent/
 │
 ├── plugins/platforms/        # Bundled platform plugins: telegram, discord, slack,
 │                             #   whatsapp, matrix, mattermost, email,
-│                             #   irc, line, teams, google_chat, a2a,
+│                             #   line, teams, google_chat, a2a,
 │                             #   buzz, ntfy, photon, whatsapp_cloud,
 │                             #   signal, bluebubbles
 │                             #   (Catalog plugins, installed separately:
 │                             #    official: feishu, weixin, homeassistant, and
 │                             #    qqbot (installed by default);
-│                             #    Hermes Labs: sms, simplex, yuanbao, dingtalk, wecom, raft)
+│                             #    Hermes Labs: sms, irc, simplex, yuanbao, dingtalk, wecom, raft)
 │
 ├── acp_adapter/              # ACP server (VS Code / Zed / JetBrains)
 ├── cron/                     # Scheduler (jobs.py, scheduler.py)
@@ -52615,13 +52699,12 @@ plugins/platforms/                  # plugin-packaged adapters (one dir each)
 ├── matrix/adapter.py       # Matrix via mautrix (optional E2EE)
 ├── mattermost/adapter.py   # Mattermost WebSocket API
 ├── email/adapter.py        # Email via IMAP/SMTP
-├── line/adapter.py         # LINE Messaging API
+├── line/adapter.py         # LINE Messaging API (canonical scoped-lock example)
 ├── teams/adapter.py        # Microsoft Teams
 ├── signal/adapter.py       # Signal via signal-cli HTTP daemon (SSE + JSON-RPC)
-├── irc/adapter.py          # IRC (canonical scoped-lock example)
 ├── bluebubbles/adapter.py  # Apple iMessage via BlueBubbles macOS server
 └── …                       # google_chat, ntfy, photon, a2a, …
-                            # (feishu, sms, weixin, qqbot, homeassistant, dingtalk, simplex,
+                            # (feishu, sms, irc, weixin, qqbot, homeassistant, dingtalk, simplex,
                             #  wecom, yuanbao, raft ship as catalog plugins)
 
 gateway/platforms/                  # core base + HTTP ingress adapters
@@ -55531,7 +55614,7 @@ ctx.register_platform(
 
 Why this hook is necessary: the live adapter is only reachable through `_gateway_runner_ref()`, which returns `None` outside the gateway process, so without `standalone_sender_fn` the cron-side send fails with `No live adapter for platform '<name>'`. The bundled platforms use this same hook: Telegram's out-of-process sender (`hermes send`, the `send_message` tool, standalone cron delivery) is `plugins/platforms/telegram/standalone.py::standalone_send` and Signal's is `plugins/platforms/signal/standalone.py`; core reaches them only through the platform registry.
 
-The function receives the same `pconfig` and `chat_id` that the live adapter would, plus optional `thread_id`, `media_files`, and `force_document` keyword arguments. Optional keywords added later are forwarded only to a sender that declares them (by name or through `**kwargs`), so a sender written to the signature above keeps working: `notify=True` (cron's `cron.delivery.notify`: this delivery should ring even under a quiet notification mode) is one; Telegram's sender takes it. Returning `{"success": True, "message_id": ...}` is treated as a successful delivery; returning `{"error": "..."}` surfaces the message in cron's `delivery_errors`. Exceptions raised inside the function are caught by the dispatcher and reported as `Plugin standalone send failed: <reason>`. Reference implementations live in `plugins/platforms/{irc,teams,google_chat}/adapter.py`.
+The function receives the same `pconfig` and `chat_id` that the live adapter would, plus optional `thread_id`, `media_files`, and `force_document` keyword arguments. Optional keywords added later are forwarded only to a sender that declares them (by name or through `**kwargs`), so a sender written to the signature above keeps working: `notify=True` (cron's `cron.delivery.notify`: this delivery should ring even under a quiet notification mode) is one; Telegram's sender takes it. Returning `{"success": True, "message_id": ...}` is treated as a successful delivery; returning `{"error": "..."}` surfaces the message in cron's `delivery_errors`. Exceptions raised inside the function are caught by the dispatcher and reported as `Plugin standalone send failed: <reason>`. Reference implementations live in `plugins/platforms/{ntfy,teams,google_chat}/adapter.py`.
 
 ## Surfacing Env Vars in `hermes config`
 
@@ -55662,7 +55745,7 @@ See `plugins/platforms/line/adapter.py` for the full LINE postback implementatio
 
 ### Reference Implementations (Plugin Path)
 
-See `plugins/platforms/irc/` in the repo for a complete working example — a full async IRC adapter with zero external dependencies. `plugins/platforms/teams/` covers Bot Framework / Adaptive Cards, `plugins/platforms/google_chat/` covers OAuth-based REST APIs, and `plugins/platforms/line/` covers webhook-driven Messaging APIs with platform-specific slow-LLM UX.
+See `plugins/platforms/ntfy/` in the repo for a small complete adapter. The [`irc` Hermes Labs plugin](https://github.com/NousResearch/hermes-labs-plugins/tree/main/irc) is a full async adapter on the standard library alone. `plugins/platforms/teams/` covers Bot Framework / Adaptive Cards, `plugins/platforms/google_chat/` covers OAuth-based REST APIs, and `plugins/platforms/line/` covers webhook-driven Messaging APIs with platform-specific slow-LLM UX.
 
 ---
 
@@ -55930,7 +56013,7 @@ async def disconnect(self) -> None:
 | `plugins/platforms/bluebubbles/adapter.py` | REST + webhook | Medium | Simple REST API integration |
 | `weixin/adapter.py` in [hermes-official-plugins](https://github.com/NousResearch/hermes-official-plugins/tree/main/weixin) | Long-poll + CDN | High | Media handling, encryption |
 | `wecom/callback_adapter.py` in [hermes-labs-plugins](https://github.com/NousResearch/hermes-labs-plugins/tree/main/wecom) | Callback/webhook | Medium | HTTP server, AES crypto, multi-app |
-| `plugins/platforms/irc/adapter.py` | Long-poll + IRC protocol | High | Full-featured plugin adapter with scoped token lock |
+| [`irc` Hermes Labs plugin](https://github.com/NousResearch/hermes-labs-plugins/tree/main/irc) | Socket + IRC protocol | High | Full-featured plugin adapter with scoped token lock |
 
 Source: https://hermesagent.com/docs/developer-guide/adding-platform-adapters
 
@@ -59096,7 +59179,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/backup import <archive.tar.gz> [--name <name>]` | **CLI only.** Install an agent archive as a new agent, inferring the name from the archive unless `--name` is given. Refuses to overwrite an existing agent and cannot import as `default`. Creates a shell wrapper when the name is free. See [Export and import an agent file](https://hermesagent.com/docs/user-guide/profile-distributions#export-and-import-a-profile-file). |
 | `/statusbar` (alias: `/sb`) | Toggle the context/model status bar on or off. `/statusbar battery [on\|off\|status]` toggles a color-coded battery read-out as the first status-bar element (off by default; no-op without a battery). `/statusbar indicator [kaomoji\|emoji\|unicode\|ascii]` (CLI-only) picks the TUI busy-indicator style. |
 | `/voice [on\|off\|tts\|status]` | Toggle CLI voice mode and spoken playback. Recording uses `voice.record_key` (default: `Ctrl+B`). |
-| `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. |
+| `/yolo [on\|off]` | Toggle YOLO mode — skip all dangerous command approval prompts. |
 | `/approvals [manual\|smart\|off\|preapproved]` | Show or set the persistent dangerous-command approval mode. `preapproved` applies to this chat only: prompts are refused at once and listed (see [Preapproved-only chats](https://hermesagent.com/docs/user-guide/security#preapproved-only-chats-approvals-preapproved)). |
 | `/footer [on\|off\|status]` | Toggle the gateway runtime-metadata footer on final replies (shows model, context %, and cwd). |
 | `/busy [queue\|steer\|interrupt\|status]` | Control what happens when you message while Hermes is working — queue the new message, steer mid-turn, or interrupt immediately. Works in the CLI and messaging gateway. |
@@ -59299,7 +59382,7 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 | `/platforms [list\|pause <name>\|resume <name>]` | Status of every adapter (bare or `list`); `pause <name>` stops retrying an adapter that is already failing, `resume <name>` re-queues a paused one. A connected adapter cannot be paused. |
 | `/reload mcp` | Reload MCP servers from config and re-probe tool availability (asks first: it invalidates the prompt cache). Bare `/reload` lists both subcommands. |
 | `/verbose [off\|new\|all\|verbose\|log]` | Cycle tool progress display, or set it with a mode word. **Off by default on messaging** — enable with `display.tool_progress_command: true` in `config.yaml`. |
-| `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. Turning it on takes a gateway admin in a DM or per-user session; it is refused in shared chats and threads. |
+| `/yolo [on\|off]` | Toggle YOLO mode — skip all dangerous command approval prompts. Turning it on takes a gateway admin in a DM or per-user session; it is refused in shared chats and threads. |
 | `/approve [N\|all] [session\|always]` | Approve and execute a pending dangerous command. `session` approves for this session only; `always` adds to permanent allowlist. With several commands waiting, a plain `/approve` approves none of them: it answers with a numbered list, and `/approve 2` or `/approve all` picks from it. |
 | `/deny [all] [reason]` | Reject the oldest pending dangerous command; `/deny all` rejects every pending one. An optional one-line reason is relayed back to the agent. |
 | `/update` | Update Hermes Agent to the latest version. |
@@ -60642,17 +60725,19 @@ See [the ntfy messaging guide](https://hermesagent.com/docs/user-guide/messaging
 
 ### IRC
 
-Connect Hermes to an IRC server. No external dependencies. See [the IRC messaging guide](https://hermesagent.com/docs/user-guide/messaging/irc).
+Connect Hermes to an IRC server. Read by the `irc` Hermes Labs plugin; see [IRC](https://hermesagent.com/docs/user-guide/messaging/irc).
 
 | Variable | Description |
 |----------|-------------|
-| `IRC_SERVER` | IRC server hostname (e.g. `irc.libera.chat`). Required. |
+| `IRC_SERVER` | IRC server hostname (e.g. `irc.example.org`). Required. |
 | `IRC_CHANNEL` | Channel(s) to join (e.g. `#hermes`); comma-separate for multiple. Required. |
 | `IRC_NICKNAME` | Bot nickname (default: `hermes-bot`). Required. |
 | `IRC_PORT` | Server port (default: `6697` with TLS, `6667` without). |
 | `IRC_USE_TLS` | Use TLS (`true`/`false`; default `true` on port 6697). |
 | `IRC_SERVER_PASSWORD` | Server password for the `PASS` command (optional). |
 | `IRC_NICKSERV_PASSWORD` | NickServ password for automatic IDENTIFY on connect (optional). |
+| `IRC_SASL_USERNAME` | Account for SASL PLAIN login (default: the nickname). |
+| `IRC_SASL_PASSWORD` | Password for SASL PLAIN login before registration (optional). |
 | `IRC_ALLOWED_USERS` | Comma-separated nicks allowed to talk to the bot. |
 | `IRC_ALLOW_ALL_USERS` | Allow anyone in the channel to talk to the bot (dev only). |
 | `IRC_HOME_CHANNEL` | Channel for cron / notification delivery (defaults to `IRC_CHANNEL`). |
@@ -67796,6 +67881,7 @@ host.state.busy             // ReadableAtom<boolean>  focused chat is working af
 host.state.busyBySession    // ReadableAtom<Record<string, boolean>>  runtime id → mid-turn
 host.state.focusedSessionId // ReadableAtom<string | null>  (runtime id of the FOCUSED session — tile-aware; prefer for session.* RPC)
 host.state.focusedSessionProfile // ReadableAtom<string>  (owner profile of the focused chat — same value as `profile`)
+host.state.focusedSessionOwner // ReadableAtom<{ connectionId, profile } | null>  (machine and agent of the focused chat)
 host.state.focusedStoredSessionId // ReadableAtom<string | null>  (durable id — navigation / session-list matching)
 host.state.focusedUsage     // ReadableAtom<UsageStats | null>  (live streamed usage of the focused session, no RPC needed)
 host.state.cwd              // ReadableAtom<string>
@@ -67808,9 +67894,13 @@ host.state.viewport         // ReadableAtom<{ width, height, narrow }>
 
 `profile` names the agent the plugin is being used for: the owner of the focused
 chat, or a draft's agent, else the window's own agent. It follows focus live, and
-`ctx.rest` / `ctx.socket` go to that same agent's backend. It is not the socket's
-home. One backend serves every agent, so opening another agent's chat leaves the
-socket where it was. A plugin that fences work to the socket reads
+`ctx.rest` / `ctx.socket` always go to that same agent's backend. The machine is
+`focusedSessionOwner?.connectionId`, else `connectionId`; key anything you cache from
+`ctx.rest` by both. `focusedSessionOwner` is null when no single machine is known for
+the chat. If several machines or agents claim it, `profile` and `ctx.rest` both mean
+the window's own agent. A list refresh or a compression of the chat in front does not
+change the value. `profile` is not the socket's home. One backend serves every
+agent, so opening another agent's chat leaves the socket where it was. A plugin that fences work to the socket reads
 `gatewayProfile` with `connectionId` and `gateway`. Your plugin's desktop half is
 app-level, so the app runs one copy of it whichever agent is on screen. When an
 agent has a different version installed, the Plugins page says so and offers
@@ -67864,6 +67954,8 @@ host.openWorkspace(id, { render, title?, minWidth?, onClose?, approvalScope?, co
                                            //   the statusbar instead of the active profile's mode.
                                            //   conversation: true makes opening it take over as the
                                            //   conversation being worked in, as opening a chat does
+host.setWorkspaceTitle(paneId, title)      // rename the open pane `plugin-workspace:<id>`: its tab
+                                           //   takes the title where it is, nothing is fronted
 host.publishWorkspaceAgent(paneId, { connectionId, profile })
                                            // the agent New chat starts while pane
                                            //   `plugin-workspace:<id>` is in front; returns the
@@ -68385,6 +68477,7 @@ type DesktopSettingValues = {
   'reasoning.collapsedByDefault': boolean
   sessionListDensity: 'compact' | 'comfortable' | 'detailed'
   tabStripDefault: 'auto' | 'always' | 'never'
+  'turnWorkFold.v1': boolean // Appearance → Fold finished turns into one line
 }
 host.settings.get<K extends DesktopSettingKey>(key: K): DesktopSettingValues[K]
 host.settings.set<K extends DesktopSettingKey>(key: K, value: DesktopSettingValues[K]): void
@@ -68845,14 +68938,16 @@ register(ctx) {
   that disconnects AFTER receiving the request may still be running it, so the
   call is not passed on: it ends `reason="unanswered"`.
 - `windowServesProfile` is true when the chat belongs to the (connection,
-  profile) your `ctx.rest` calls go to; `windowShowsSession` is true only when
-  it does AND this window shows the chat. Decline a request whose
+  profile) your `ctx.rest` calls go to, the agent of the chat in front;
+  `windowShowsSession` is true only when it does AND this window shows the chat. Decline a request whose
   `windowServesProfile` is false, so a background profile's chat never acts on
   the foreground profile's data.
 - `signal` aborts when the Python side stops waiting (the turn was stopped or
-  the deadline passed), or when this window switches to another profile or
-  gateway (`ctx.rest` would then reach the new one); its answer is no longer
-  read, so stop the work and check `signal.aborted` before each `ctx.rest` write.
+  the deadline passed), or when another agent's chat comes to the front or this
+  window switches to another profile or gateway (`ctx.rest` would then reach the
+  new one). Its answer is never sent, even when the handler ignores the signal: the
+  Python side gets `reason="unanswered"` at once and no other window runs it. Stop
+  the work and check `signal.aborted` before each `ctx.rest` write.
 - No answer at all (no window attached, every one declined, the turn stopped,
   the deadline passed) is `reason="unanswered"` on the Python side. The request
   is never replayed to a window that reconnects.
@@ -69158,12 +69253,17 @@ just desktop-rig shoot scripts/desktop_rig/scenarios/about_updates.py \
 # older attempt left behind
 just desktop-rig publish --legs main,head
 
-just desktop-rig down          # stop the newest run (or --run <id>)
+just desktop-rig down --run "$run"  # stop your run (always pass the id `up` printed)
 just desktop-rig status        # live runs; --all includes stopped ones
 just desktop-rig gc --days 7   # drop cached trees and run dirs unused for 7 days
 ```
 
 `up` runs `down` on its own failure, so a half-started run leaves nothing behind.
+
+Parallel lanes share the rig on one host, so `down` never guesses: without `--run` it stops a run
+only when it is the single live one and this checkout started it (a run still building in `up`
+counts as live). Otherwise it lists each live run's id, age, owning checkout and legs, and asks for
+`--run <id>`.
 
 ## Scenarios
 
@@ -69806,7 +69906,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/wake` | refused | HermesCLI._handle_wake_command | local | action: wake | slash.exec: refused | client-local (cli_only) |
 | `/whoami` | read | HermesCLI._handle_whoami_command | slash.exec | slash.exec | slash.exec |  |
 | `/worktree` | refused | HermesCLI._handle_worktree_command | slash.exec: refused | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
-| `/yolo` | control | HermesCLI._toggle_yolo | config.set | action: yolo | slash.exec | per-session setting (gateway handler) |
+| `/yolo` | control | HermesCLI._cmd_yolo | config.set | action: yolo | slash.exec | per-session setting (gateway handler) |
 
 Source: https://hermesagent.com/docs/developer-guide/gateway-command-parity
 
@@ -78490,7 +78590,8 @@ def canvas_tool(args, *, session_id=None, **_):
 
 - It returns the JSON value the handler returned, or raises `PluginClientRequestError`:
   `reason == "unanswered"` when no window answered (none attached, every attached one declined or has
-  the desktop half off, the turn was stopped, or `timeout` passed; once every viewer declined it raises
+  the desktop half off, the window that took it moved to another agent, the turn was stopped, or
+  `timeout` passed; once every viewer declined it raises
   at once) and `reason == "failed"` when the handler threw (the message is its error). There is no
   fallback value. Under `plugins.isolation: host` the same class and `reason` reach your code.
 - It blocks the calling thread; call it from a tool handler or a worker thread, never from the gateway
@@ -79032,7 +79133,7 @@ optional_env:
     password: false
 ```
 
-**Full guide:** [Adding Platform Adapters](https://hermesagent.com/docs/developer-guide/adding-platform-adapters) — complete `BasePlatformAdapter` contract, message routing, auth gating, setup wizard integration. Look at `plugins/platforms/irc/` for a stdlib-only working example.
+**Full guide:** [Adding Platform Adapters](https://hermesagent.com/docs/developer-guide/adding-platform-adapters) — complete `BasePlatformAdapter` contract, message routing, auth gating, setup wizard integration. Look at `plugins/platforms/ntfy/` for a small working example.
 
 ### Memory provider plugins — add a cross-session knowledge backend
 
@@ -79718,7 +79819,10 @@ the same file. The README at the pinned commit renders there by default, and
    `window.hermesDesktop` bridge calls and on the app's markup selected any
    other way (`[data-slot]`, `[data-tree-*]` in CSS text or `closest()`); a
    plugin that needs a capability the SDK lacks asks for an SDK hook instead
-   of patching around it.
+   of patching around it. It also refuses an entry the app could never load:
+   JavaScript that does not parse (`desktop syntax`, with the line and the
+   reason), or an import of any other module, a file beside the entry included
+   (`desktop imports`).
 9. **No runtime overrides of Hermes core.** A listed plugin extends Hermes only
    through public surfaces: the Python SDK (`hermes_sdk`); for plugins still on
    `register(ctx)`, hooks, middleware, provider profiles and the other
@@ -81956,6 +82060,7 @@ class FailoverReason(StrEnum):
     payload_too_large = 'payload_too_large'
     image_too_large = 'image_too_large'
     image_corrupt = 'image_corrupt'
+    too_many_images = 'too_many_images'
     model_not_found = 'model_not_found'
     provider_policy_blocked = 'provider_policy_blocked'
     data_policy_denied = 'data_policy_denied'
@@ -88322,10 +88427,19 @@ CaptureResult(
     image_mime_type: Optional[str] = None,
     note: str = '',
     ax_max_elements: int = 0,
+    ax_truncated: bool = False,
 )
 ```
 
 See [`UIElement`](https://hermesagent.com/docs/developer-guide/plugins/sdk/providers#uielement).
+
+### CaptureResult.walk_note
+
+Why `elements` may not be every control; empty when the walk finished.
+
+```python
+CaptureResult.walk_note: str
+```
 
 ## ComputerUseBackend
 
@@ -98320,6 +98434,19 @@ timeouts are explicitly rejected until Hermes can
 support them without weakening isolation. Use `allowed_toolsets` to narrow a
 child; Hermes's existing unsafe-tool block remains enforced.
 
+A wrong `allowed_toolsets` list raises `SubagentLifecycleError` before any child
+is built, so it costs no model call:
+
+- an unknown name, with the closest real one
+  (`Unknown toolsets: fiel (did you mean 'file'?)`);
+- a toolset the parent session does not have enabled, by name;
+- a list whose toolsets are all disabled or unavailable in this session, when the
+  child would start with no tool at all.
+
+Under the default `delegation.inherit_mcp_toolsets: true` the child also gets the
+parent's MCP toolsets, as a narrowed `delegate_task` child does. If those are the
+only tools it gets, it still starts and Hermes logs a warning.
+
 ## Routing
 
 Children follow the `delegation` config (`provider`, `model`, `base_url`,
@@ -106356,14 +106483,13 @@ The desktop's Grok Voice engine (`voice.voice_chat_mode: grok-live`) mints its s
 | Tool | Model | Notes |
 |------|-------|-------|
 | Chat | `grok-4.6` | Default; pinned to the top of the OAuth picker |
-| Chat | `grok-build-0.1` | Coding-oriented Grok Build model |
 | Chat | `grok-4.3` | Previous generation |
 | Chat | `grok-4.20-0309-reasoning` | Reasoning variant |
 | Chat | `grok-4.20-0309-non-reasoning` | Non-reasoning variant |
 | Chat | `grok-4.20-multi-agent-0309` | Multi-agent variant |
 | Image | `grok-imagine-image` | Default; ~5–10 s |
 | Image | `grok-imagine-image-2.0` | Typography/layout-aware; strongest quality; ~10–20 s |
-| Image | `grok-imagine-image-quality` | Higher fidelity; ~10–20 s |
+| Image | `grok-imagine-image-quality` | Retired Nov 2, 2026 — xAI serves it as 2.0 at low quality; `hermes migrate xai` rewrites it |
 | Video | `grok-imagine-video` | Text-to-video |
 | Video | `grok-imagine-video-1.5-preview` | Image-to-video; dated alias `grok-imagine-video-1.5-2026-05-30` |
 | TTS | (default voice) | xAI `/v1/tts` endpoint |
@@ -110103,7 +110229,7 @@ In the default **Redesigned interface** (Desktop and Webapp), your agents live i
 
 - **Click an agent** to land in its chat — every agent has a canonical, persistent **Bot Chat** conversation that is created (and pinned) the moment the agent is born. Clicking the agent's name or avatar in the **Agents** sidebar (or its row in the classic **Bots** tab) always opens that Bot Chat, even when you have other tabs open for the agent; those tabs stay open beside it, and in the redesigned sidebar ordinary side chats nest underneath the agent card. In the tab strip the Bot Chat is captioned with the agent's name, so two open agents are told apart at a glance.
 - **Open recent session** — right-click an agent (or open its **⋯** menu in the redesigned sidebar) → **Open recent session** to jump to its most recently active ordinary conversation — a cron run, a delegated job, a side thread — as a tab beside the Bot Chat. Clicking the agent itself never changes; an agent with no other conversation yet just opens its Bot Chat.
-- **Activity & filters** — in the redesigned sidebar, use the sidebar filter menu and live status marks on agent cards to spot active or waiting agents. In the classic **Bots** tab, the **Active now** filter includes the owner of the focused live turn, agents that wrote within the last 90 seconds, and agents with a recent worker heartbeat (a connected gateway alone does not mean an agent is working).
+- **Activity & filters** — in the redesigned sidebar, use the sidebar filter menu and live status marks on agent cards to spot active or waiting agents. A card also says when the agent's own Bot Chat is working, needs you or holds a reply you have not read, and only the card of the chat on screen is highlighted. After you restart the app it shows the chat count again until something new happens in that Bot Chat. In the classic **Bots** tab, the **Active now** filter includes the owner of the focused live turn, agents that wrote within the last 90 seconds, and agents with a recent worker heartbeat (a connected gateway alone does not mean an agent is working).
 - **Search** filters the sidebar or roster as you type.
 - **Hide an agent** — hiding is display-only: `@mentions` still resolve, group-chat memberships are untouched, and routines keep running.
   - **Redesigned sidebar:** open the agent's menu (**⋯** or right-click) → **Hide from chat list**. Hidden agents move into a collapsible **Hidden agents** drawer at the bottom of the **Agents** section (showing an attention dot when a hidden agent needs approval, input, or has unread/failed activity); expand it and click **Show** to bring one back.
@@ -110238,6 +110364,7 @@ Use the **Move up** and **Move down** arrows beside a room to choose its positio
 - **One visible conversation.** Public messages and each member's reply stay readable in arrival order, with the speaker's name and timestamp. Starting another topic does not collapse earlier replies. **Reply in thread** continues that topic without reordering the room; **Activity** is a secondary status view, not a replacement for messages. Private Bot Chats remain separate.
 - Your message triggers up to **three serial rounds** of member turns. @-mentioned agents respond (everyone responds when nobody is mentioned); each agent replies briefly or passes, and the room settles when a full round stays silent.
 - Teammates can hand off to the primary agent with `@hermes`, including in older saved rooms; agents on other machines keep their device-qualified tags (for example, `@default-vera`).
+- **A group chat shows each agent by its current name**, the one the Agents list shows, also in group chats made before you named or renamed it. Its `@handle` in that group stays as it was: the mention list shows the name beside the handle it inserts. If two members would read alike, both show their handle too: `Alex (@writer)`. An agent whose profile itself was renamed, or on a machine you are not connected to, keeps the name or handle the group chat was made with.
 - Agents pull each other in with `@name`, and escalate real judgment calls to you with `@user` — the group row shows a **needs you** badge when that happens. Pending questions and command approvals also light that badge; resolving the last prompt clears only prompt attention, not an independent mention. A command approval in the room answers on the click itself — `once`, `session`, `always` or `deny` sends at once, with no second button to find. Prompts follow a renamed room, while disbanding retires them even if a member's in-flight poll arrives later.
 - Hard caps (10 messages per send, 3 rounds) keep rooms from spinning. On a gateway-owned room the cap pauses the discussion instead of ending it: the room shows **Paused after N messages** with **Continue** (one more budget of rounds and messages for the same discussion, up to 5 times, still available after a gateway restart) and **Stop**. Sending a new message in that thread also moves on.
 - **Who answers a message that names nobody** is a Room settings choice on gateway-owned rooms: **Everyone** (the default), a **lead** that hands the message on, or **Pick who answers automatically**. The automatic choice makes one short tool-less model call over the room purpose and notes, each member's role (its agent description) and the last few messages, and the room shows **Assigned to X** above the replies. @mentions, `@all`/`@everyone`, scheduled posts and replies inside an existing thread never reach that call, and a failed or unreadable answer falls back to everyone. Route the call to a cheap model with `auxiliary.group_router` (`hermes model` → auxiliary → Group router).
@@ -110956,6 +111083,7 @@ The center of the app. You get:
 - **Suggested next prompt** — after a reply, the empty composer can show a dim guess at your next message with a **Tab** badge. **Tab**, **→** or clicking the badge fills it in as an editable draft; it is never sent for you. Typing hides it and **Esc** dismisses it until the next reply. It costs one extra request per turn on the chat's own model, which reuses the turn's prompt cache, and is skipped when the provider reports no cache reads or the model runs on a local server, where the guess would occupy the model while you type your next message (and backs off to every 10th turn after 20 unused guesses in a row). Turn it off with `display.prompt_suggestions: false`.
 - **Drag-and-drop files** anywhere in the chat area to attach them to your next message.
 - **Independent background drafts** — hidden chat tabs can update their drafts without moving the caret or selection in the visible composer.
+- **A chat that falls behind catches up on its own** — one chat can miss updates while the connection looks fine because other chats keep it busy. The app then fetches just that chat's missing updates, in order. A reply that has gone quiet is checked after about 12 seconds; one that is only taking its time is left alone. Your message is never sent again.
 - **Unsent drafts survive a lost session** — a draft you typed into a chat whose session no longer exists (deleted elsewhere, or a stale tab after an agent rename or wiped backend) is carried into the fresh chat the app falls back to, with an inline **Restored your unsent message** strip above the input. **Undo** puts the text back where it was; nothing is sent, navigated, or focused on your behalf, and the strip appears once per lost draft.
 - **Directive chip actions** — hover an actionable reference (such as a URL) to reveal its action pill. A short grace period lets you move from the chip to the pill before it dismisses. The pill stays available while you move within it; after leaving, unrelated pointer movement does not delay dismissal. Clicking its action preserves the draft selection.
 - **Library views** — **Grouped** shows a sample of each kind. **List** puts everything in one timeline, and **Grid** uses cards. Sort by newest, oldest or name. **Filters** narrows results by date or chat, with agent and machine choices when more than one is available. These controls only affect indexed results.
@@ -110976,6 +111104,7 @@ The center of the app. You get:
 - **New tabs and sign-in popups in the in-app Browser** — a link that asks for a new tab opens one beside the page you're on, in the same chat, and the first page stays as it was. **Ctrl/Cmd+click** or a middle-click sends any link to your system browser instead. **Shift+click** a web link in a chat to open it in a new in-app tab rather than replacing the open page. Sign-in popups open as a small window that shares the page's sign-ins, shows the site's address in its title, and closes with its tab. If that page needs a browser password, or runs on your own computer or network with an untrusted certificate, the popup steps aside and the tab that opened it asks, naming the popup's site; the popup then goes on where it was. If that tab is not on screen, or nobody may accept the certificate, the popup's page opens as a tab of its own instead, which asks or explains why. A page can only open something when you click or press a key in it, once per click, and an ad inside the page can't use a click you made elsewhere on it. A Browser popped out into its own window sends new-tab links to your system browser.
 - **Leaving a page with unsaved text** — when a page in the in-app Browser says it has unsaved changes, going to another address, Back, Forward, Reload, a link in the page and closing its tab ask **Leave this page?** first. **Stay** keeps the page and what you typed; **Leave** goes on with what you asked for. When Hermes tries to leave such a page, the page stays, Hermes is told so, and you see the question if the page is on screen.
 - **Fill the workspace with the Browser** — the expand button in the browser bar grows the page over the whole work area, chat included. The same button, or **Esc** while focus is in the app and not in the page, puts everything back at its old size. The page is not reloaded. Switching chats, hiding or closing the Browser, popping it out or restarting the app also ends it. So does a chat under the page that starts waiting for you (an approval, a question, a password): its card is on screen again, and your typing stays in the page. While the page is expanded, no key reaches a terminal or another pane under it; the terminal shortcut brings the layout back and shows the terminal. The classic layout has no such button.
+- **Tools stay where you dock them** — drag the Files, Review, Terminal or Browser tab out of the right sidebar to put it below the chat, in a column of its own or in the chat's tab strip. Hiding and showing the sidebar leaves it there and on screen. Drop it back beside **Overview** to make it part of the sidebar again.
 - **The Browser stays where you put it** — if you hide the Browser, coming back to its chat doesn't open it again. It returns when you or Hermes opens a page. Closing it shuts the side panel if the page had opened it, and puts the dividers back unless you moved one meanwhile. **Pop in** brings the page back to the front of its chat.
 - **Browser page zoom** — a page in the in-app Browser starts at 100% whatever the app's UI scale. With focus in the page, **Cmd/Ctrl** with **+**, **-** or **0** (or Cmd/Ctrl+wheel over it) zooms that page only; anywhere else those keys scale the app. The **···** menu in the browser bar has the same controls, and a page that is not at 100% shows its percent in the bar: click it to reset. The classic layout and a popped-out Browser window have the keys and the wheel only. Zoom is remembered per site. If a wide page doesn't fit, zoom out, or scroll sideways with Shift+wheel.
 - **Sites that ask for a password before the page opens** — a staging server, router or other site behind HTTP Basic or Digest sign-in shows a sign-in prompt over its Browser tab, naming the site that asks. The password goes to that site only: it stays in memory until you quit the app, is never saved, and Hermes cannot see or fill the prompt. **Cancel** shows the site's own 401 page and answers every other password question that page has waiting. Only the page itself and requests to its own address can ask, and only in a tab you can see.
@@ -110995,7 +111124,7 @@ The center of the app. You get:
 - **A conversation timeline rail** — long chats get a slim rail of markers along the edge of the transcript, one per prompt. Hover it to pop open the list of prompts, click one to jump straight to that point in the conversation. After a jump, **Show earlier** at the top of the transcript keeps paging backwards from that prompt all the way to the start of the session. (It appears once the chat has a handful of turns.)
 - **Reading-position memory** — when you scroll up, Desktop remembers a visible saved reply and its position on screen. If new output arrives while you’re away, returning to the chat keeps that reply in place. If the reply isn’t available, Desktop uses the saved distance from the bottom instead. Sessions left at the bottom continue following new output. Use **Scroll to bottom** to return to the live edge. Positions are kept in this Desktop installation's local storage; they are not synchronized through the backend.
 - **Find in page** — press **Cmd/Ctrl+F** to open a find bar that searches the rendered chat transcript. Enter / Shift+Enter (or Cmd/Ctrl+G / Cmd/Ctrl+Shift+G while the bar is open) step through matches; Esc closes it. With focus in an in-app Browser page, it searches that page instead, and Esc returns you to the page. A page with its own Cmd/Ctrl+F search keeps it.
-- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts, the tool calls and the notes the agent wrote between them fold into one **Worked for 1m 3s** line, followed by its final message. Click the line to bring the notes and steps back in the order they happened, and click a step to see the command it ran and its output. The final message never folds, and if you stop a turn before it, the last thing the agent wrote stays in view. A long answer (over about 600 characters) that the agent followed with more steps and a shorter closing line such as "Done." stays in view as well. Generated images, setup cards and notes that hand you a file stay outside the fold too: work on either side of one gets its own line, with its own length. If you send a message while the agent works, the work before and after it folds separately, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead.
+- **Work log** — while the agent works, each thought and tool call is its own one-line row (`Thinking …`, `Read config.yaml`, `Ran du -sh ~/.hermes`), with whatever the agent says between steps. When the turn finishes, the thoughts, the tool calls and the notes the agent wrote between them fold into one **Worked for 1m 3s** line, followed by its final message. Click the line to bring the notes and steps back in the order they happened, and click a step to see the command it ran and its output. The final message never folds, and if you stop a turn before it, the last thing the agent wrote stays in view. A long answer (over about 600 characters) that the agent followed with more steps and a shorter closing line such as "Done." stays in view as well. Generated images, setup cards and notes that hand you a file stay outside the fold too: work on either side of one gets its own line, with its own length. If you send a message while the agent works, the work before and after it folds separately, and with tool activity turned off (`display.tool_progress: off`) nothing folds. A thought row shows its newest line while it streams; turn off **Settings → Appearance → Collapse thinking by default** to watch the full reasoning stream instead. Whether a finished turn folds at all is a separate switch: turn off **Settings → Appearance → Fold finished turns into one line** to leave every thought row, tool row and note exactly where the live turn put them.
 
 Async cron and delegation completions appear as collapsed timeline disclosures. Open the completion label to read the result body (including job output) as Markdown; long reports scroll within the disclosure. Task instructions and delivery envelopes are not shown as report content.
 
@@ -111138,6 +111267,8 @@ does not start a shell anywhere else.
 ### Live subagents
 
 While delegated workers are live, a **Subagents** frame appears above the composer with their count, task names, elapsed time, and latest activity. It previews up to three workers; expand the header for the roster, then select a worker for details and **Steer** / **Stop** controls. Each frame belongs to its chat, including in split panes. Steering acknowledges that guidance is queued for a checkpoint, not that the child has already read it. See [Monitoring subagents](https://hermesagent.com/docs/user-guide/features/delegation#monitoring-running-subagents-agents).
+
+A worker can browse in the in-app Browser the same way the chat's own agent does: it reads the page and clicks, types and scrolls through the typed preview tools, including after the chat's turn has ended. Workers never get tools the chat lacks, so a chat whose tools are limited to the web and delegation (no terminal, file, code or scripted-browser toolsets) gets workers that can only browse with those typed actions. The chat and its workers share the one Browser pane and take turns on it: one read or action at a time.
 
 ### Git review & worktrees
 
@@ -111361,6 +111492,8 @@ chats decide who replies: [Agents](https://hermesagent.com/docs/user-guide/bot-m
 ## Updating
 
 The app checks for updates in the background and offers a one-click update when one is ready.
+
+For **source installs on macOS and Linux**, an update waits for running work with the app closed, usually for up to 30 minutes. If this computer is working when you start the update, the dialog lists what is running first. **Update when idle** closes the app and waits; **Stop active work & update now** interrupts everything Hermes is running on this computer and updates at once (`hermes update --force`). If the update cannot stop some of the work, because another service manager runs that gateway, only waiting is offered. A Desktop or terminal reply that is cut off keeps its chat history but does not continue by itself: send your message again.
 
 For **bundled desktop installs** (signed macOS `Hermes Agent.app`, Linux AppImage, Windows `.appinstaller` MSIX, and Microsoft Store), updates replace the packaged app and its bundled runtime together. On supported direct-download installs (Linux AppImage, macOS Squirrel/Zip, and Windows `.appinstaller` MSIX — not Microsoft Store or source checkouts), Hermes downloads and stages the next release silently in the background once an update is detected while the app keeps running, then changes the action button to **Restart to update** so applying takes seconds. You can opt out in **Settings → About → Prepare updates in the background** (or set `"backgroundPrestage": false` in `updates.json` inside Electron's `userData` directory; defaults to `true`). [Bundled desktop updates](https://hermesagent.com/docs/getting-started/updating#bundled-desktop-updates) gives the download sizes and how long the local install takes.
 
@@ -112917,7 +113050,10 @@ Every agent's computer is one click away in three places of Hermes Desktop:
    hold control, you keep it — the agent stays locked out of a screen you may be
    mid-login on — until you reconnect and hand back. If you come back after a
    reload and the pane still says a human holds control, a **Hand back (force)**
-   button appears to clear it.
+   button appears to clear it. Control ends with the screen it was taken on: after
+   the machine reboots or the screen is stopped, the next screen starts with the
+   agent in control. When Hermes cannot tell that the old screen is gone, the
+   person keeps control.
 
 While you hold control, the agent's `computer_use` and browser tools are refused
 with `human_has_control`, captures included. This is a tool-level fence, not an
@@ -113142,6 +113278,8 @@ Xauthority, launcher log, per-agent xfconf).
 - **"Screen packages missing"** — click **Install on host** in the pane, or run
   the printed install line on the agent's machine (not on the computer running
   Hermes Desktop). The pane refuses a second install while one is running.
+- **"The screen did not connect in time"** — the pane gives up after 30 seconds.
+  Click **Reconnect**; if it repeats, reload the window or the browser tab.
 - **Screen starts then stops** — read `<HERMES_HOME>/bot-desktop/launcher.log`.
 - **Typing produces wrong characters during a takeover** — the screen runs a
   US keymap so RFB keysyms and cua-driver agree, and noVNC sends raw keycodes
@@ -121515,7 +121653,7 @@ web:
 web:
   backend: "xai"
   xai:
-    model: grok-build-0.1        # reasoning model required by web_search (default)
+    model: grok-4.7              # reasoning model required by web_search (default)
     allowed_domains:             # optional, max 5 — mutex with excluded_domains
       - arxiv.org
     excluded_domains:            # optional, max 5
@@ -121759,7 +121897,7 @@ Sign-in is registered for one address. If your router later gives this machine a
 
 **Caution — What plain HTTP on another host loses**
 
-Browsers disable secure-context APIs on plain `http://` origins other than `localhost` / `127.0.0.1`: the Agent Screen viewer, microphone (dictation, live voice, remote wake word), clipboard reads (terminal paste, pasting images), and system notifications will not work over `http://<lan-ip>:9120`. To keep all features and protect traffic in transit, serve the Webapp over HTTPS using [Tailscale Serve](#example-tailscale-serve), [Cloudflare Tunnel](#example-cloudflare-tunnel), or a TLS reverse proxy (`webapp.public_url`), or reach `127.0.0.1` over an SSH tunnel.
+Browsers disable secure-context APIs on plain `http://` origins other than `localhost` / `127.0.0.1`: the Agent Screen viewer, microphone (dictation, live voice, remote wake word), clipboard reads (the terminal's right-click **Paste**, pasting images; **Ctrl+Shift+V** in the terminal still works), and system notifications will not work over `http://<lan-ip>:9120`. To keep all features and protect traffic in transit, serve the Webapp over HTTPS using [Tailscale Serve](#example-tailscale-serve), [Cloudflare Tunnel](#example-cloudflare-tunnel), or a TLS reverse proxy (`webapp.public_url`), or reach `127.0.0.1` over an SSH tunnel.
 
 ## One owner per Hermes
 
@@ -124166,56 +124304,31 @@ Source: https://hermesagent.com/docs/user-guide/messaging/google_chat
 <!-- source: apps/docs/content/en/user-guide/messaging/irc.md -->
 # IRC
 
-The IRC adapter connects Hermes to any IRC server and relays messages between an IRC channel (or direct messages) and the agent. It speaks the IRC protocol over Python's stdlib `asyncio` — **no external dependencies, no SDK, no daemon**. It works with public networks like [Libera.Chat](https://libera.chat/) and any self-hosted ircd.
+**Warning — Hermes Labs plugin**
 
-IRC is plain text: there is no voice, image, file, thread, reaction, typing, or streaming support — replies are sent as `PRIVMSG` lines, with long messages split to fit the IRC line limit.
+IRC is now a Hermes Labs plugin: built by Nous Research, not supported, and likely not maintained going forward. Fixes from the community are welcome.
 
-> Run `hermes gateway setup` and pick **IRC** for a guided walk-through.
+Hermes connects to an IRC server and relays messages between channels (or private messages) and the agent. It is no longer part of Hermes core. It ships as the `irc` plugin in [NousResearch/hermes-labs-plugins](https://github.com/NousResearch/hermes-labs-plugins/tree/main/irc), which carries the full setup guide. Use your own IRC server or a network that permits AI clients; [Libera.Chat does not](https://libera.chat/news/bot-policy-update).
 
-## Prerequisites
+## Install
 
-- An IRC server to connect to (e.g. `irc.libera.chat`)
-- A channel to join (e.g. `#hermes`) — comma-separate to join several
-- A nickname for the bot (default: `hermes-bot`)
-- Optional: a registered nick + NickServ password if your network requires identification
-
-## Configure Hermes
-
-You can configure IRC two ways — environment variables (for a quick env-only setup) or the `gateway` block in `~/.hermes/config.yaml`.
-
-### Option A — config.yaml
-
-```yaml
-gateway:
-  platforms:
-    irc:
-      enabled: true
-      extra:
-        server: irc.libera.chat
-        port: 6697
-        nickname: hermes-bot
-        channel: "#hermes"
-        use_tls: true
-        server_password: ""       # optional server password
-        nickserv_password: ""     # optional NickServ identification
-        allowed_users: []         # empty = allow all, or list of nicks
-        max_message_length: 450   # IRC line limit (safe default)
+```bash
+hermes plugins install irc
 ```
 
-### Option B — environment variables
+Answer yes when it asks to enable the plugin (or add `--enable`). Plugins are installed per agent; use `hermes -p <profile> plugins install irc` for another agent.
 
-| Variable | Required | Description |
-|----------|:--------:|-------------|
-| `IRC_SERVER` | ✅ | IRC server hostname (e.g. `irc.libera.chat`) |
-| `IRC_CHANNEL` | ✅ | Channel(s) to join — comma-separate for multiple |
-| `IRC_NICKNAME` | ✅ | Bot nickname (default: `hermes-bot`) |
-| `IRC_PORT` | — | Server port (default: `6697` with TLS, `6667` without) |
-| `IRC_USE_TLS` | — | Use TLS (`true`/`false`; default `true` on port 6697) |
-| `IRC_SERVER_PASSWORD` | — | Server password for the `PASS` command |
-| `IRC_NICKSERV_PASSWORD` | — | NickServ password for automatic IDENTIFY on connect |
-| `IRC_ALLOWED_USERS` | — | Comma-separated nicks allowed to talk to the bot |
-| `IRC_ALLOW_ALL_USERS` | — | Allow anyone in the channel to talk to the bot (dev only) |
-| `IRC_HOME_CHANNEL` | — | Channel for cron / notification delivery (defaults to `IRC_CHANNEL`) |
+Every name stays the same: the `IRC_*` environment variables (`IRC_SERVER`, `IRC_CHANNEL`, `IRC_ALLOWED_USERS`, `IRC_HOME_CHANNEL`, ...), the `platforms.irc` block in `config.yaml`, the `irc` platform name for cron and `hermes send`, and the `hermes-irc` toolset.
+
+**Info — Upgrading from a release that bundled IRC**
+
+Nothing to do for an agent whose `config.yaml` is from before the move. Every such agent that was already using IRC (`IRC_SERVER` and `IRC_CHANNEL` in its `.env`, or `platforms.irc` enabled in `config.yaml`) gets the plugin installed automatically from the catalog by `hermes update`, or the first time the agent runs (CLI or gateway start; this honours `security.allow_lazy_installs`). A failed attempt is retried with a backoff; `hermes update` always retries. This happens once per agent: if you later remove the plugin (`hermes plugins remove irc`), it stays removed.
+
+An agent that sets IRC up after upgrading gets nothing installed: Hermes Labs code is installed only when you ask, so the agent and gateway print one line naming `hermes plugins install irc`. The dashboard and Desktop Channels pages do not offer Hermes Labs platforms in their list of platforms to add, but once the plugin is enabled and loaded IRC appears there and is configured like any other channel.
+
+"From before the move" means the agent's `config.yaml` carries a schema stamp below 68 (`_config_version`), or recorded IRC use when it reached 68. An agent with IRC settings only in `.env` and no stamped `config.yaml` looks like a new setup. It gets the plugin when its gateway ran IRC before the upgrade, which the gateway's own record shows; without that record it is told the command instead, and `hermes plugins install irc` does it.
+
+One exception: an agent that sets `plugins.isolation: host` loads catalog plugins in the plugin host, where platform adapters cannot run. The plugin installs, but IRC stays off there until that agent loads plugins in-process; the upgrade notice names the setting to change.
 
 ## Access control
 
@@ -124224,28 +124337,6 @@ By default, only nicks listed in `allowed_users` (or `IRC_ALLOWED_USERS`) may ta
 The same applies to the lists. `allowed_users` and [`approvals.approvers`](https://hermesagent.com/docs/user-guide/security#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers) compare the sender's nick and nothing else: not the user, the host or a services account. A listed nick identifies a person only on a network that enforces nick registration. On a network that does not, anyone can use a listed nick while its owner is offline, and Hermes treats them as that person. There, limit who can connect to the server, for example with a server password; an invite-only channel is not enough, because the bot also answers private messages.
 
 The admin lists `allow_admin_from` (private messages) and `group_allow_admin_from` (channels) have the same limit, and more depends on them: a sender with a listed admin nick can run every [slash command](https://hermesagent.com/docs/reference/slash-commands#permissions-and-adminuser-split) and answer approvals, even when `approvals.approvers` is narrowed. Write nicks in the admin lists and in `approvals.approvers` with the exact capitalization the person uses; unlike `allowed_users`, these lists are case-sensitive.
-
-If your network registers nicks, set `IRC_NICKSERV_PASSWORD` (or `nickserv_password`) so the bot identifies to NickServ on connect and keeps its registered nick.
-
-## Channels vs. DMs
-
-- Messages in a joined channel are treated as a **group** conversation.
-- Private messages to the bot are treated as **direct messages**.
-
-Cron jobs and notifications are delivered to the **home channel** — `IRC_HOME_CHANNEL` if set, otherwise the first `IRC_CHANNEL`.
-
-## Run the gateway
-
-```bash
-hermes gateway start
-```
-
-Check status with `hermes gateway status` — IRC connection state is reported there, including for env-only setups.
-
-## Notes
-
-- Long agent replies are automatically split into multiple `PRIVMSG` lines to stay within the IRC line limit (`max_message_length`, default 450 bytes after protocol overhead).
-- The adapter acquires a scoped credential lock per server+nick, so two Hermes agents won't fight over the same IRC identity.
 
 Source: https://hermesagent.com/docs/user-guide/messaging/irc
 
