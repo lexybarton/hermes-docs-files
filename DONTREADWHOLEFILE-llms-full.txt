@@ -7111,8 +7111,8 @@ stt:
 | `local` | context (Whisper: `initial_prompt`) | Given to the local model as names and terms to expect |
 | `openai` | `prompt` | Forwarded unchanged in the transcription request |
 | `groq` | `prompt` | Forwarded unchanged in the transcription request |
-| `mistral` | `prompt` | Forwarded unchanged in the transcription request |
 | `deepinfra` | `prompt` | OpenAI-compatible path, forwarded unchanged |
+| `mistral` | not supported — see `context_bias` below | Logged at DEBUG, the request proceeds without the prompt |
 | `xai` | not supported | Logged at DEBUG, the request proceeds without the prompt |
 | `elevenlabs` | not supported | Logged at DEBUG, the request proceeds without the prompt |
 | `gemini` | not supported | Logged at DEBUG, the request proceeds without the prompt |
@@ -7120,7 +7120,18 @@ stt:
 | `stt.providers.<name>` with `type: command` | not supported | Logged at DEBUG, the request proceeds without the prompt |
 | Plugin-registered providers | `prompt` in the `transcribe(**extra)` kwargs | Only sent when a prompt is set, so providers that predate this key see unchanged calls |
 
-**Length.** Whisper-family models only condition on the final ~224 prompt tokens. For the whisper-family backends (`local`, `openai`, `groq`, `deepinfra`) Hermes enforces that cap client-side: an over-long final prompt is truncated to its tail with a logged warning — the request never errors because of prompt length. Other backends (`mistral`, plugin providers) receive the prompt unchanged and own their own validation. Keep hints short and specific either way.
+**Length.** Whisper-family models only condition on the final ~224 prompt tokens. For the whisper-family backends (`local`, `openai`, `groq`, `deepinfra`) Hermes enforces that cap client-side: an over-long final prompt is truncated to its tail with a logged warning — the request never errors because of prompt length. Plugin providers receive the prompt unchanged and own their own validation. Keep hints short and specific either way.
+
+**Mistral (Voxtral).** Voxtral has no `prompt` parameter; its vocabulary hint is `context_bias`, a list of terms read from `stt.mistral.context_bias`, then `stt.context_bias`:
+
+```yaml
+stt:
+  provider: "mistral"
+  mistral:
+    context_bias: ["Hermes", "Teknium", "kanban"]
+```
+
+Each term must be a single token — the API rejects an entry holding a space or a comma, so Hermes splits such entries into their tokens and warns once. If the server still refuses the list, the request is retried once without it: a bad vocabulary costs fidelity, never the transcription.
 
 **Warning — Prompts are uploaded with your audio**
 
@@ -26729,7 +26740,7 @@ def register(ctx):
     ctx.register_hook("pre_transcription", add_vocab)
 ```
 
-Not every backend accepts a prompt. `local` uses it as names and terms to expect (Whisper's `initial_prompt`); `openai`, `groq`, `mistral`, and `deepinfra` send it as `prompt`; `xai`, `elevenlabs`, `local_command`, and `type: command` providers log at DEBUG and transcribe without it. See the [provider support table](https://hermesagent.com/docs/user-guide/configuration#transcription-prompt-vocabulary-hints) for the full matrix and the privacy boundary. Hook-plumbing errors are fail-open: the dispatch continues with the unmodified request.
+Not every backend accepts a prompt. `local` uses it as names and terms to expect (Whisper's `initial_prompt`); `openai`, `groq`, and `deepinfra` send it as `prompt`; `mistral`, `xai`, `elevenlabs`, `local_command`, and `type: command` providers log at DEBUG and transcribe without it. See the [provider support table](https://hermesagent.com/docs/user-guide/configuration#transcription-prompt-vocabulary-hints) for the full matrix and the privacy boundary. Hook-plumbing errors are fail-open: the dispatch continues with the unmodified request.
 
 ---
 
@@ -30278,7 +30289,7 @@ tts:
 
 Local engines (Piper, KittenTTS) load their model lazily, so without help the *first* spoken reply after you turn speech on pays the whole model load — and on a fresh install the voice download — as silence before the first word. Hermes treats the speech-output toggles as the signal that TTS is about to be needed:
 
-- **Desktop** — **Read replies aloud** (the composer button, or **Read replies aloud in this app** in Settings → Voice) is a desktop preference that every open Desktop window follows; turning it off also stops a reply that is being read. **Read Responses Aloud** in Settings → Voice is `voice.auto_tts` for messaging and the CLI of the agent you are editing; it migrates into the desktop toggle once, and later changes to it do not override the desktop toggle. If local storage is full or unavailable, the choice still lasts for this window; persistence across a reload remains best-effort. Turning on **Read replies aloud**, or starting a **voice conversation**, pre-loads the configured engine in the background right away. Turning both off again unloads the resident model (a Piper voice is tens of MB; KittenTTS up to ~80MB) so it isn't parked in RAM for nothing.
+- **Desktop** — **Read replies aloud** (the composer button, or **Read replies aloud in this app** in Settings → Voice) is a desktop preference that every open Desktop window follows; turning it off also stops a reply that is being read. In the Webapp, a browser may refuse sound until you have touched the page: the bar above the message box then says "Tap to hear the reply", and your next tap plays it. **Read Responses Aloud** in Settings → Voice is `voice.auto_tts` for messaging and the CLI of the agent you are editing; it migrates into the desktop toggle once, and later changes to it do not override the desktop toggle. If local storage is full or unavailable, the choice still lasts for this window; persistence across a reload remains best-effort. Turning on **Read replies aloud**, or starting a **voice conversation**, pre-loads the configured engine in the background right away. Turning both off again unloads the resident model (a Piper voice is tens of MB; KittenTTS up to ~80MB) so it isn't parked in RAM for nothing.
 - **CLI / TUI** — `/voice tts` (and `/voice on` when `voice.auto_tts` is set) do the same; `/voice off` releases. A TUI attached to the shared gateway turns speech output on for itself only: it reads each finished reply aloud through the gateway's speaker on the same machine, without a warm-up lease.
 
 Each toggle holds a *lease* on the engine; the model is only unloaded when the last lease across surfaces is released, so switching off read-aloud in one Desktop window never pulls the voice out from under a conversation running in another. The unload waits `tts.keep_warm_seconds` (default `60`) after the last release, and any toggle turning speech back on within that window keeps the loaded model, so a wake-word loop or a quickly restarted voice conversation doesn't reload the voice each time. Set it to `0` to unload immediately. For cloud providers there is no model to hold — the toggle only makes sure a lazily-installed SDK (edge-tts, ElevenLabs, Mistral) is present. Warm-up is best-effort: if the engine can't load, the toggle still succeeds and the first reply falls back to loading on demand as before.
@@ -111174,7 +111185,7 @@ To reorder projects, drag a project row onto another, or use **Move up** / **Mov
 
 The model picker lives in the **composer**, just left of the microphone. Click it to switch the model; hover a model row for its options (thinking, effort, fast). Next to it, a **reasoning pill** shows the active model's effort level (`Med`, `High`, …) and opens the same options directly, so you can change effort without finding the model's row. The pill is hidden for models whose catalog reports no reasoning control. When the route clamps a Hermes-internal step (`ultra` is sent as the route's strongest level, e.g. `max`), the pill shows both ends (`Ultra→Max`) and its tooltip spells out the same wording as the CLI, `Ultra (sends Max on this route)`, so the level you see is the level that is sent. When the gateway flags a switch as risky (a large cached context, an expensive model, a data-training tier), the app asks first in a dialog: **Switch anyway** applies it, **Keep current model** (or Esc) leaves everything as it was.
 
-The **microphone** is dictation; hover it and the other voice toggles fan out above it — **Read replies aloud** and the **wake word** ear. A toggle that is on shows as a solid disc. Starting a full voice conversation stays on the primary button to the right. In the HUD and in narrow tiles the same controls fold into one menu behind the mic instead. When dictation talks to the speech-to-text provider directly (client-direct voice), the request honours the same `stt.openai.timeout` budget (default 60 s) as the gateway's own transcription client, so a slow endpoint fails with "Transcription timed out" instead of leaving the mic stuck on transcribing.
+The **microphone** is dictation. While you speak, your words appear in the message box and a live waveform fills the bar, with two buttons beside it: **Stop** keeps the words in the message box so you can edit them, and **Send** stops and sends them right away. Hover the microphone and the other voice toggles fan out above it — **Read replies aloud** and the **wake word** ear. A toggle that is on shows as a solid disc. Starting a full voice conversation stays on the primary button to the right. In the HUD and in narrow tiles the same controls fold into one menu behind the mic instead. When dictation talks to the speech-to-text provider directly (client-direct voice), the request honours the same `stt.openai.timeout` budget (default 60 s) as the gateway's own transcription client, so a slow endpoint fails with "Transcription timed out" instead of leaving the mic stuck on transcribing.
 
 - **The composer picker is sticky UI state and never touches your default.** It's remembered locally (per device) and **follows** across new chats and restarts instead of snapping back to the default — pick a model once and the next `Cmd/Ctrl+N` opens on it. With a live chat, switching models scopes the change to that **current chat**; either way the selection rides along when the session is created/switched and is **never** written to the agent default — with one exception: on a fresh agent that has no `model.default`/`model.provider` configured yet, the first pick is persisted so the app has a real default instead of falling through to a stray API-key env var on restart. Persistence follows the same rule as `/model` (`model.persist_switch_by_default`); use **Settings → Model** to change the default deliberately. The reasoning effort and speed you pick are remembered the same way, per agent; without a pick, new chats follow that agent's settings, `agent.reasoning_overrides` included. **Use Settings default** in the model list of a new chat clears all three. A model picked in an open chat is remembered for that chat's agent, whichever agent the window is on. If the picked provider is later removed from the agent's config, new chats go back to its configured model. Opening a chat that runs at other values changes neither. (Switching [agents](#sessions--profiles) reseeds to that agent's own default.)
 - **Set the default in Settings → Model → Main model.** Choose a provider and model in their labeled rows, then click **Apply** below the model selector. Controls align to the right on wide windows and stack below their labels on narrow windows. The **Defaults** section has separate reasoning and speed controls where the model supports them. That "main" model is your **per-agent global default**, which new chats, crons, subagents, and auxiliary tasks start from. Each [agent](#sessions--profiles) keeps its own default.
@@ -111191,6 +111202,8 @@ Open **Settings → Model → Subagents** to choose a delegated agent's provider
 Provider and model changes remain a local draft until you click **Apply**. **Cancel**, leaving the page, or changing the settings agent discards an unapplied route. A provider switch requires a model; select **Use parent model** explicitly for a provider-only override, and make sure that provider supports the parent's model.
 
 **Inherit from main agent** uses the parent's model and credentials. **Custom model (use parent credentials)** overrides only the model. Existing direct endpoints are shown as **Direct endpoint override**. Applying a different route clears the superseded delegation endpoint, its stored key and its wire protocol together, without removing other request settings. If the catalog is unavailable, use **Custom provider...** and **Custom model…** to enter a route manually, or click **Retry** without losing your draft.
+
+In the **Model routes** routing mode, the route dialog has the same **Fallback models** section as **Settings → Model**: add, reorder and remove the provider and model pairs tried when the route's model fails. Choose both in every row before saving; the route list then shows the chain, for example `gpt-6.3-astra → gpt-6.2-sol → qwen4-35b-a3b`.
 
 ### File browser
 
@@ -116797,6 +116810,12 @@ Loop a slash command just as easily:
 ```
 /loop 10m /recap
 ```
+
+## Attach files
+
+Attach an image or file and send it with the command, for example a mockup with `/loop 10m compare the staging page with this mockup and fix one difference`. Hermes keeps a copy for as long as the loop is active or paused, and every run tells the agent where to open it. A new `/loop` replaces the old loop's files too. This works in the desktop app, the TUI, the classic CLI, and as the caption of a photo or file on a messaging platform.
+
+A loop over a skill (`/loop 1h /my-skill`) takes files as well. Loops over other slash commands (`/loop 10m /recap`) and the controls (`/loop status`) have no use for them: the apps leave the file in the composer.
 
 ## The two cadence modes
 
