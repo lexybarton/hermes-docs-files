@@ -1178,6 +1178,11 @@ API, ACP, cron, agent chat). What an existing install sees on its first update:
   with `/discard <admission_id>` in `hermes chat` (or the Desktop/TUI equivalent), or from a
   script with `hermes sessions discard <session> --yes`, before later inputs run. A cron delivery a gateway had claimed but not finished is likewise
   fenced `unknown` and recorded `delivery_failed`.
+- **A gateway from v2026.8.19 or older is not replaced for you.** It cannot say what it is still
+  running, so the Desktop app and `hermes chat` leave it alone and show the command to run once its
+  work is done: `hermes gateway stop`, or `hermes gateway uninstall` when a login service runs it.
+  Then open Hermes again. To start the current gateway at login, turn **Settings → System → Startup
+  → Run Hermes in the background at login** off and on again.
 - **Rolling back is unsupported once the new gateway has written `state.db`.** See
   [Rolling back to an older release](#rolling-back-to-an-older-release).
 
@@ -23864,7 +23869,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | `max_runtime_seconds` exceeded; dispatcher SIGTERM'd (then SIGKILL'd after 5 s grace) and re-queued. |
 | `stale` | `{elapsed_seconds, last_heartbeat_at, heartbeat_age_seconds, timeout_seconds, pid, terminated}` | Task ran longer than `kanban.dispatch_stale_timeout_seconds` (default 4 h) AND no `kanban_heartbeat` arrived in the last hour. Dispatcher SIGTERM'd the host-local worker (if any), reset the task to `ready` for re-dispatch. Does NOT tick the failure counter (stale is dispatcher-side absence detection, not a worker fault). Workers running long operations should call `kanban_heartbeat` at least once an hour to avoid this. |
 | `reconciled` | `{reason, claim_lock, claim_expires, worker_pid}` | Orphaned-card reconciliation: the card was `running` with broken claim bookkeeping (`claim_lock` or `claim_expires` NULL — crash mid-claim, manual SQL, DB restore) and no live worker, so none of the TTL/crash/stale paths could ever recover it. The dispatcher requeued it to `ready` with an explanatory comment. Gated by `kanban.reconcile_orphans` in config.yaml (default `true`). |
-| `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready or review task this tick. Reasons: `infrastructure_cooldown` (the host refused the last spawn — no restart-safe systemd scope — and the cooldown has not elapsed; never counted against the card), `rate_limit_cooldown` (the last run hit a quota wall; held until the provider's recorded reset instant or an exponentially doubling backoff up to `HERMES_KANBAN_RATE_LIMIT_MAX_COOLDOWN_SECONDS`, never counted), `blocker_auth` (the latest ended run — or, with none, the card's last failure — recorded a quota/auth/429 error that has not been cleared; crashes and rate-limit requeues don't count. It does not expire: it lifts when a newer run ends without such an error (a failed spawn, timeout or give-up with a NULL error still falls back to the last failure) or the stamp is cleared by completion, unblocking a blocked or scheduled card, a manual reclaim or reassignment to another agent), `recent_success` (ready lane only: a completed run happened in the last hour — wait for review before re-running), `active_pr` (ready lane only: a GitHub PR URL appears in a recent comment — a prior worker already opened a PR). The task stays in its lane; the next tick gets another chance to spawn. A guarded tick is not a failure: `consecutive_failures` and the `gave_up` breaker only advance on real spawn or run failures. |
+| `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready or review task this tick. Reasons: `infrastructure_cooldown` (the host refused the last spawn — no restart-safe systemd scope — and the cooldown has not elapsed; never counted against the card), `rate_limit_cooldown` (the last run hit a quota wall; held until the recorded route recovery estimate or an exponentially doubling backoff up to `HERMES_KANBAN_RATE_LIMIT_MAX_COOLDOWN_SECONDS`, never counted), `blocker_auth` (the latest ended run — or, with none, the card's last failure — recorded a quota/auth/429 error that has not been cleared; crashes and rate-limit requeues don't count. It does not expire: it lifts when a newer run ends without such an error (a failed spawn, timeout or give-up with a NULL error still falls back to the last failure) or the stamp is cleared by completion, unblocking a blocked or scheduled card, a manual reclaim or reassignment to another agent), `recent_success` (ready lane only: a completed run happened in the last hour — wait for review before re-running), `active_pr` (ready lane only: a GitHub PR URL appears in a recent comment — a prior worker already opened a PR). The task stays in its lane; the next tick gets another chance to spawn. A guarded tick is not a failure: `consecutive_failures` and the `gave_up` breaker only advance on real spawn or run failures. |
 | `spawn_failed` | `{error, failures}` | One spawn attempt failed (missing PATH, workspace unmountable, …). Counter increments; task returns to `ready` for retry. |
 | `skipped_nonspawnable` | `{assignee}` | Dispatcher refused to spawn because the assignee agent does not exist in this home (or is not in `kanban.dispatch_profiles`, or a plugin runs it elsewhere). Written once per card — repeated only when another event landed in between — so `show`/`tail` name the missing agent without a row per tick. The card stays in `ready`; reassign it or install the agent. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation, worker_output?}` | Worker exited successfully while the task was still `running`, usually because it answered without a terminal board call (`kanban_complete`, `kanban_request_review` or `kanban_block`). Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. `worker_output` carries the worker's own last printed text (usually its explanation of why it stopped), also folded into `last_failure_error` and shown to the retry worker as the prior-attempt error. |
@@ -28035,7 +28040,7 @@ In the Desktop app, **Settings → Voice → Conversation** shows, under the eng
 
 How it works: the vendor key never leaves the machine. For GPT-Live the machine exchanges the desktop's WebRTC offer for the session (`POST /api/audio/voice-live/session`); for Grok Voice, Gemini Live and ElevenLabs Realtime it mints a short-lived token with the persona and the hand-off tools (`ask_hermes`, `steer_hermes`, `cancel_hermes`) locked in, and the desktop dials the vendor with that token. The token fetch is prewarmed when you hover the voice button, so a call starts without waiting on it. Each delegation becomes a normal turn on the open chat (the bubble shows what you said; the recent spoken exchange rides the model input as a per-turn note, never the system prompt, so the reply is speakable prose); `steer_hermes` redirects the turn already running. The voice acknowledges a hand-off by restating it in a few words ("I'll grab the top three stories from Hacker News.") and stays conversational while Hermes works: it keeps up small talk itself, and a side question goes to Hermes without stopping or restarting that task (the voice only acknowledges it): GPT-Live's joins the running task as a note, and Grok Voice, Gemini Live and ElevenLabs Realtime ask it right after the task's result, and confirms a change or a cancel out loud. Tool activity is fed to the voice as quiet context so it can tell you what is happening if you ask; a task that runs 12 seconds with nobody speaking gets one short spoken progress line from that context, then at most one every 20 seconds, never while you talk. The answer is streamed back sentence by sentence, but never over you: while you are talking, or the voice is answering something you just asked, the rest of the answer waits for a quiet moment (and is dropped if you have since asked for something new). Hanging up does not stop a delegated turn: it finishes in the chat. When the turn stops to ask you something (a clarify question) or for permission (a command, folder or site approval), every Desktop voice chat, live or chained, asks it out loud once ("Which table should I book? Your options: 1, 7 pm; 2, 8 pm." / "Hermes wants to run …. Should it go ahead? Say yes or no.") and your next words answer it: a choice by name or position ("the second one", "option 3", "the last"), or "yes / go ahead" and "no / don't" for an approval. The card on screen keeps working as usual. Saying the stop phrase ends the conversation.
 
-GPT-Live on a ChatGPT subscription: with no OpenAI key, GPT-Live runs on the profile's ChatGPT sign-in (the same one ChatGPT models use) as `gpt-live-1.1-codex` (the id the Codex app sends), dialed through ChatGPT's own voice-call endpoint, and the voice menu's "Sign in with ChatGPT" row starts that sign-in. With `auth: auto` the sign-in is used even when an OpenAI key exists; the key (then, on a paid Nous account, your Nous credits) takes over when ChatGPT cannot take the call: it refuses it, the plan's weekly voice allowance is spent (ChatGPT answers 429 "Voice is unavailable until usage resets…"), or it errors or cannot be reached. That endpoint has its own voice catalog (`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`, `vale`); an API-only `voice.gpt_live.voice` such as `cedar` is left out and ChatGPT's default voice speaks. The status route reports which credential is in use (`source`: `voice.gpt_live.api_key`, `OpenAI API key`, `ChatGPT subscription` or `Nous subscription`).
+GPT-Live on a ChatGPT subscription: with no OpenAI key, GPT-Live runs on the profile's ChatGPT sign-in (the same one ChatGPT models use) as `gpt-live-1.1-codex` (the id the Codex app sends), dialed through ChatGPT's own voice-call endpoint, and the voice menu's "Sign in with ChatGPT" row starts that sign-in. With `auth: auto` the sign-in is used even when an OpenAI key exists; the key (then, on a paid Nous account, your Nous credits) takes over when ChatGPT cannot take the call: it refuses it, the plan's weekly voice allowance is spent (ChatGPT answers 429 "Voice is unavailable until usage resets…"), or it errors or cannot be reached. That endpoint has its own voice catalog (`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`, `vale`); an API-only `voice.gpt_live.voice` such as `cedar` is left out and ChatGPT's default voice speaks. A call on an OpenAI key or Nous credits, also one that took over from ChatGPT, replaces a voice from that catalog with `cedar`; the saved setting stays. The status route reports which credential is in use (`source`: `voice.gpt_live.api_key`, `OpenAI API key`, `ChatGPT subscription` or `Nous subscription`).
 
 #### GPT-Live on Nous credits
 
@@ -28628,12 +28633,15 @@ and it works on headless servers with no desktop browser at all.
 
 1. `browser.executable_path`, when set.
 2. The Chromium (Chrome for Testing) installed by Hermes's package manager — the
-   source installers and `hermes update` install it by default. The Windows
-   desktop app ships it in its payload, signed with the app's certificate so
-   Smart App Control allows it. The macOS and Linux desktop app bundles do not
-   ship it: the first browser use downloads it (about 200 MB, gated by
-   `security.allow_lazy_installs`) into Hermes's writable tools store
-   (`~/.hermes/tools`).
+   source installers and `hermes update` install it by default. The desktop app
+   bundles (macOS, Windows, and Linux) do not ship it: the first browser use
+   downloads it (about 200 MB, gated by `security.allow_lazy_installs`) into
+   Hermes's writable tools store (`~/.hermes/tools` on macOS/Linux,
+   `%LOCALAPPDATA%\hermes\tools` on Windows). On Windows that download is
+   signed with the app's certificate, so Smart App Control allows it. When a
+   release has no signed download for its Chromium version yet, the Windows
+   desktop app ships Chromium instead, signed with the app, and source installs
+   get an unsigned build that Smart App Control can block.
 3. `/etc/hermes/chromium-executable-path` in the official Docker image.
 4. A system `chromium` / `chromium-browser` on `PATH` (Android/Termux, and
    platforms the package manager has no Chromium build for).
@@ -51028,7 +51036,9 @@ attempt anyway:
   instead of letting the transcript grow into `compression_exhausted`, which
   resets a messaging chat to a fresh session (a Desktop, TUI, CLI or API chat
   is kept: its user can pick a bigger model, `/compress` or `/new`; only a
-  bot's DM still resets its Bot Chat). A successful summary
+  bot's DM still resets its Bot Chat). A messaging chat is kept too when a
+  person's own `/model` switch is what made it too big, until the new model
+  completes a turn. A kept chat's `/loop` is paused. A successful summary
   resets the budget; `abort_on_summary_failure: true` still hard-aborts every
   attempt.
 - **Provider-proven overflow** — when the provider itself rejects the request
@@ -52339,6 +52349,23 @@ the installer's own for the home whose gateway serves the agent (the multiplexer
 root for a served agent) and the interpreter they name no longer exists, as after
 a Microsoft Store update. The task and the Startup entry themselves
 are left unchanged. Ambiguous or inaccessible ownership fails closed.
+
+An older Hermes's gateway on the agent's own home is stopped the way `hermes gateway stop`
+does it, and the current one is started. One that is working is left alone: `ensure` answers
+`incompatible` with that reason, and replaces it on a later call. Releases before v0.23.0 cannot
+be asked, so `ensure` looks at the chat-turn count in `gateway_state.json`, the open rows in
+`cron/executions.db` and the clients connected to the gateway's own ports.
+
+A gateway from a release up to v2026.8.19 has no control socket. `ensure` recognises it by the
+records beside its lock and never stops it: an asynchronous `/v1/runs` run or a `/background` task
+shows nowhere outside that process. `ensure` answers `incompatible`, and `detail` names the command
+to run once its work is done: `hermes gateway stop`, `hermes gateway uninstall` when a login service
+runs it, or `hermes gateway migrate --multiplex` when it serves one named agent only.
+
+On macOS `ensure` also unloads the LaunchAgent job that installers before v2026.8.31 wrote
+(`gateway run --replace`) before it starts or replaces a gateway, because launchd would bring the
+older one back. The plist stays; the current version's `hermes gateway install --no-start-now`
+renews it.
 
 Before requesting a service start, `ensure` checks its canonical agent directory
 and execution account, not just its unit/task name. Linux uses the manager's
@@ -59218,6 +59245,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/curator` | Background skill maintenance — `status`, `run`, `pin`, `archive`. See [Curator](https://hermesagent.com/docs/user-guide/features/curator). |
 | `/kanban <action>` | Drive the multi-agent, multi-project collaboration board without leaving chat. Full `hermes kanban` surface is available: `/kanban list`, `/kanban show t_abc`, `/kanban create "title" --assignee X`, `/kanban comment t_abc "text"`, `/kanban unblock t_abc`, `/kanban dispatch`, etc. Multi-board support included: `/kanban boards list`, `/kanban boards create <slug>`, `/kanban boards switch <slug>`, `/kanban --board <slug> <action>`. See [Kanban slash command](https://hermesagent.com/docs/user-guide/features/kanban#kanban-slash-command). |
 | `/connectors` | TUI-only. Open the connector accounts list: one row per account, `app · name · status`. Keys: ↑/↓ select, `r` rename (inline input; Enter saves, Esc cancels), `a` add another account (pick the app, enter a name, then open the link), `c` reconnect the selected account (offered only when it needs repair: failed, expired, revoked or inactive), `x` remove (asks to confirm), Tab show or hide retired accounts, Esc or `q` close. See [Multiple connector accounts](https://hermesagent.com/docs/user-guide/features/tool-gateway#multiple-connector-accounts). |
+| `/mail` | Open Hermes Mail (`status`, `claim <handle>`, `calendar [--rotate]`, or the interactive menu/overlay). Manage your permanent Hermes Mail address, pending draft approvals, held mail, outbound mode, trusted senders (OTP), and calendar subscription links directly in CLI, TUI, or Desktop. Passing `calendar --rotate` replaces the private calendar subscription token and invalidates the previous link. |
 | `/reload [mcp\|skills]` | Bare `/reload` reloads `.env` variables into the running session (picks up new API keys without restarting). `/reload mcp` reloads MCP servers from config.yaml and re-probes tool availability (credentials/daemons that appeared mid-session); it asks first (Approve Once / Always Approve / Cancel), because it invalidates the prompt cache. `/reload skills` re-scans `~/.hermes/skills/` for newly installed or removed skills. |
 | `/plugins [update\|auto-update [on\|off]]` | List installed plugins and their status; `update` updates every plugin that has an update, `auto-update` shows or sets unattended plugin updates |
 | `/pet [toggle\|list\|scale <n>\|hatch <description>\|<slug>]` | Toggle or adopt a [petdex](https://hermesagent.com/docs/user-guide/features/pets) mascot. `/pet` toggles the pane, `/pet list` shows installed pets, `/pet <slug>` adopts a specific one, `/pet scale <n>` resizes the pet on every surface (saved as `display.pet.scale`), `/pet hatch <description>` generates a brand-new petdex pet from a text description, using the configured image backend (OpenRouter / Nous Portal). |
@@ -59725,6 +59753,15 @@ when it is running the CLI delegates to it. Checkpoint (`/rollback`) history of 
 live inside the agent directory is rekeyed to their new path as well, so it stays reachable
 after the rename; `hermes profile migrate-identity` retries that step too if it was reported as
 failed.
+
+The agent keeps its seat in the group chats of every agent of the installation, with its tag, its memory of the
+group and its pending work. An agent you create later under the old name is a new one: it gets none of them.
+A group that still has the seat of a deleted agent with the new name stays as it is, and the command names it:
+remove that seat in Manage members, then run `hermes profile migrate-identity <old-name> <new-name>`.
+The same command finishes the move when `hosted_rooms.profiles` already maps the new name to another home (the
+rename never overwrites that entry; change or remove it first) or when a running gateway could not make it.
+Group chats left with the old name by a rename made before this version are repaired when the gateway starts, if
+no agent has that name now and only one agent had it before.
 
 ## `hermes profile migrate-identity`
 
@@ -66631,6 +66668,11 @@ data: {
 `'top' | 'bottom' | 'left' | 'right' | 'center'`. Declare a `width`/`height` so
 the pane doesn't claim half the zone.
 
+`data.tabLead` draws an icon in front of the tab's name (for example
+`tabLead: () => jsx(Codicon, { name: 'note', size: '0.8125rem' })`). On hover the close
+button takes the icon's place, as it does on Files and Terminal. A pane without
+`tabLead` gets a generic plugin icon in the redesigned app.
+
 Closing the only pane contributed by a plugin disables that plugin, which can
 be re-enabled from **Capabilities → Plugins**. When a plugin contributes multiple
 panes, closing one dismisses only that pane and leaves the plugin's other panes,
@@ -67110,6 +67152,8 @@ conversations, submits, ref chips, the model menu, screenshots, approval keys an
 to that chat.
 `holds()` tells whether the user's last click or focus was inside the surface. Work that settles later, such as a transcript, should move focus back only while it holds. `useSurfaceDictation` runs the composer's own recorder and transcription. Without `onTranscriptAndSend`, the strip's ↑ lands the words through `onTranscript`. Render `DictationStrip`
 whenever its `status` is not `idle` so the open mic stays visible.
+Call its `takeBackSend()` from your Escape handler: after ↑, words still being written down then go to
+`onTranscript` instead of being sent. It returns false when there was nothing to take back.
 
 For your own key handlers, `OVERLAY_SURFACE_SELECTOR` is the selector the app uses to stand down
 while a dialog, menu, listbox or popper layer is open, `isEditableTarget` tells a text field from
@@ -67665,9 +67709,10 @@ persists (typed `hidden`) so resume and the session DB keep the full record.
 Prompts are trimmed, capped at 500 chars (`window.hermes.maxLength`), and
 throttled to one per second per frame. Nothing is truncated or dropped
 silently: `send()` returns a Promise that resolves `{ ok: true }` once the
-prompt reaches the chat's composer, or `{ ok: false, error }` where `error` is
+chat has taken the prompt, or `{ ok: false, error }` where `error` is
 `too_long` (with `maxLength`), `throttled` (with `retryAfterMs`), `invalid`,
-`no_user_activity`, or `undelivered` (no visible composer took it). Check it
+`no_user_activity`, or `undelivered` (the chat did not take it: it is still loading, read-only, or a
+scheduled job that is still running). Check it
 before showing a widget as saved. A prompt is taken only within a few seconds
 of a click or key press by the person using the app, and resolves
 `no_user_activity` otherwise. Send from the handler of the click itself: a
@@ -67940,7 +67985,7 @@ busy flag.
 host.notify({ kind, message, title?, detail?, action?, durationMs? })  // toast; returns id. An error or warning without a
                                           // button closes after a while and is kept in Notifications; durationMs: 0 keeps it up
 host.notifyError(error, fallbackMessage)                   // toast an error
-ctx.os.notify({ title, body?, silent?, icon?, activate?, onActivate?, actions? })
+ctx.os.notify({ title, body?, tag?, silent?, icon?, activate?, onActivate?, actions? })
                                            // native OS notification (attributed to your plugin)
 ctx.os.openExternal(url)                   // OS default handler (browser, mail, spotify:) → Promise<boolean>
 ctx.os.revealPath(path)                    // reveal in Finder / Explorer → Promise<boolean>
@@ -69823,7 +69868,7 @@ narrower routes (`hermes_cli/gateway_chat_commands.py`).
 setting to this local session (its next turn and `config.get`), saving config.yaml only where the
 handler does; `client-local (cli_only)` commands are terminal/UI features of a client.
 
-91 registry commands: 26 control, 18 read, 47 refused.
+92 registry commands: 26 control, 18 read, 48 refused.
 
 | Command | Gateway (`slash.exec`) | Classic CLI | Ink | Desktop | ACP | Notes |
 |---|---|---|---|---|---|---|
@@ -69865,6 +69910,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/learn` | control | HermesCLI._handle_learn_command | slash.exec | slash.exec | slash.exec |  |
 | `/login` | control | HermesCLI._handle_login_command | slash.exec | unavailable: settings | slash.exec |  |
 | `/loop` | control | HermesCLI._handle_loop_command | slash.exec | slash.exec | slash.exec |  |
+| `/mail` | refused | HermesCLI._handle_mail_command | local | unavailable: settings | slash.exec: refused | client-local (cli_only) |
 | `/mcp` | refused | HermesCLI._cmd_mcp | slash.exec: refused | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/memory` | read (bare / `pending`) | HermesCLI._handle_memory_command | slash.exec | action: memory | slash.exec |  |
 | `/moa` | control | HermesCLI._cmd_moa | slash.exec | slash.exec | slash.exec |  |
@@ -93601,7 +93647,7 @@ Build on the methods the gateway serves. The methods answered by an older handle
 
 **Served by the gateway** (134): `a2a.forward`, `approval.pending`, `approval.received`, `approval.respond`, `bot_delivery.list`, `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle`, `clarify.activity`, `clarify.lock`, `clarify.respond`, `client.activity`, `client.capabilities`, `client.hello`, `command.dispatch`, `command.observe`, `commands.catalog`, `complete.path`, `complete.slash`, `config.get`, `config.set`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `delegation.pause`, `file.attach`, `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.create`, `groups.disband`, `groups.discard`, `groups.list`, `groups.list_all`, `groups.log`, `groups.members.update`, `groups.peer.invite`, `groups.peer.reachable`, `groups.peer.register`, `groups.peer.revoke`, `groups.peer.seat`, `groups.rename`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop`, `groups.workspace.set`, `handoff.fail`, `handoff.request`, `handoff.state`, `image.attach_bytes`, `inbox.list`, `inbox.read`, `kanban.run`, `llm.oneshot`, `media.attach_bytes`, `message.react`, `model.options`, `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state`, `ping`, `plugins.list`, `preview.restart`, `process.kill`, `process.list`, `process.stop`, `profiles.list`, `prompt.background`, `prompt.btw`, `prompt.cancel`, `prompt.history.add`, `prompt.history.list`, `prompt.receipt`, `prompt.recheck_detached_hold`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.resume_queue`, `prompt.send_queued_next`, `prompt.steer_queued`, `prompt.submit`, `reload.env`, `reload.mcp`, `rollback.diff`, `rollback.file_history`, `rollback.file_restore`, `rollback.list`, `rollback.restore`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.active_list`, `session.automation`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.detach`, `session.events.since`, `session.export`, `session.history`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.prune`, `session.redirect`, `session.resume`, `session.save`, `session.stats`, `session.steer`, `session.transcript`, `session.worktrees`, `setup.runtime_check`, `setup.status`, `shell.exec`, `skills.reload`, `slash.exec`, `subagent.interrupt`, `subagent.list`, `subagent.steer`, `subagent.tail`, `tools.show`, `worker.adopt`, `worker.persist`, `worker.register`
 
-**Answered by an older handler** (165): `approval.save_rule`, `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up`, `browser.manage`, `cli.exec`, `clipboard.paste`, `command.resolve`, `config.show`, `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools`, `cron.manage`, `delegation.status`, `diagnostics.share_nous`, `display.install`, `display.lease.acquire`, `display.lease.release`, `display.observe`, `display.start`, `display.status`, `display.stop`, `display.switchSandboxImage`, `display.thumbnail`, `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status`, `gateway.capabilities`, `groups.demote`, `groups.promote`, `groups.replica_state`, `groups.replicate`, `i18n.catalog`, `i18n.languages`, `image.attach`, `image.detach`, `image.generate`, `image.render`, `input.detect_drop`, `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames`, `machine.facts`, `mcp.catalog`, `mcp.servers.add`, `mcp.servers.list`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test`, `media.attach`, `model.disconnect`, `model.save_key`, `paste.collapse`, `pdf.attach`, `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`, `plugins.catalog.lookup`, `plugins.manage`, `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.set_asset`, `project.facts`, `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_agents`, `projects.set_primary`, `projects.tree`, `projects.update`, `provider.auth.refresh`, `provider.auth.status`, `request.answer`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.most_recent`, `shared_metrics.desktop_connections`, `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run`, `skills.manage`, `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save`, `subagent.roster`, `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade`, `system.battery`, `terminal.resize`, `tools.configure`, `tools.list`, `toolsets.list`, `usage.bars`, `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock`, `vault.update`, `verification.status`, `voice.record`, `voice.toggle`, `voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop`
+**Answered by an older handler** (167): `approval.save_rule`, `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up`, `browser.manage`, `cli.exec`, `clipboard.paste`, `command.resolve`, `config.show`, `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools`, `cron.manage`, `delegation.status`, `diagnostics.share_nous`, `display.install`, `display.lease.acquire`, `display.lease.release`, `display.observe`, `display.start`, `display.status`, `display.stop`, `display.switchSandboxImage`, `display.thumbnail`, `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status`, `gateway.capabilities`, `groups.demote`, `groups.promote`, `groups.replica_state`, `groups.replicate`, `hermes_mail.control`, `hermes_mail.status`, `i18n.catalog`, `i18n.languages`, `image.attach`, `image.detach`, `image.generate`, `image.render`, `input.detect_drop`, `insights.get`, `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames`, `machine.facts`, `mcp.catalog`, `mcp.servers.add`, `mcp.servers.list`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test`, `media.attach`, `model.disconnect`, `model.save_key`, `paste.collapse`, `pdf.attach`, `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb`, `plugins.catalog.lookup`, `plugins.manage`, `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.set_asset`, `project.facts`, `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_agents`, `projects.set_primary`, `projects.tree`, `projects.update`, `provider.auth.refresh`, `provider.auth.status`, `request.answer`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.most_recent`, `shared_metrics.desktop_connections`, `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run`, `skills.manage`, `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save`, `subagent.roster`, `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade`, `system.battery`, `terminal.resize`, `tools.configure`, `tools.list`, `toolsets.list`, `usage.bars`, `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock`, `vault.update`, `verification.status`, `voice.record`, `voice.toggle`, `voice.tts`, `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop`
 
 <!-- gateway-methods:end -->
 
@@ -96587,14 +96633,17 @@ The `tools` store ships a user install's pinned PM tools, except:
   (~1.04 GiB on Windows x64, ~498 MiB on Windows ARM64, ~996 MiB on Linux x64,
   ~799 MiB on Linux ARM64). Local Models downloads only the host's matching
   engine into the writable store on demand, matching CLI/source installs.
-- **Chromium on macOS and Linux:** those desktop bundles leave it out so the
-  browser tool installs it into the writable store on first use (~200 MiB per
-  architecture, keeping the macOS update ZIP below Squirrel.Mac's pre-Electron
-  44.7 1 GiB limit). Windows bundles keep Chromium: Smart App Control blocks an
-  unsigned executable unless Microsoft's cloud already trusts its exact hash,
-  which a new Chrome for Testing pin may not have yet. In the payload, the
-  bundle's signing pass (`batch-sign-binaries.mjs`) signs every `.exe` and
-  `.dll` with the app's certificate.
+- **Chromium:** desktop bundles leave it out so the browser tool installs it
+  into the writable store on first use (~200 MiB per architecture, keeping the
+  macOS update ZIP below Squirrel.Mac's pre-Electron 44.7 1 GiB limit). On
+  Windows, Smart App Control blocks an unsigned executable unless Microsoft's
+  cloud already trusts its exact hash, so `sign-pm-inputs.yml` signs the pinned
+  archive and PM downloads that copy. A Windows bundle built before
+  `pm/signed-artifacts.json` maps the current pin keeps Chromium in the payload,
+  where the bundle's signing pass (`batch-sign-binaries.mjs`) signs every `.exe`
+  and `.dll` with the app's certificate. Preparation refuses a `--ref` whose
+  mapping for that pin differs from the builder's, as it does for a different
+  `pm/lock.json`.
 
 Docker keeps its existing TUI product at `/opt/hermes/ui-tui` and web output
 at `/opt/hermes/hermes_cli/web_dist`. The assembler also plants its shared TUI
@@ -110375,6 +110424,7 @@ Use the **Move up** and **Move down** arrows beside a room to choose its positio
 - **One visible conversation.** Public messages and each member's reply stay readable in arrival order, with the speaker's name and timestamp. Starting another topic does not collapse earlier replies. **Reply in thread** continues that topic without reordering the room; **Activity** is a secondary status view, not a replacement for messages. Private Bot Chats remain separate.
 - Your message triggers up to **three serial rounds** of member turns. @-mentioned agents respond (everyone responds when nobody is mentioned); each agent replies briefly or passes, and the room settles when a full round stays silent.
 - Teammates can hand off to the primary agent with `@hermes`, including in older saved rooms; agents on other machines keep their device-qualified tags (for example, `@default-vera`).
+- **Hermes asks when it is not certain which machine an agent is on.** In a classic Desktop-run group chat this happens when a connection now reaches a different machine than the one the agent was on, or when nothing saved says where it is. Your message stays in the message box: choose the machine in **Manage members**, or send without that agent. The group chat is stored only on machines that are certain.
 - **A group chat shows each agent by its current name**, the one the Agents list shows, also in group chats made before you named or renamed it. Its `@handle` in that group stays as it was: the mention list shows the name beside the handle it inserts. If two members would read alike, both show their handle too: `Alex (@writer)`. An agent whose profile itself was renamed, or on a machine you are not connected to, keeps the name or handle the group chat was made with.
 - Agents pull each other in with `@name`, and escalate real judgment calls to you with `@user` — the group row shows a **needs you** badge when that happens. Pending questions and command approvals also light that badge; resolving the last prompt clears only prompt attention, not an independent mention. A command approval in the room answers on the click itself — `once`, `session`, `always` or `deny` sends at once, with no second button to find. Prompts follow a renamed room, while disbanding retires them even if a member's in-flight poll arrives later.
 - Hard caps (10 messages per send, 3 rounds) keep rooms from spinning. On a gateway-owned room the cap pauses the discussion instead of ending it: the room shows **Paused after N messages** with **Continue** (one more budget of rounds and messages for the same discussion, up to 5 times, still available after a gateway restart) and **Stop**. Sending a new message in that thread also moves on.
@@ -111331,7 +111381,7 @@ desktop:
   ozone_platform_hint: x11
 ```
 
-That bridges to `ELECTRON_OZONE_PLATFORM_HINT` at launch (an explicit env var still wins). The trade: X11 cannot restore a window that has ignored the mouse, so the HUD stays a solid window instead of click-through. Some KDE setups also report keyboard breakage with the X11 ozone backend — leave the hint on `auto` unless you need always-on-top.
+It applies however the app is started, and again after a restart or an update. An explicit `--ozone-platform` flag wins, then an `ELECTRON_OZONE_PLATFORM_HINT` you set yourself, then the administrator's managed setting, then yours. On a session without an X server the setting is ignored and Hermes stays on Wayland. The trade: X11 cannot restore a window that has ignored the mouse, so the HUD stays a solid window instead of click-through. Some KDE setups also report keyboard breakage with the X11 ozone backend — leave the hint on `auto` unless you need always-on-top.
 
 #### WSLg (Windows GPU from WSL2)
 
@@ -111378,6 +111428,7 @@ Manage providers, models, tools, and credentials from a real UI instead of editi
 - **Reopen Last Chat on Launch** — by default the app picks up where you left off on cold start. The chat opens at once from the copy kept on this computer, even while Hermes itself is still starting; sending waits until it is up. Turn it off in **Settings → Appearance** (or set `display.resume_last_session: false` in `config.yaml`) to always begin with a fresh chat. Deep links and explicit destinations are never overridden either way.
 - **Open-only link** — `hermes://launch` opens Hermes Desktop (or brings a running window to the front) and does nothing else: anything after `launch` is ignored, so it never pre-fills, navigates, or opens a dialog. Use it for an "Open Hermes" button on a page or a shortcut.
 - **Auxiliary-model warning** — if you switch the main model to a new provider while auxiliary tasks (titling, summarization, and similar helpers) are still pinned to another provider, the app warns you so you don't unknowingly split work across two providers.
+- **Refresh models** — if a model is missing from a list in Settings, open the list and choose **Refresh models**: the providers are asked again and new models appear in the open list.
 - **Per-task reasoning effort** — each row under **Settings → Model → Auxiliary models** has a reasoning selector next to its provider/model pick: a level, **Off**, or **inherit · main model effort** (the default, which removes the task's override). It is saved as `auxiliary.<task>.reasoning_effort` in `config.yaml`, the same key `hermes model` writes, and shows in the row's summary when set. Use it to run frequent helpers such as compression or titling at low or no reasoning while the main agent stays at high.
 - **VS Code Marketplace themes** — beyond the built-in theme presets, the appearance settings include a live VS Code Marketplace search: pick any color theme and the app downloads, converts, and installs it as a desktop theme. The same importer is available from the command palette (*Install theme*), and imported themes can be removed again from the appearance settings.
 - **Keep computer awake** — **Settings → Advanced → Keep computer awake** stops the machine from sleeping so long or overnight agent runs keep going (the display can still dim). **While working** holds the machine awake only while a turn is in flight and lets it sleep normally once the run finishes or fails; **Always** holds it whenever Hermes is open. **While working** is the default on a computer where nobody has picked a mode. If you turned it **Off** and a timed sleep interrupts a turn, Hermes offers **Keep awake while working** once on wake. Closing the lid or choosing Sleep still sleeps the machine, and on battery Windows may still sleep after its own timeout. This is a per-computer setting.
@@ -116884,6 +116935,7 @@ A real user message always wins over both — a wakeup never interrupts a runnin
 - **A wakeup is a normal user-role turn.** No system-prompt mutation, no toolset swap — prompt caching stays intact. In the messaging gateway a wakeup is not a reply to the message that set the loop, so its output is posted to the chat/topic without quoting that message.
 - **Survives `/resume` and compression.** Loop state persists per session and migrates across context-compression boundaries, same as `/goal`.
 - **One loop per session.** Setting a new `/loop` replaces the old one. Run several loops by running several sessions (or use cron for a fleet of schedules).
+- **A chat that stays although it no longer fits its model pauses its loop**, with one notice, instead of failing on every run: a chat in the desktop app or a terminal, or a messaging chat you switched to a model that is too small for it. Switch to a model with a bigger context window or try `/compress`, then use `/loop resume`.
 - **Interrupting a wakeup turn (Ctrl+C) pauses the loop** — recoverable with `/loop resume`, so cancel actually means cancel.
 - **Token cost scales with cadence.** Every tick is a full agent turn. Match the interval to how often the state actually changes; prefer self-pacing for idle waits.
 
@@ -119344,7 +119396,7 @@ Picking **Nous Subscription** for the whole tool (or running `hermes tools`) cle
 
 ### Legacy `use_gateway` flag (deprecated)
 
-Older Hermes versions used a per-tool `use_gateway: true` boolean to route through the gateway. That flag is **legacy**: it is never written anymore, and the `hermes tools` picker removes it from a category's config when it rewrites the selection. Old configs that still contain `use_gateway: true` are interpreted at read time as the `nous` selection, so existing setups keep working. Don't set `use_gateway` in new configs — select the provider in `hermes tools` instead.
+Older Hermes versions used a per-tool `use_gateway: true` boolean to route through the gateway. That flag is **legacy**: it is never written anymore, and the `hermes tools` picker removes it from a category's config when it rewrites the selection. `hermes config set` on the category's provider key (`tts.provider`, `browser.cloud_provider`, ...) removes it too, as does a Desktop or dashboard save that changes the provider. Old configs that still contain `use_gateway: true` are interpreted at read time as the `nous` selection, so existing setups keep working. Don't set `use_gateway` in new configs — select the provider in `hermes tools` instead.
 
 ### Self-hosted gateway (advanced)
 
@@ -131280,13 +131332,20 @@ Windows package removal instead of deleting that root to repair an app.
 ## Browser tool
 
 The browser tool (`browser_exec`) is part of Hermes's Python environment, and
-the self-contained MSIX ships its driver (`browser-harness`) and the pinned
-Chromium in its payload. The MSIX signs that Chromium with the app's
-certificate, so Smart App Control allows it. Without the MSIX, Hermes launches
-the pinned Chromium that PM installs (`hermes pm install chromium`). That build
-is unsigned, and Smart App Control can block it. Set `browser.executable_path`
-to use another Chromium-family binary. Cloud browsers are selected in
-`hermes tools`.
+the self-contained MSIX ships its driver (`browser-harness`) in its payload.
+For local browsing, Hermes launches the pinned Chromium that PM installs into
+`%LOCALAPPDATA%\hermes\tools`. The source installer downloads it up front. With
+the MSIX, the first browser use downloads it (gated by
+`security.allow_lazy_installs`), or you can pre-install it with
+`hermes pm install chromium`. That Chromium is signed with the app's certificate,
+so Smart App Control allows it.
+
+When a release has no signed download for its Chromium version yet, the MSIX
+ships Chromium in its payload instead, signed with the app. Without the MSIX,
+PM then installs an unsigned build that Smart App Control can block.
+
+Set `browser.executable_path` to use another Chromium-family binary. Cloud
+browsers are selected in `hermes tools`.
 
 On Windows ARM64, the pinned Chromium is the x64 build and runs under
 Windows' x64 emulation. This differs from the native ARM64 Python runtime.
