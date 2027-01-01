@@ -28339,7 +28339,7 @@ DISCORD_ALLOWED_USERS=284102345871466496
 ### config.yaml
 
 ```yaml
-# Voice recording (CLI)
+# Voice recording (CLI). A Desktop take is transcribed in one piece of up to 25 MB, about two hours of speech.
 voice:
   record_key: "ctrl+b"            # Key to start/stop recording
   max_recording_seconds: 120       # Maximum recording length (CLI, TUI, Desktop); 0 = no limit
@@ -30589,7 +30589,7 @@ HF_HUB_DISABLE_XET=1
 
 **Groq API** — Requires `GROQ_API_KEY`. Good cloud fallback when you want a free hosted STT option. Use `stt.groq.language` for a provider-specific language hint or `stt.language` for a global hint. `HERMES_LOCAL_STT_LANGUAGE` is used only when neither setting supplies a non-empty hint. Groq Whisper auto-detects when no hint remains after resolution.
 
-**OpenAI API** — Accepts `VOICE_TOOLS_OPENAI_KEY` first and falls back to `OPENAI_API_KEY`. Supports `whisper-1`, `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, and `gpt-transcribe`.
+**OpenAI API** — Accepts `VOICE_TOOLS_OPENAI_KEY` first and falls back to `OPENAI_API_KEY`. Supports `whisper-1`, `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, and `gpt-transcribe`. OpenAI [shuts down the first three](https://developers.openai.com/api/docs/deprecations) on February 26, 2027. Once it refuses one, Hermes transcribes with `gpt-transcribe` instead, so no settings change is needed.
 
 **Mistral API (Voxtral Transcribe)** — Requires `MISTRAL_API_KEY`. Uses Mistral's [Voxtral Transcribe](https://docs.mistral.ai/capabilities/audio/speech_to_text/) models. Supports 13 languages, speaker diarization, and word-level timestamps. Install with `cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['mistral'], explicit=True)"`.
 
@@ -54217,6 +54217,27 @@ with `computer_use.backend`; drivers require `plugins.isolation: in_process`. Dr
 Use `keep_env` for declared profile values, not literal credentials. A custom client supplies
 `create` for synchronous completions and `acreate` for asynchronous ones. Its model factory
 can read `services.login_dir` and `services.owner_setting(key)` without opening profile files.
+Use `services.plugin_setting(key, default)` for a setting each profile chooses for itself. It reads the
+serving profile's `plugins.entries.<id>.settings` on every call. `owner_setting` ignores the serving profile.
+Start your own CLI with `services.process_env(keep)`. It includes the standard proxy and CA variables, and a
+proxy URL may contain a password, so never log it. `services.env_present(names)` reports which declared names
+are set, without their values.
+
+One Hermes process can serve several profiles. `services.serves_other_profile` tells a model
+package whether a call is for a profile other than the one the process started for. A bundled,
+verified or official package can then share that profile's login with
+`services.owner_secret("ACME_TOKEN")`. Name the setting that turns sharing off in `plugin.yaml`:
+
+```yaml
+optional_env: [ACME_TOKEN, ACME_LOGIN_DIR]
+owner_secret_opt_out: isolate_logins
+config_schema:
+  isolate_logins: {type: bool, default: false}
+```
+
+Hermes reads that setting from the install owner's configs, never from the served profile's, and
+`owner_secret` returns `None` while it is on. `services.is_owner_path("ACME_LOGIN_DIR", folder)`
+still says whether a served profile's own folder is the shared one, without revealing the shared path.
 
 For a model profile that stores a listing, use `plugin.model_provider(factory)`.
 The factory takes `ModelServices` and returns a `ModelProvider` or `ProviderProfile`.
@@ -54257,15 +54278,45 @@ plugin. Its `evaluate` method returns a `PageValue`.
 
 - **Global configuration:** plugins can read and write their own settings, not arbitrary keys in `config.yaml`. The host owns model selection and rollback.
 - **Environment files:** plugins can read their declared secrets and show where the user can configure them. They cannot write arbitrary `.env` entries through the SDK.
-- **Vault and routing:** Browser vault fills, raw provider authorization headers, credential stores and internal tier routing belong to the host. A browser provider does not grant access to vault operations. Use `services.oauth` for a declared OAuth client.
+- **Vault and routing:** Browser vault fills, raw provider authorization headers, credential stores and internal tier routing belong to the host. A browser provider does not grant access to vault operations. Use `services.oauth` for a declared OAuth client. The one exception is the pooled logins of a model provider your plugin ships: see [Manage your provider's logins](#manage-your-providers-logins).
 
 If your plugin depends on one of these, or on anything else the SDK lacks, ask for a seam now. [Open an issue](https://github.com/NousResearch/hermes-agent/issues/new?template=feature_request.yml) that names the plugin, what it needs and the legacy API it uses today, and reach out on [Discord](https://discord.gg/NousResearch) early, well before the January 31, 2027 catalog deadline.
 
 The SDK import check does not accept internal Hermes modules as substitutes.
 
+### Manage your provider's logins
+
+A model provider that signs users in itself can save and manage those logins in Hermes' credential pool. Hermes keeps the storage, the rotation and the cooldowns.
+
+```python
+def build(services: ModelServices) -> ProviderProfile:
+    def auth(action, args):
+        if action != "add":
+            return False
+        grant = sign_in()  # your OAuth flow, for example hermes_sdk.models.login
+        services.logins("acme-plan").add(
+            grant.access_token, label=grant.email, refresh_token=grant.refresh_token,
+            expires_at=grant.expires_at, subject=grant.account_id)
+        return True
+
+    return ProviderProfile(name="acme-plan", auth_type="oauth_external", auth_handler=auth)
+```
+
+- **Who can use it:** any enabled model provider plugin, however it was installed, for the provider it ships.
+- **Which logins:** only those of a provider this package registered, by its exact name. Anything else raises `PermissionError`: aliases, other plugins' providers, and the names Hermes uses for its own providers. So does a name that another loaded plugin also registers, or that `providers:` in `config.yaml` gives an endpoint of its own. Pick a name nobody else uses. A leftover folder with your folder's name (`plugins/<name>` and `plugins/model-providers/<name>` load as one) blocks the calls only if it registers the same provider name or alias, or if its code is not loaded, for example because it is disabled or fails to import. Hermes cannot tell then what it registers, and the error names the folder.
+- **Who saved a login:** Hermes records the plugin folder that saved each login through this handle. If another plugin later takes over the provider name, it does not see those logins, and Hermes does not run its client on them. Chats use that plugin's own logins, or ask the user to sign in. Renaming your plugin's folder has the same effect, so users then sign in again, and new chats use the new login. The earlier logins stay stored: `hermes auth list` shows them, `hermes auth remove` deletes them, and they work again once the folder has its old name. A login saved any other way, or before your plugin used this handle, names no plugin. The profile that holds it lists it; see "Inherited logins" below for the other profiles.
+- **Tokens stay in the pool.** `OwnedLogin` has no token. A provider using `ExternalProcess` can call `services.external_logins(name)`, which adds `current()` and `reference(login_id)`: the CLI needs the reference to open the right account. They answer only for logins stored as a CLI reference (`add` does that), never with an OAuth token or API key saved under the same name. An OAuth provider has no such call.
+- **Same account twice:** pass a stable account ID as `subject`, and `add` replaces this profile's login for that account. If your plugin saved logins in the pool before it used this handle, open it with `services.logins(name, subject_extra_keys=config.subject_extra_keys)`, the same names you give `OAuthPKCEConfig`, so `add` recognizes and replaces those too. For a CLI login, check `find_reference(reference)` first.
+- **Inherited logins:** a named profile lists the logins this plugin saved in the default profile with `inherited=True`. An inherited login that names no plugin is listed only for a plugin bundled with Hermes, or installed in that profile from the catalog at tier `verified` or `official` at the reviewed pin. With any other install, the user signs in again in the default profile, and your plugin saves that login through this handle. A named profile cannot remove, sign out or reinstate an inherited login. Adding a login there saves only the new one, and the profile then uses its own logins instead. Logins of an `ExternalProcess` provider are never inherited: each profile has its own.
+- **Files beside a login:** keep them in `services.login_dir`. While a named profile inherits the default profile's logins, `services.inherited_login_dir` is this package's folder there, for example to refresh with a key saved at sign-in. It is `None` in the default profile and with `auth.inherit_default_logins: false`. That folder belongs to another profile, so this one property needs a plugin bundled with Hermes, or installed from the catalog at tier `verified` or `official` at the reviewed pin. Any other install gets `PermissionError`.
+- **Resting logins:** `state` is `rate_limited` until `reset_at` for any login the pool is resting. `limit_bench` is true only after a 429, so call `reinstate` early only when it is set and you know the limit has reopened.
+- **Inside `refresh_credential`:** you can read logins, but `add`, `remove`, `sign_out`, `reinstate` and `record_login_dir` raise `RuntimeError` at once, with either `plugins.isolation` setting. Hermes holds the login store until it has saved the login you are refreshing. If that login is dead, raise `hermes_sdk.models.AuthError` with `relogin_required=True`, and Hermes signs it out. Make any other change outside the hook. Catch the error if you already have new tokens, and return them: a single-use refresh token is spent by then.
+
+Call these inside a provider method, never in the factory. Each call answers for the profile being served.
+
 ### Ship a model provider with another plugin
 
-List the direct child directory under `provides_model_providers: [route]` in the parent manifest. Give `route/plugin.yaml` its own `kind: model-provider` and declare the `ProviderProfile` in `route/__init__.py`. Hermes loads it in place. Disabling or removing the parent withdraws the profile from new lookups and removes its cached extraction. Do not copy the folder into another plugin directory. The companion's data directory, login folder and `plugins.entries.<id>.settings` belong to `<plugin folder>/route`, not to the `name` in `route/plugin.yaml`.
+List the direct child directory under `provides_model_providers: [route]` in the parent manifest. Give `route/plugin.yaml` its own `kind: model-provider` and declare the `ProviderProfile` in `route/__init__.py`. Hermes loads it in place. Disabling or removing the parent withdraws the profile from new lookups and removes its cached extraction. Do not copy the folder into another plugin directory. The companion's data directory, login folder and `plugins.entries.<id>.settings` belong to `<plugin folder>/route`, not to the `name` in `route/plugin.yaml`. `services.plugin_setting(key)` in the companion reads the parent plugin's settings instead, so both share one section. `services.owner_setting` still reads the companion's own section. The setting named in `owner_secret_opt_out` turns sharing off from either section.
 
 ## Add a CLI subcommand
 
@@ -59086,6 +59137,7 @@ Manage agents — multiple isolated Hermes instances, each with its own config, 
 | `import <archive> [--name NAME]` | Import an agent from a `.tar.gz` archive (local restore). |
 | `install <source> [--name N] [--alias] [--force] [-y]` | Install an agent distribution from a git URL or local directory. |
 | `update <name> [--force-config] [-y]` | Re-pull a distribution; preserves user data (memories, sessions, auth). |
+| `validate <path> [--catalog-entry FILE] [--json]` | Check an agent package before submitting it to the Marketplace. |
 | `info <name>` | Show an agent's distribution manifest (version, requirements, source). |
 
 Examples:
@@ -59600,7 +59652,9 @@ Top-level command for managing agents. Running `hermes profile` without a subcom
 | `export` | Export an agent to a tar.gz archive. |
 | `import` | Import an agent from a tar.gz archive. |
 | `install` | Install an agent distribution from a git URL or local directory. See [Agent Distributions](https://hermesagent.com/docs/user-guide/profile-distributions). |
-| `update` | Re-pull a distribution-managed agent and re-apply its bundle. |
+| `update` | Re-pull a distribution-managed agent and re-apply its bundle. For an agent from Hermes Market, review the update first. |
+| `setup` | Review or retry the plugins of an agent from Hermes Market. |
+| `validate` | Check an agent package before submitting it to the Marketplace. |
 | `info` | Show distribution metadata for an agent (origin URL, commit, last update). |
 
 ## `hermes profile list`
@@ -60013,6 +60067,22 @@ hermes profile install git@github.com:kyle/telemetry-distribution.git
 hermes profile install ./telemetry/
 ```
 
+### `hermes profile validate`
+
+```bash
+hermes profile validate <path> [--catalog-entry FILE] [--json]
+```
+
+Runs the agent catalog's admission checks on a package directory: private files, symlinks, keys, unreadable
+files, hidden text, `distribution.yaml`, plugin commits, MCP servers and the security scan. It reads every file,
+runs none of them, and lists all files, scripts and web addresses. Exits 1 when a check fails. See
+[Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission).
+
+| Option | Description |
+|--------|-------------|
+| `--catalog-entry FILE` | The `agent-catalog/<name>.yaml` you will submit. Also checks that it matches the package and pins the commit checked out here. |
+| `--json` | Print the report as JSON. |
+
 ### `hermes profile update`
 
 ```bash
@@ -60029,6 +60099,37 @@ directory and re-run.
 
 `config.yaml` is preserved by default to keep your local overrides.
 Pass `--force-config` to reset it to the distribution's shipped config.
+
+#### Agents from Hermes Market
+
+For an agent you added from Hermes Market, the same command shows a review
+first: the old and new version, what changes, which of your edits are kept,
+and each changed routine before and after. It then asks:
+
+1. Whether to use the new source, if the agent now comes from another
+   repository. Its routines are then paused.
+2. Whether to keep each changed routine running, where you can choose. If you
+   say no, the update pauses it.
+3. Whether to apply the update.
+
+Every question defaults to no. The command needs an interactive terminal to
+apply an update. Without one, it prints the review and exits with status 1. It
+refuses `--yes` and `--force-config`. If the new version requires a plugin
+that is not ready, set that plugin up in Hermes Market first.
+
+### `hermes profile setup`
+
+```bash
+hermes profile setup <name>
+```
+
+Shows the plugins an agent from Hermes Market asks for and whether each one is
+ready. In a terminal, it offers to install or enable each plugin separately;
+the default is no. Without a terminal, it only reports.
+
+It covers plugins only. It lists missing plugin keys but does not ask for them;
+set those in the agent's **Keys** settings. The command exits with status 1
+when a required plugin is not ready.
 
 ### `hermes profile info`
 
@@ -61976,6 +62077,10 @@ Behavior:
 - no discovery
 - no tool registration
 - config remains in place for later reuse
+- opening the server in Desktop or the `/mcp` picker, or running `hermes doctor --live`, does not start it
+
+`hermes mcp test <name>`, `hermes mcp get <name> --probe` and `hermes mcp configure <name>` still connect, because
+you asked for that server by name. They say that it is turned off and leave it off.
 
 ## Empty result behavior
 
@@ -63870,6 +63975,626 @@ The gateway keeps that cwd on the session, so file and terminal tools operate re
 - `pyproject.toml` — `[acp]` optional dependency + `hermes-acp` script
 
 Source: https://hermesagent.com/docs/developer-guide/acp-internals
+
+---
+
+<!-- source: apps/docs/content/en/developer-guide/agent-catalog-submission.md -->
+# Submitting an Agent
+
+Built an agent other people could use? You can list it in the [Marketplace](https://hermesagent.com/docs/user-guide/features/agent-catalog).
+You need a public GitHub repository, Git and an up-to-date Hermes.
+
+You make two things:
+
+1. **Your agent package.** A clean folder in your own public GitHub repository: who the agent is, its skills, and
+   what it needs.
+2. **One listing file.** `agent-catalog/<name>.yaml`, added by a pull request (PR) to
+   [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent). It points at one exact commit of your
+   package and repeats what people will see on the agent's page.
+
+A maintainer reads both. After the merge, the agent appears in the Marketplace.
+
+**Warning — An export is not a package**
+
+`hermes profile export` and **Export agent…** make a `.tar.gz` backup of your own agent. It can hold your chats,
+memories, `state.db` and `config.yaml`. The check refuses those files, and a public repository would show them to
+everyone. Do not upload an export or unpack one into your package. Copy the few files you need instead, as in
+[Path A](#path-a-package-an-agent-you-already-built).
+
+The steps:
+
+1. [Make the package folder](#1-make-the-package-folder), from an agent you have or from scratch.
+2. [Describe it](#2-describe-it-in-distributionyaml) in `distribution.yaml`.
+3. [Check it and try it](#3-check-it-and-try-it).
+4. [Publish it](#4-publish-it) in your repository.
+5. [Write the listing](#5-write-the-listing).
+6. [Open the pull request](#6-open-the-pull-request).
+
+Commands are for macOS, Linux and WSL. Replace `my-agent` with your agent's name everywhere.
+
+### If an AI agent is doing this for you
+
+Give it this page. If you are that AI agent, follow the steps in order and keep to these rules:
+
+- **Ask first** for the agent's name, the author's display name and GitHub handle, the repository, whether the package
+  goes in `agents/<name>/` or the repository root, the license, whether any plugin or connector is required, and
+  whether any part came from somebody else.
+- **Copy named files only.** Never copy a whole profile folder. Do not open `.env`, `auth.json`, `memories/`,
+  `sessions/` or `state.db`; nothing in this guide needs them. If you read `config.yaml` or `mcp.json` to check MCP
+  servers, never copy or print any secret value.
+- **Show the author** the full file list, every line you changed for privacy, and every warning.
+- **Fix what a failed check names**, then run it again. Never hide text or reword it to get past a check.
+- **Stop and ask** before you push to a public repository, and again before you open the pull request.
+
+## 1. Make the package folder
+
+A finished package looks like this:
+
+```text
+your-repository/
+  agents/my-agent/
+    distribution.yaml            # required: name, version, setup and Marketplace text
+    SOUL.md                      # required: how the agent works
+    skills/weekly-brief/SKILL.md # one folder per skill, with its templates and scripts
+    cron/jobs.json               # only if it has routines
+    avatar.webp                  # optional picture
+    LICENSE                      # needed if you adapted somebody else's agent
+```
+
+The package can also be the root of its own repository. Then every other file there, such as a README, is part of
+the package and is checked too.
+
+### Size limits and file types
+
+The limits are for the **whole package**, not for each skill:
+
+| Limit | Value |
+|---|---|
+| Files in the package | 400 |
+| Size of any one file | 1 MB |
+| Size of all files together | 10 MB |
+
+Every file in the package folder counts: `distribution.yaml`, `SOUL.md`, the skills with their templates and scripts, the
+picture and the license. Files elsewhere in your repository do not count, unless the package is the repository root.
+
+A package can hold:
+
+- **Text** in UTF-8, such as Markdown, YAML, JSON, HTML, SVG, CSS and scripts.
+- **Pictures:** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO.
+- **Fonts:** TTF, OTF, WOFF and WOFF2.
+- **Audio:** MP3, WAV and Ogg.
+- **PDF.**
+
+Anything else is refused, including video, archives, compiled programs and Office files. If something is too big,
+shrink it or leave it out.
+
+### Path A: package an agent you already built
+
+An agent lives in `~/.hermes/profiles/<name>/`. `hermes profile show <name>` prints the exact path. The files of your
+default agent are directly in `~/.hermes/`.
+
+**Copy these:**
+
+```bash
+SRC=~/.hermes/profiles/my-agent               # the agent you use
+PKG=~/code/your-repository/agents/my-agent    # the new package
+
+mkdir -p "$PKG/skills"
+cp "$SRC/SOUL.md" "$PKG/"
+
+# Once for each skill the agent needs. Your skill may be inside a category folder, as here.
+cp -RL "$SRC/skills/research/weekly-brief" "$PKG/skills/"
+
+# Only if it has a picture.
+cp "$SRC/assets/avatar.webp" "$PKG/avatar.webp"
+```
+
+- **Skills.** Copy the ones you wrote for this agent and any it cannot work without. Run
+  `hermes -p my-agent skills list --source local` to see only skills you added. `skills/` also holds many that came
+  with Hermes; leave those unless the agent uses them. An agent added from the Marketplace gets only the skills in its
+  package. Each folder name must equal the `name` in its `SKILL.md`.
+- **Picture.** If yours is a PNG or JPEG, save it as WebP first.
+
+**Then copy the routines, if it has any.** The live `cron/jobs.json` also holds run history and private settings.
+Keep only these fields:
+
+```bash
+mkdir -p "$PKG/cron"
+jq '{jobs: [.jobs[] | {id, name, prompt, skills: (.skills // []), schedule, deliver}]}' \
+  "$SRC/cron/jobs.json" > "$PKG/cron/jobs.json"
+```
+
+No `jq`? Copy those six fields by hand. Now edit the file:
+
+- Delete routines you do not want to share.
+- Give each `id` a readable name, such as `weekly-brief`.
+- Set `deliver` to `inbox`, so the result arrives in the user's Hermes Inbox. `local` keeps it only in the routine's
+  run history, where people rarely look, and it is what you get if you leave `deliver` out. Anything else, such as
+  `origin` or a chat ID, is refused.
+- If the routine depends on something the user has to choose, start its prompt with a
+  [setup check](#routines-check-the-setup-first).
+- List only skills that are in the package. One-time jobs are refused; a routine must repeat.
+- Do not add `enabled` or `state`; packaged routines always arrive paused. If you change `schedule.expr` or
+  `schedule.minutes`, update `schedule.display` to match (or remove `display`).
+
+**Leave these behind:**
+
+| Do not copy | Why |
+|---|---|
+| `.env`, `auth.json` | Your keys and sign-ins |
+| `memories/`, `MEMORY.md`, `USER.md`, `sessions/`, `state.db*`, `logs/` | Your chats and history |
+| `config.yaml`, `mcp.json`, `profile.yaml` | Your own settings |
+| `workspace/`, `home/`, `plans/`, `cache/`, `local/` | Your working files |
+| `plugins/` | Plugins are named in `distribution.yaml`, never copied |
+| Everything else in `cron/`, and dot files in `skills/` | Records Hermes keeps for itself |
+
+To see what the agent currently enables without copying its folder, run
+`hermes -p my-agent plugins list --plain --no-bundled` (skip the default plugins Hermes installs in every agent
+unless this agent actually uses them) and `hermes -p my-agent mcp list`. If the agent uses an MCP server, describe it
+in `distribution.yaml` instead of copying `config.yaml`. See [Setup](#setup-what-the-agent-needs).
+
+**Read every file you copied.** A check can find a key. It cannot know that a name is your colleague's. Look in
+`SOUL.md`, the skills and the routine prompts for people, companies, email addresses, file paths and links that only
+work for you. This finds the usual ones:
+
+```bash
+grep -rnIE '/Users/|/home/|[A-Z]:\\|@|https?://' "$PKG"
+```
+
+Replace each with something that works for anyone, such as "the file the user names".
+
+### Path B: start from scratch
+
+Make these three files. They are a complete package and pass the check as they are.
+
+`agents/my-agent/distribution.yaml`
+
+```yaml
+name: my-agent
+version: "1.0.0"
+description: "Turn rough notes into a one-page brief."
+author: "Your Name"
+license: MIT
+marketplace:
+  title: Notes to Brief
+  category: work
+  tags: [notes, planning]
+  toolsets: [skills, file]
+  job: "I turn rough notes into decisions, open questions and next steps."
+  not_my_job: "I don't send the brief or change your notes."
+  instructions: "Paste your notes. I'll ask if something is unclear."
+  starters:
+    - label: "Write a brief"
+      prompt: "Turn my notes into a one-page brief. Ask me to paste them first."
+  playbooks:
+    - name: write-brief
+      title: "Write a brief"
+      description: "Sort notes into decisions, open questions and next steps."
+```
+
+`agents/my-agent/SOUL.md`
+
+```markdown
+# Notes to Brief
+
+You turn rough notes into a short brief. Use the `write-brief` skill.
+
+- Work only from what the user pastes or names. Say when something is missing.
+- Ask one question at a time.
+- Never send, post or change anything. The user does that.
+```
+
+`agents/my-agent/skills/write-brief/SKILL.md`
+
+```markdown
+---
+name: write-brief
+description: Use when the user wants notes turned into a brief.
+---
+
+# Write a brief
+
+1. Ask for the notes if you do not have them.
+2. List decisions, open questions and next steps, one line each.
+3. Mark anything the notes do not say as "not stated".
+```
+
+For an example with a routine, a plugin and a skill template, copy
+[Palette Notes](https://github.com/NousResearch/hermes-agent/tree/main/apps/docs/agent-marketplace-example/palette-notes).
+Set its plugin `ref` to the current one, as described under [Setup](#setup-what-the-agent-needs).
+
+## 2. Describe it in `distribution.yaml`
+
+Path A does not have this file yet. Start from the one in [Path B](#path-b-start-from-scratch).
+
+### Marketplace text
+
+These go under `marketplace`:
+
+| Field | What to write |
+|---|---|
+| `title` | The name people see. Not `Official`, `Verified` or somebody else's product |
+| `category` | One of `engineering`, `product`, `operations`, `sales`, `marketing`, `design`, `research`, `work`, `everyday`, `learning`, `coaching`, `general` |
+| `toolsets` | The built-in tools it is meant to use. One or more of `web`, `browser`, `terminal`, `file`, `code_execution`, `vision`, `video`, `image_gen`, `video_gen`, `x_search`, `tts`, `stt`, `skills`, `todo`, `kanban`, `memory`, `session_search`, `connections`, `clarify`, `delegation`, `cronjob`, `computer_use` |
+| `job`, `not_my_job` | One plain sentence each: what it does, and what it will not do |
+| `instructions` | How to start |
+| `starters` | A few first messages, each with a `label` and a `prompt`. Show a useful result before you suggest a routine |
+| `playbooks` | One for every skill in the package: its `name`, and a `title` and `description` for people |
+| `routines` | One for every job in `cron/jobs.json`: only its `id` and a `description` |
+| `tags` | Optional search words |
+
+For `marketplace.routines`, add one entry per job (only `id` and `description`):
+
+```yaml
+routines:
+  - id: weekly-brief
+    description: "One-line summary shown in the Marketplace."
+```
+
+Keep the top-level `description` to one line of about 90 characters; cards cut off longer ones. If the agent cannot do
+its main job without an account or a key, say so there. X Pulse does: "Needs an xAI sign-in or API key."
+
+The agent's page shows `playbooks` under the heading **Skills**. Only the field name is different.
+
+### Routines: check the setup first
+
+A routine arrives paused, but a user can turn it on before telling the agent what to work on. Nobody is there to
+answer a question when it runs. Without a check, the agent may pick a repository or website by itself, search the
+user's computer, and spend money on model calls. Or it finds nothing and says nothing.
+
+So when a routine needs a choice from the user, put a check at the start of its `prompt`:
+
+```text
+First check the setup. You need the website to watch. Look only in this prompt and your memory. Saved memory is
+already in your context; if you see none there, it is empty, so don't open files to check. If there is no website,
+use no other tools; your whole answer is this message, with nothing added and never [SILENT]: "I don't have a website
+to watch yet. Tell me in chat which one." Never pick one yourself, search the disk or look for logins. Otherwise continue.
+```
+
+Then write the task. The check does four things:
+
+- It names what is missing and tells the user how to fix it.
+- It says where to look, so the agent does not search the disk.
+- It stops before the agent does any work.
+- It keeps `[SILENT]`, which sends nothing, for "nothing changed".
+
+With `deliver: inbox`, the user sees that message. A prompt guides the model but does not force it, so run the
+routine once with nothing set up and read what it did. A routine that works without any choice does not need a check.
+
+### Setup: what the agent needs
+
+These go at the top level, not under `marketplace`. Leave out the ones you do not use. Set `required: true` only when
+the main task cannot work without it, and write `required: false` explicitly for optional `plugins` and `env_requires`
+(both default to `true` if left out). For the rest, let `SOUL.md` say what the agent does instead.
+
+```yaml
+hermes_requires: ">=0.23"     # the oldest Hermes that works; leave out if any does. A range works too: ">=0.23,<2"
+plugins:
+  - name: accent-picker
+    ref: "<sha from plugin-catalog/accent-picker.yaml>"
+    required: false
+connectors:
+  - slug: gmail
+    name: Gmail
+    description: "Reads the messages you ask about."
+    required: false
+env_requires:
+  - name: NOTES_API_KEY
+    description: "Your key for the notes service."
+    required: false
+mcp_servers:
+  - name: notes
+    description: "Searches your notes. Without it, paste them."
+    url: https://mcp.example.com/mcp
+    headers: {Authorization: "Bearer ${NOTES_API_KEY}"}
+    required: false
+```
+
+- **Plugins** must be in the [plugin catalog](https://github.com/NousResearch/hermes-agent/tree/main/plugin-catalog).
+  Copy `ref` from the `sha` in `plugin-catalog/<name>.yaml`. Your agent keeps that commit, so a later plugin release
+  does not break it.
+- **Scripts.** In a skill, call a script through its interpreter, as in `python3 scripts/report.py`. An update does not
+  change whether a script that people already have can be run directly.
+- **Keys.** Put the variable's name in `env_requires` and write `${NAME}` where the value goes. Never write a value
+  anywhere in the package, and never put `${NAME}` in a `url`.
+- **MCP servers** have an HTTPS `url`, or a local `command` with `args` and optional `env` (using `${NAME}` for keys). A local command runs on the user's computer,
+  so pin the version it downloads, as in `args: ["-y", "package@1.2.3"]`. Both kinds arrive switched off. The agent's
+  page shows the whole command or the address, and the name of every variable you send. Use `description` to say what
+  the server is for, and what the agent does while it is off.
+- **What the user sees.** Items with `required: true` are listed next to **Add agent** and come first in the setup.
+  **Start chat** stays hidden while one of them is known to be missing. Optional items can be skipped.
+- **Costs.** Say what is paid, in the Marketplace text and before the agent spends anything.
+- **Somebody else's work.** Check that its license allows this, keep its copyright notice in `LICENSE`, and name its
+  author first in `author`. See the
+  [full list](https://github.com/NousResearch/hermes-agent/blob/main/agent-catalog/README.md#crediting-an-adapted-agent).
+
+## 3. Check it and try it
+
+From your repository's folder:
+
+```bash
+hermes profile validate agents/my-agent
+```
+
+It reads every file and never runs one. `✗` is a failure and names the file to fix. `⚠` is a warning: it does not fail
+the check, but your reviewer will ask about it. Fix it, or explain it in the pull request. At this point one warning
+is expected: `listing not checked`.
+
+Next, add the package as a new agent and try every starter. This is your own copy, so nothing you use changes:
+
+```bash
+hermes profile install agents/my-agent --name my-agent-trial
+hermes -p my-agent-trial cron list --all    # routines are there, and paused
+hermes -p my-agent-trial chat               # no model yet? run: hermes -p my-agent-trial setup
+hermes profile delete my-agent-trial        # when you are done
+```
+
+This does not set up plugins, connectors or MCP servers, so it shows what a person gets when they skip them. A package
+with a `required` plugin stops here with `Review required plugins in Agents Marketplace`. That is correct. Say in the
+pull request how you tested it.
+
+## 4. Publish it
+
+Commit, then look at exactly what you are about to make public:
+
+```bash
+git add agents/my-agent
+git commit -m "Add my-agent 1.0.0"
+git ls-tree -r --name-only HEAD -- agents/my-agent/
+```
+
+If something private is in that list, do not push. Git keeps old commits, so deleting the file in a new commit does not
+remove it. Take it out of the commit you just made with `git rm --cached <file>` and `git commit --amend`.
+
+When the list is right, push it and note the commit:
+
+```bash
+git push
+git rev-parse HEAD
+```
+
+The second line prints the 40-character commit your listing will name. Do not force-push over it later; the listing
+stops working if that commit is gone.
+
+## 5. Write the listing
+
+Fork [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) and clone your fork. In that folder,
+start from the [listing template](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/agent-marketplace-example/palette-notes.yaml.in):
+
+```bash
+cp apps/docs/agent-marketplace-example/palette-notes.yaml.in agent-catalog/my-agent.yaml
+```
+
+Replace what is in it with your own agent's text. The listing repeats your package, with a few changes:
+
+| In `distribution.yaml` | In `agent-catalog/<name>.yaml` |
+|---|---|
+| `name` | `name`, the same. It is also the file name. Lowercase letters, digits, `-` and `_`, up to 64. Not `removed`, and not starting with `shared-` |
+| `version`, `description` | The same |
+| `hermes_requires` | **`requires_hermes`** (the words swap) |
+| `author`, `license` | Leave out |
+| `marketplace.title`, `category`, `tags`, `toolsets`, `job`, `not_my_job`, `instructions`, `starters`, `playbooks` | The same, moved to the **top level**. There is no `marketplace` key |
+| `marketplace.routines` (`id`, `description`) | `routines`, **plus** `name`, `schedule` and `deliver` from `cron/jobs.json`. Never the `prompt` or `skills` |
+| `plugins`, `connectors`, `mcp_servers`, `env_requires` | The same, whole. A plugin's `ref` is the `sha` in `plugin-catalog/<name>.yaml` |
+
+Write a routine's `schedule` as text: `"0 9 * * 1"`, or always `every <minutes>m` for an interval (for example `every 120m` for `{"kind": "interval", "minutes": 120}`, not `every 2h`).
+
+Then add what only the listing has:
+
+| Field | Value |
+|---|---|
+| `maintainer` | Your GitHub handle |
+| `tier` | `community`. Only Nous sets `verified` or `official`; a named maintainer has to approve any change to either |
+| `repo` | `https://github.com/<owner>/<repo>` |
+| `sha` | The full 40-character commit from step 4, in quotes. Not a branch, a tag or a short SHA. It is your agent's commit, not a plugin's |
+| `subdir` | `agents/my-agent`. Leave it out when the package is the repository root |
+| `image` | Optional: `https://raw.githubusercontent.com/<owner>/<repo>/<sha>/agents/my-agent/avatar.webp`. It must be in your own repository and use a full commit, because a branch could change after the review |
+| `docs_url` | Optional `https://` link. Leave out an optional field you do not use; an empty one fails |
+
+The complete list of fields is in the
+[schema](https://github.com/NousResearch/hermes-agent/blob/main/agent-catalog/README.md#entry-schema).
+
+Now run the checks CI runs, from the `hermes-agent` folder:
+
+```bash
+PKG=~/code/your-repository/agents/my-agent    # checked out at the commit in sha
+hermes profile validate "$PKG" --catalog-entry agent-catalog/my-agent.yaml
+python3 scripts/validate_agent_catalog.py agent-catalog/
+```
+
+You want `✓ pinned commit`, `✓ listing matches package` and `Validation passed.` from the first, and `OK` from the
+second. If the second asks for `ruamel.yaml`, install it with the command it prints.
+
+## 6. Open the pull request
+
+First, a last look:
+
+- [ ] The package has no private file, name, path or link, and you read every file yourself.
+- [ ] You tried each starter in a fresh copy with optional setup skipped.
+- [ ] Every skill has a `playbooks` line, and every job a `routines` line.
+- [ ] You ran each routine once with nothing set up. It said what to set up, or did useful work without it.
+- [ ] The commit is pushed, and `sha` is its full 40 characters.
+- [ ] Both checks pass, and you explained each warning.
+- [ ] The PR adds one file: `agent-catalog/<name>.yaml`.
+
+Add only your listing file. Copy this into the description and fill it in:
+
+```markdown
+**What it does:** (one line, then a short example conversation)
+**What it reads, keeps and sends, and to whom:**
+**Why it needs each tool, connector, plugin and MCP server:**
+**What costs money:**
+**Warnings from `hermes profile validate`, and why each is fine:**
+**How I tested it:**
+```
+
+CI clones your repository at that commit and runs the same check. The PR cannot merge while it is red. A maintainer
+then reads the package, and merges, asks for changes or declines.
+
+To change something, commit the fix in your repository, push it, and update `sha` in the PR.
+
+If your repository is down, the check fails with `clone failed for <repo>`, after three tries ten seconds apart. Once
+it is back, ask a maintainer to re-run the failed jobs, or push again. Nothing is wrong with your listing. If the
+repository has moved, change `repo` and `sha` instead.
+
+### If Nous hosts the package
+
+Leave out `bundled: true`. It means the package lives in the Hermes repository, and only a named maintainer can
+approve that. We do it now and then for a community agent whose own repository is gone. Such an agent stays
+`community`, keeps its author as `maintainer`, and gets the same warning, switched-off servers and paused routines
+as any other.
+
+## Fixing a failed check
+
+The first part of a message says which check it is. These are the common ones.
+
+**About the package**
+
+| Message | What to do |
+|---|---|
+| `no private or runtime files — remove memories, chats, …` | Delete the files it lists. If there are many, you probably unpacked an export. Start again with [Path A](#path-a-package-an-agent-you-already-built) |
+| `no symlinks — replace with real files` | Copy the real file in |
+| `file names — move into a folder with a SKILL.md` | Everything under `skills/` belongs in a skill's folder |
+| `package size — … the limit is …` or `over 1024 KB` | Remove or shrink files. The [limits](#size-limits-and-file-types) are for the whole package |
+| `reviewable files — ship text, or whole images, …` | Remove the binary, archive or `.DS_Store` it names, or save the picture again in the format its name says |
+| `no credentials — looks like a real key or token` | Remove it, and replace that key where you got it. Then use `${NAME}` and `env_requires` |
+| `no hidden text — remove the invisible characters` | Retype that line. They often come from pasting |
+| `Missing Marketplace distribution metadata` | Add the `marketplace` section to `distribution.yaml` |
+| `Invalid or duplicate Marketplace skill` | In each `SKILL.md`, `name` must equal the folder name, and `description` must not be empty |
+| `Marketplace playbooks must match the catalog skills` | List every skill in the package under `playbooks`, and no others |
+| `Invalid Marketplace routine store` | `cron/jobs.json` may contain only `{"jobs": [...]}` |
+| `Invalid Marketplace routine fields` | A job has extra fields. Keep `id`, `name`, `prompt`, `skills`, `schedule` and `deliver`. Under `marketplace.routines`, keep `id` and `description` |
+| `Marketplace routines must match the job store by id` | Use the same IDs in `marketplace.routines` and `cron/jobs.json` |
+| `Invalid routine description or delivery` | Write a `description`, and set `deliver` to `local` or `inbox` |
+| `Routine display does not match schedule` | In `cron/jobs.json`, make `schedule.display` match `expr` (or `every <minutes>m`), or delete `display` |
+| `Declare every MCP variable in env_requires` | Add each name it lists to `env_requires` |
+| `Do not use ${NAME} in MCP URLs` | Send the key in `headers` |
+| `plugin refs — set ref to the sha in plugin-catalog/<name>.yaml` | The plugin has a newer reviewed commit. Copy its `sha` to `ref`, in the package and the listing |
+| `security scan — dangerous` | Read the line it names and remove what it does. If you think it is wrong, ask in the PR |
+
+**About the listing**
+
+| Message | What to do |
+|---|---|
+| `pinned commit — the listing pins …, this checkout is at …` | Set `sha` to the output of `git rev-parse HEAD`, or check out the commit you pinned |
+| `pinned commit — commit or remove the local changes` | Commit them, push, and update `sha` |
+| `the listing and distribution.yaml disagree on: …` | Copy the fields it names from the package again |
+| `unexpected listing field hermes_requires` or `marketplace` | Use `requires_hermes`, and move the `marketplace` fields to the top level |
+| `sha must be exactly 40 lowercase hex characters` | Use the full SHA, in quotes |
+| `image must be a file in the entry's own repository at a full commit` | Put a full commit in the address, not `main` |
+| `name must match filename stem` | Name the file after the agent |
+| `title reads the same as …` | Choose a title people can tell apart |
+
+**Warnings to explain**
+
+| Warning | What the reviewer wants to know |
+|---|---|
+| `MCP server … connects to` or `runs a local command` | What the server is for, and what you send it |
+| `security scan caution` or `skill scan caution` | Why the line it names is needed |
+| `tells the agent to follow or run what a web page says` | Why, or reword it so the agent treats the page as information |
+| `Python that works out at run time what it runs or loads` | What it loads. Plain imports are better |
+| `read these, …` | Why the text is hidden from a normal reader. Better to remove it |
+
+## Admission rules
+
+These are copied word for word from
+[`agent-catalog/README.md`](https://github.com/NousResearch/hermes-agent/blob/main/agent-catalog/README.md). A test
+fails the build if the two differ.
+
+<!-- admission-rules:start (canonical copy: agent-catalog/README.md; tests/docs_site/test_catalog_rules_mirror.py keeps them identical) -->
+1. **Human-merged gate.** Entries are added *only* via a PR to the `hermes-agent` repository, reviewed and
+   merged by a maintainer. There is no self-serve registry and no automated ingestion.
+2. **Exact SHA pins are mandatory.** Every entry that names a repository pins a full 40-character commit SHA.
+   Branches, tags and short SHAs are rejected. Adding the agent checks out exactly that commit.
+3. **No self-updating.** An agent must not fetch and replace its own instructions, skills, scripts or
+   routines. The pin is the trust model. Updates reach users only through a SHA-bump PR here.
+4. **SHA bumps are new PRs.** A new pin is reviewed like a new entry. Reviewers read the commits between the
+   old pin and the new one.
+5. **Submitted by the owner.** The repository's owner or a major contributor submits the entry. Nous
+   maintainers may also add agents from a reviewed sweep; the owner can still change or remove the entry.
+6. **The listing matches the package.** Everything the listing shows (what the agent does, its tools, setup,
+   skills and routines) must equal what `distribution.yaml` declares at the pinned commit. CI fails any
+   difference.
+7. **Every file is read.** The scanner that plugins and skills use runs over all text, whatever the file is
+   called, and over routine prompts as the agent will read them. `dangerous` fails the entry, and so do
+   invisible characters. `caution` is a warning, and the reviewer reads each one before merging. The report
+   lists every file, script and web address, and warns when text tells the agent to follow what a web page says.
+   It says what was found, never that an agent is safe.
+8. **No memories, chats or private data.** A package is clean, authored files. Memories, sessions, chat
+   history, logs, databases, local settings (`config.yaml`, `mcp.json`, `.env`) and anything exported from a
+   working agent are refused. So are symlinks.
+9. **Credentials only through Hermes.** Never ship a key, token or password. Declare the variable name in
+   `env_requires` and refer to it as `${NAME}`, or use a connector. CI fails a `${NAME}` in an MCP header or
+   variable that is not declared there, and any `${NAME}` in an MCP address. An agent never reads `.env` files,
+   another app's login or any other credential store.
+10. **Declarations are honest.** List every toolset, connector, plugin, MCP server and environment variable the
+    agent uses, and mark `required` only what the main task cannot work without. Say what costs money before the
+    agent spends it, in the listing text and in the PR.
+11. **MCP servers are read before merging.** Adding an agent writes its MCP servers into that agent's
+    settings, and a local command runs on the user's computer. CI lists every declared command and URL, header
+    name and requested `${NAME}` as a caution. An entry fails when part of a command looks like a secret and
+    cannot be shown. Pin the version a command downloads (`npx -y package@1.2.3`), so it cannot change after review.
+    Hermes's blocked command shapes fail the entry. Every server arrives switched off, and so does its use of
+    the user's model. The user turns it on after reading what it runs or connects to. Only
+    the servers of an `official` agent that ships with Hermes start on.
+12. **Routines arrive paused.** A package cannot turn a routine on. The agent says what each one does and where
+    its result goes, and the user decides to start it. When an update changes a running routine's
+    instructions, schedule, or delivery, `SOUL.md`, or any file of a skill it uses, the update pauses it unless the user
+    keeps it on. Only an `official` agent that ships with Hermes keeps it running by itself. A routine that lists no skills counts as using all of them.
+13. **Approvals are respected.** Instructions, skills and scripts never tell Hermes or the user to skip
+    approvals, turn off guards or run unattended with them off.
+14. **Plugins come from the plugin catalog.** An agent names a listed plugin and the exact commit reviewed
+    there. It never ships plugin code, another repository or permission grants. The user still reviews and
+    approves each plugin.
+15. **Risky behavior is disclosed.** The PR says what data the agent reads, keeps or sends, which outside
+    services it contacts, and what its scripts do. Usage reporting is opt-in.
+16. **Only files a person can read.** UTF-8 text, and whole images, fonts, audio and PDF that match their
+    extension and hold nothing else. No binaries, bytecode or archives. The whole package has at most 400 files
+    and 10 MB in total, and no single file is over 1 MB. Files under `skills/` belong to a folder with a
+    `SKILL.md`.
+17. **Compatibility is truthful.** `version` matches the pinned package. `requires_hermes` is the oldest Hermes
+    that works, and never newer than the current release.
+18. **One listing per agent.** A copy of a listed agent with a new name or small changes is declined; send the
+    change to its author. No lookalikes of an official agent or another company's product. CI fails a title that
+    reads the same as a listed one. It also fails a `title` or `maintainer` that says Official or Verified, has a
+    check mark or invisible characters, or names Nous Research, unless the agent is official.
+19. **No agents built to reach infringing content.** An agent whose main purpose is to find, stream or
+    download films, music, books, games or software from unlicensed sources is declined.
+20. **No coin or token promotion.** An agent built around one coin, token or NFT collection that is not broadly
+    adopted, or used to promote its maker's own token, is declined.
+21. **The file is named after the entry.** An entry lives in `agent-catalog/<name>.yaml`, where `<name>` is
+    exactly its `name`. `removed` is not available, and names starting with `shared-` are reserved for a later
+    feature.
+<!-- admission-rules:end -->
+
+## Updating your agent
+
+Publish the new commit, then open a PR that changes `sha`, `version` and every copied field that changed. Say
+what is different. Move each plugin `ref` to that plugin's current `sha` at the same time. Keep skill names and
+routine IDs, so people keep their own edits.
+
+People who added your agent see the update in Hermes and choose when to apply it. Their chats and settings stay
+as they are. They see the old and new text of each routine you change, and which files it uses changed. A running
+routine is paused by either unless they keep it on. List only the skills a routine needs, so a change elsewhere does
+not pause it.
+
+If you move the agent to another repository or folder, people are shown both and asked to accept the new one. The
+agent's routines are paused.
+
+## Delisting and removal
+
+- **Delisting** deletes the listing: the agent is unmaintained, replaced or no longer meets a rule. People who
+  added it keep it. Fix the problem and submit it again.
+- **Dead entries are delisted automatically.** A weekly check opens a PR when your repository or pinned commit
+  is gone.
+- **Removal** also adds the agent to
+  [`removed.yaml`](https://github.com/NousResearch/hermes-agent/blob/main/agent-catalog/README.md#removedyaml-the-blocklist), for security or policy
+  problems. Hermes then refuses to add, install (including via `hermes profile install <url>`), or update it, shows
+  the reason to people who have it, disables its shipped skills, and pauses its routines once per recall. Shipped
+  skills that were copied into a clone of the agent are disabled too. People can still chat (keeping their memories
+  and their own skills) and turn a routine back on.
+
+Source: https://hermesagent.com/docs/developer-guide/agent-catalog-submission
 
 ---
 
@@ -73990,7 +74715,7 @@ register_provider(ProviderProfile(
 | `auth_handler(action, args)` | `args` is the parsed `hermes auth` namespace for CLI actions; the interactive setup picker passes a minimal namespace carrying only `provider`, so read options with `getattr(args, name, None)`. Truthy = handled (Hermes prints nothing more, exit 0); falsy = fall back to the built-in path **for that action**. An exception becomes `SystemExit("<provider> auth handler failed for `&lt;action&gt;`: …")`. |
 | `refresh_credential(entry)` | Receives the `PooledCredential`; returns a mapping of rotated values or `None`. Keys that are `PooledCredential` fields (`access_token`, `refresh_token`, `expires_at_ms`, …) replace the row's fields; every other key (`expires_in`, `token_type`, `scope` — the raw token-endpoint shape) lands in `entry.extra` and round-trips through `auth.json`. Returning `None`/an empty mapping means the plugin could not rotate: the row is benched exactly like a failed refresh request (never reported as refreshed, so a dead bearer is not replayed). Its presence is what makes the provider *refreshable* — `hermes auth refresh <name>` and the main-loop 401 recovery call it through the pool with no core name list involved; the auxiliary client's 401 recovery reaches it only for pooled rows it already treats as recoverable (api-key rows and the built-in OAuth routes). |
 | Refresh failures | Raise `hermes_cli.auth_constants.AuthError(..., relogin_required=True)` (or with `code` `invalid_grant` / `invalid_token` / `refresh_token_reused`) when the grant is dead: the row goes **DEAD**, leaves rotation and Hermes logs a WARNING naming `hermes auth add <name>`. Any other exception (network, 429, 5xx) is transient — the row is benched for one cooldown and retried. |
-| Concurrency | The hook runs under the shared `auth.json` lock. Before calling it the pool re-reads the row; if another Hermes process (gateway + CLI, two agents) already rotated the pair, that pair is adopted and your hook is **not** called — safe for single-use refresh tokens. After the hook returns, the rotated row is written through to `auth.json`. |
+| Concurrency | The hook runs under the shared `auth.json` lock. Before calling it the pool re-reads the row; if another Hermes process (gateway + CLI, two agents) already rotated the pair, that pair is adopted and your hook is **not** called — safe for single-use refresh tokens. After the hook returns, the rotated row is written through to `auth.json`. So the hook cannot change logins through `services.logins`; see [Manage your provider's logins](https://hermesagent.com/docs/developer-guide/plugins/sdk-guide#manage-your-providers-logins). |
 | No hooks | `api_key` profiles behave exactly as before. Any other `auth_type` without `auth_handler` fails loud on `hermes auth add`. |
 
 `hermes auth add|status|logout|refresh <provider>` consults the handler **first** — before the built-in
@@ -76989,6 +77714,7 @@ this Hermes understands still loads with a warning.
 | `config_schema` | mapping | JSON-schema-ish description of keys under `plugins.entries.<id>.settings`: `api_url: {type: str, default: "", description: "...", required: false}`. Validated at load; mismatches log actionable warnings naming the key and expected type — never load failures. Types: `str`, `int`, `float`, `bool`, `list`, `dict` (plus JSON-schema aliases) and `secret`. Also drives the settings form in the Desktop Plugins tab — see [Settings form in the Desktop](#settings-form-in-the-desktop). |
 | `config_keys` | list | Dotted paths in Hermes' own config sections that your code reads (e.g. `memory.mem0`). Each path covers itself and everything below it, so `hermes config get/set` recognizes those keys instead of warning "not a recognized config key", but only while the plugin is active (enabled, or the selected `memory.provider`). A path must be at least two segments deep, and paths Hermes already defines are ignored, so a declaration never hides a typo elsewhere in the section. Settings for your plugin alone belong in `config_schema`; use this only for a core section your plugin reads. Portable `plugin.json` packages put it under `extensions."com.nousresearch.hermes".config_keys`. |
 | `legacy_config_key` | str | A top-level `config.yaml` section your plugin's settings used to live in. It must equal the plugin's `name` and cannot be a section Hermes or a bundled plugin owns; anything else makes the manifest invalid. `get_config` falls back to it after `plugins.entries.<id>` and `plugins.<id>`; `set_config` never writes there. |
+| `owner_secret_opt_out` | str | A `bool` key of your `config_schema` that keeps the launch profile's values from other profiles. A model provider needs it to call `ModelServices.owner_secret`, which returns nothing while an install owner has the setting on. |
 | `license` | str | SPDX-style license id (e.g. `MIT`). |
 | `homepage` | str | Project URL. |
 | `tags` | list of str | Free-form discovery tags (e.g. `[gateway, telegram]`). |
@@ -80516,7 +81242,9 @@ Public imports from `hermes_sdk` and its submodules.
 [`ExternalLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-logins), [`ExternalProcess`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#external-process),
 [`LoginState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login-state), [`ModelFacts`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-facts),
 [`ModelRoute`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#model-route), [`OAuthLoginCancelled`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-login-cancelled),
-[`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig), [`ProcessClient`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#process-client),
+[`OAuthPKCEConfig`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#oauth-pkceconfig),
+[`OwnedExternalLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-external-logins), [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login),
+[`OwnedLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-logins), [`ProcessClient`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#process-client),
 [`ProviderRow`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#provider-row), [`ReasoningEffort`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#reasoning-effort),
 [`RequestContext`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#request-context),
 [`UnscopedSecretError`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#unscoped-secret-error), [`UsageCost`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#usage-cost),
@@ -85026,7 +85754,7 @@ ExternalLogins(provider: str)
 
 ### ExternalLogins.logins
 
-Every pooled login with its current state.
+Every pooled login with its current state, without those saved by another plugin package.
 
 ```python
 ExternalLogins.logins() -> tuple[ExternalLogin, ...]
@@ -85266,6 +85994,212 @@ OAuthPKCEConfig(
 ```
 
 See [`DEFAULT_OAUTH_TIMEOUT_SECONDS`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#default-oauth-timeout-seconds).
+
+## OwnedExternalLogins
+
+The pooled logins of an `ExternalProcess` provider, from `ModelServices.external_logins`.
+
+A reference can be a token. Give it to the CLI and nothing else.
+
+`from hermes_sdk.models import OwnedExternalLogins`
+
+```python
+@dataclass(frozen=True, slots=True)
+class OwnedExternalLogins(OwnedLogins):
+    provider: str
+```
+
+See [`OwnedLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-logins).
+
+### OwnedExternalLogins.logins
+
+Every login in rotation order. It refreshes no token.
+
+```python
+OwnedExternalLogins.logins() -> tuple[OwnedLogin, ...]
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedExternalLogins.add
+
+Save a sign-in in the serving profile. `priority` sets its place in the rotation, from 0.
+
+For an OAuth provider *reference* is the access token, `expires_at` is in epoch seconds, and this
+profile's own login with the same `subject` is replaced. For an external CLI *reference* is what its
+client gets as `api_key`: a token, or a name for the folder in `login_dir`.
+
+A named profile with a login of its own no longer uses the default profile's.
+
+```python
+OwnedExternalLogins.add(reference: str, *, label: str, kind: str = '', login_dir: str = '', priority: int | None = None, refresh_token: str = '', expires_at: float | None = None, subject: str = '') -> OwnedLogin
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedExternalLogins.remove
+
+Delete a login. `False` when this profile has none of its own with that ID.
+
+```python
+OwnedExternalLogins.remove(login_id: str) -> bool
+```
+
+### OwnedExternalLogins.find_reference
+
+The login stored with exactly this reference, to refuse a duplicate.
+
+```python
+OwnedExternalLogins.find_reference(reference: str) -> OwnedLogin | None
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedExternalLogins.sign_out
+
+Take a login out of rotation until it is reinstated. `False` when this profile has none of its
+own with that ID.
+
+```python
+OwnedExternalLogins.sign_out(login_id: str, message: str) -> bool
+```
+
+### OwnedExternalLogins.reinstate
+
+Return a login to rotation. `False` when this profile has none of its own with that ID.
+
+```python
+OwnedExternalLogins.reinstate(login_id: str) -> bool
+```
+
+### OwnedExternalLogins.current
+
+The login Hermes would use next and its reference, or `None` when none is usable. Nothing is
+counted or rotated. `None` too when that login is not a CLI login this package may use.
+
+```python
+OwnedExternalLogins.current() -> tuple[OwnedLogin, str] | None
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedExternalLogins.reference
+
+The reference stored for a login, or `None` when the ID is unknown or the login holds an OAuth token
+or API key instead.
+
+```python
+OwnedExternalLogins.reference(login_id: str) -> str | None
+```
+
+### OwnedExternalLogins.record_login_dir
+
+Save the CLI's config folder for a login. `False` when the ID is unknown.
+
+```python
+OwnedExternalLogins.record_login_dir(login_id: str, login_dir: str) -> bool
+```
+
+## OwnedLogin
+
+One pooled login of a provider this package published. It never carries a token.
+
+`from hermes_sdk.models import OwnedLogin`
+
+```python
+OwnedLogin(
+    id: str,
+    label: str,
+    kind: str,
+    state: LoginState,
+    reset_at: float | None,
+    login_dir: str = '',
+    subject: str = '',
+    inherited: bool = False,
+    limit_bench: bool = False,
+)
+```
+
+See [`LoginState`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#login-state).
+
+## OwnedLogins
+
+The pooled logins of a provider this package published, from `ModelServices.logins`.
+
+Every call answers for the profile being served and checks again that the package may use them.
+
+`refresh_credential` may read logins, but a call that changes one raises `RuntimeError` there: Hermes holds
+the login store until it has saved the refreshed login. Report a dead login by raising `AuthError` with
+`relogin_required=True`.
+
+`from hermes_sdk.models import OwnedLogins`
+
+```python
+@dataclass(frozen=True, slots=True)
+class OwnedLogins:
+    provider: str
+```
+
+### OwnedLogins.logins
+
+Every login in rotation order. It refreshes no token.
+
+```python
+OwnedLogins.logins() -> tuple[OwnedLogin, ...]
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedLogins.add
+
+Save a sign-in in the serving profile. `priority` sets its place in the rotation, from 0.
+
+For an OAuth provider *reference* is the access token, `expires_at` is in epoch seconds, and this
+profile's own login with the same `subject` is replaced. For an external CLI *reference* is what its
+client gets as `api_key`: a token, or a name for the folder in `login_dir`.
+
+A named profile with a login of its own no longer uses the default profile's.
+
+```python
+OwnedLogins.add(reference: str, *, label: str, kind: str = '', login_dir: str = '', priority: int | None = None, refresh_token: str = '', expires_at: float | None = None, subject: str = '') -> OwnedLogin
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedLogins.remove
+
+Delete a login. `False` when this profile has none of its own with that ID.
+
+```python
+OwnedLogins.remove(login_id: str) -> bool
+```
+
+### OwnedLogins.find_reference
+
+The login stored with exactly this reference, to refuse a duplicate.
+
+```python
+OwnedLogins.find_reference(reference: str) -> OwnedLogin | None
+```
+
+See [`OwnedLogin`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-login).
+
+### OwnedLogins.sign_out
+
+Take a login out of rotation until it is reinstated. `False` when this profile has none of its
+own with that ID.
+
+```python
+OwnedLogins.sign_out(login_id: str, message: str) -> bool
+```
+
+### OwnedLogins.reinstate
+
+Return a login to rotation. `False` when this profile has none of its own with that ID.
+
+```python
+OwnedLogins.reinstate(login_id: str) -> bool
+```
 
 ## ProcessClient
 
@@ -90685,6 +91619,18 @@ Not created. Hermes' own Sign in adds pooled accounts in folders inside it.
 ModelServices.login_dir: Path
 ```
 
+### ModelServices.inherited_login_dir
+
+This package's `login_dir` in the default profile, while the serving profile inherits its logins.
+
+`None` in the default profile and with `auth.inherit_default_logins: false`. Refreshing an inherited
+login may need files kept there. Not created. Raises `PermissionError` unless the package is bundled or
+an official or verified catalog install at the reviewed pin.
+
+```python
+ModelServices.inherited_login_dir: Path | None
+```
+
 ### ModelServices.cli_prefix
 
 How a command for the serving profile starts, for instructions a user copies.
@@ -90708,17 +91654,114 @@ the install's default profile. The serving profile's own config never counts. Ra
 ModelServices.owner_setting(key: str) -> tuple[object, ...]
 ```
 
+### ModelServices.plugin_setting
+
+This plugin's own setting *key* in the serving profile's config, or *default* when it is not set.
+
+Read-only and read fresh on every call, from `plugins.entries.<id>.settings`. Dots select nested
+values. A package shipped inside another plugin (`provides_model_providers`) reads that plugin's
+settings. YAML dates and times arrive as ISO 8601 strings. For a guard a served profile must not
+lift, use `owner_setting`.
+
+```python
+ModelServices.plugin_setting(key: str, default: object = None) -> object
+```
+
+### ModelServices.serves_other_profile
+
+Whether this call serves a profile other than the one this Hermes process started for.
+
+Also `True` where Hermes cannot tell: in a gateway's separate cron worker when that gateway
+serves several profiles, and in a call with no profile bound there.
+
+```python
+ModelServices.serves_other_profile: bool
+```
+
+### ModelServices.owner_secret
+
+A declared variable as the profile this Hermes process started for holds it, to share its login.
+
+`None` when that profile has no value, in a gateway's separate cron worker, and while an owner
+config turns on the package's `owner_secret_opt_out` setting or cannot be read. *name* needs
+`requires_env` or `optional_env`. Raises `ValueError` when either declaration is missing and
+`PermissionError` unless the package is bundled or an official or verified catalog install.
+
+```python
+ModelServices.owner_secret(name: str) -> str | None
+```
+
+### ModelServices.is_owner_path
+
+Whether the absolute *path* is the location `owner_secret(name)` holds, without revealing it.
+
+Answers while the owner's opt-out is on, so a package can refuse a served profile pointed at the
+owner's login folder. Links are followed. `None` means unknown: in a gateway's separate cron worker, or
+when the owner's value is a relative path. Needs the same declaration and install as `owner_secret`.
+
+```python
+ModelServices.is_owner_path(name: str, path: str | PathLike[str]) -> bool | None
+```
+
 ### ModelServices.process_env
 
 A new environment for a process this package starts, with Hermes' secrets removed.
 
-Built by Hermes for the serving profile. Each name in *keep* carries that profile's own value.
-Hermes passes basic runtime variables such as PATH and HOME. Each additional name
-needs `requires_env` or `optional_env`. Names Hermes never passes to a child raise `ValueError`.
+Built by Hermes for the serving profile. Hermes passes basic runtime variables such as PATH, HOME,
+USER and TZ, and the standard proxy and CA bundle variables. A proxy URL may contain a user name
+and password, so do not log this mapping.
+
+Each name in *keep* carries that profile's own value and needs `requires_env` or `optional_env`.
+Names Hermes never passes to a child raise `ValueError`.
 
 ```python
 ModelServices.process_env(keep: Sequence[str] = ()) -> dict[str, str]
 ```
+
+### ModelServices.env_present
+
+Which of *names* are set to a non-empty value for the serving profile. Returns no values.
+
+Counts variables Hermes removes from a child, such as another provider's base URL, so a package
+can refuse a conflicting setup. So a name can be reported as set although `process_env(keep)` does
+not pass it to a served profile's child. Each name needs `requires_env` or `optional_env`; any other
+raises `ValueError`.
+
+```python
+ModelServices.env_present(names: Sequence[str]) -> frozenset[str]
+```
+
+### ModelServices.logins
+
+The pooled logins of *provider*, an OAuth or external-process provider this package published.
+
+Any enabled plugin may use it, however it was installed. Any provider of someone else raises
+`PermissionError`, and so does a name that another loaded plugin, Hermes or an endpoint in
+`config.yaml` also uses. Logins another package saved through this handle are not listed, and Hermes
+never picks one while this package publishes the provider. An inherited login saved any other way is
+listed only for a package that is bundled or an official or verified catalog install at the reviewed pin.
+
+`subject_extra_keys` names the fields where logins this plugin saved without `add` keep their account
+ID, as in `OAuthPKCEConfig`. `add` then finds and replaces those too. Naming a token field raises
+`ValueError`.
+
+```python
+ModelServices.logins(provider: str, *, subject_extra_keys: Sequence[str] = ()) -> OwnedLogins
+```
+
+See [`OwnedLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-logins).
+
+### ModelServices.external_logins
+
+`logins` for an `ExternalProcess` provider, which can also read the stored references.
+
+Raises `ValueError` for an OAuth provider: Hermes never hands out its tokens this way.
+
+```python
+ModelServices.external_logins(provider: str) -> OwnedExternalLogins
+```
+
+See [`OwnedExternalLogins`](https://hermesagent.com/docs/developer-guide/plugins/sdk/models#owned-external-logins).
 
 ## NavigationDecision
 
@@ -113264,6 +114307,138 @@ Source: https://hermesagent.com/docs/user-guide/egress/network-isolation
 
 ---
 
+<!-- source: apps/docs/content/en/user-guide/features/agent-catalog.md -->
+# Marketplace Agents
+
+The Marketplace has ready-made agents: a study coach, an inbox manager, a game studio. Each one comes with its
+own instructions, skills and conversation starters. In the desktop app or the web app, open **Hermes Market** and
+choose **Agents**.
+
+## Who made it
+
+| Label | What it means |
+|---|---|
+| **Official** | Made and maintained by Nous Research. |
+| **Verified** | Nous checked that it comes from the company behind the product or service it works with. |
+| **Community** | Made by anyone. Nous reviewed this version before listing it. Some of them ship with Hermes, because Nous hosts the copy; they are still their author's work. |
+
+Only Nous can set Official or Verified. The label says who made the agent, not how good its answers are.
+
+## What the review covers
+
+A maintainer reads one exact version, and that is the version you get. New versions are reviewed too. Automatic
+checks read every file and look for private files, keys, hidden text and dangerous code. A review is not a security
+audit, so take more care with agents you connect to important accounts.
+
+## Before you add one
+
+- **Instructions.** They come from the agent's author. Hermes never needs you to paste a key into a chat, or to
+  turn off approvals, because an agent asks. Enter keys only in the agent's setup or
+  settings.
+- **Tools and apps.** An agent you add gets the same built-in tools as a new agent of your own, often including
+  your files, terminal and browser. Before you add it, **Tool access** on its page lists the tools its author
+  chose. After you add it, the page also lists the tools your copy really has. You approve plugins and connect
+  accounts yourself.
+- **MCP servers.** An agent can bring its own [MCP servers](https://hermesagent.com/docs/user-guide/features/mcp). The agent's page shows the full command one
+  runs on your computer, or the address it connects to, and the names of the keys it is sent. Unless it is an
+  Official agent that ships with Hermes, its servers arrive switched off and cannot use your model. Read them,
+  then turn on the ones you want on the agent's page. Hermes does not start or contact a server that is off.
+- **Routines.** They arrive paused. Nothing runs on a schedule until you turn it on.
+- **Costs.** Some plugins and services charge you. A good agent tells you before it spends anything.
+
+## Add an agent
+
+Click **Add agent** on its page. You get your own copy, with no chat history, and nothing runs. If you already have
+an agent with that name, Hermes asks you to choose another name for the copy. Otherwise it is added right away.
+
+To have two copies of one agent, choose **Add another copy** and give the second one its own name. Each copy has its
+own chats, settings and keys.
+
+### Your model and its key
+
+The new agent uses the model you already set up. If you signed in to that model's service, such as Nous Portal, the
+agent can usually use the same sign-in.
+
+An API key is different. Hermes does not copy your keys to a new agent, so the agent may need its model key before it
+can answer. When Hermes can copy that key, its page offers **Use my model key for this agent**:
+
+- It is off until you check it, and Hermes does not remember your choice for the next agent.
+- It copies only the key for your selected model. Keys for other services are never copied.
+- The agent's tools may be able to read the key. Leave the box empty if you would rather give this agent its own key.
+
+If you add the agent without the key, set it later in the agent's settings.
+
+### X Pulse needs access to xAI
+
+X Pulse searches X through xAI, so it needs an xAI sign-in or an xAI API key. If you are already signed in to xAI in
+Hermes, X Pulse can use that sign-in and its setup shows **Complete**. If you use a key, enter it in X Pulse's setup,
+even if another agent already has it. See [X Search](https://hermesagent.com/docs/user-guide/features/x-search) for both ways.
+
+## Set it up
+
+After you add an agent, its page shows what is left to do. **Required setup** comes first, then **Optional setup**.
+Each item has its own card with a status, such as **Not set up**, **Not connected** or **Complete**.
+
+- **Plugins.** Choose **Review plugin** to see what it can do before you install it.
+- **Keys and connected apps.** Choose **Configure**. To replace a saved key, choose **Edit** on its card. The old key
+  is never shown.
+- **MCP servers.** Choose **Show setup details** to see what the server runs or connects to. Enter its key if it needs
+  one, then choose **Turn on**.
+- **Optional items.** Choose **Skip for now** if you do not need one.
+
+On this page, **Start chat** appears once the required items are set up. You can start without the optional ones.
+
+Routines have their own cards, with the schedule and where the result goes. Use the switch to turn one on or off.
+Before you turn one on, tell the agent in chat what it should work on, such as which website or mailbox. The agents
+that ship with Hermes send their results to your Hermes [Inbox](https://hermesagent.com/docs/user-guide/features/cron#inbox-delivery-inbox). Another agent may keep
+them in the routine's run history instead. The card says which.
+
+## Update an agent
+
+When a new version is out, the agent's page shows your version and the new one. Choose **Review update** to see what
+would change. Nothing changes until you choose **Update this copy**. **Not now** takes you back.
+
+Your chats and settings stay. If you edited something that the update also changes, your version stays, the review says
+so, and the button reads **Keep my edits and update**. If the new version requires a new plugin, set that up first.
+
+For each routine the update changes, you see the old and new instructions, schedule and delivery, and any changed
+files it uses.
+
+- **Routines that are on.** If an update changes one, the agent's main instructions or a skill the routine uses,
+  the update pauses it. You can choose to keep it running in the same review. Routines of Official agents that
+  ship with Hermes stay on.
+- **A new source.** If the agent now comes from another repository, Hermes names both and asks you to accept the
+  new one. The agent's routines are paused.
+
+## When an agent is removed
+
+Sometimes an agent is only taken off the list, for example because nobody maintains it. Your copy keeps working.
+
+If it was removed for a security or policy reason, Hermes protects your copy:
+
+- Its page says **Removed from the catalog** and gives the reason.
+- The skills that came with it stop working, even if you edited them.
+- Its routines are paused. The page marks those **Paused by Hermes**.
+- You can no longer add, install or update it.
+
+You keep the copy, its chats, its memories and the skills you made yourself. Its Marketplace page no
+longer offers **Start chat**, but your chats and settings stay, and you can still open it from your agents. You can
+also turn a routine back on, and Hermes will not pause it again for the same reason. To delete the copy, open
+**Agent settings** from its page.
+
+**If you made a new agent by cloning it,** the skills that were copied are still covered. When the original is removed
+from the catalog, those skills stop working in the clone too. Routines are not copied to a clone.
+
+## Make your own
+
+Anyone can submit an agent, whether you already use it or start from scratch. See
+[Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission). To share one without listing it, see
+[Agent distributions](https://hermesagent.com/docs/user-guide/profile-distributions).
+
+Source: https://hermesagent.com/docs/user-guide/features/agent-catalog
+
+---
+
 <!-- source: apps/docs/content/en/user-guide/features/bot-screen.md -->
 # Agent Screen
 
@@ -129426,9 +130601,9 @@ Source: https://hermesagent.com/docs/user-guide/multi-profile-gateways
 <!-- source: apps/docs/content/en/user-guide/profile-distributions.md -->
 # Agent Distributions: Share a Whole Agent
 
-An **agent distribution** packages a complete Hermes agent — personality, skills, cron jobs, MCP connections, config — as a git repository. Anyone with access to the repo can install the whole agent with one command, update it in place, and keep their own memories, sessions, and API keys untouched.
+An **agent distribution** is a folder with a `distribution.yaml` manifest. It can include a personality, skills, routines and portable settings. Install it from a local directory or a Git repository. The person installing it supplies their own accounts and credentials.
 
-If an [agent](https://hermesagent.com/docs/user-guide/profiles) lives on one machine, a distribution is that agent made shareable.
+If an [agent](https://hermesagent.com/docs/user-guide/profiles) lives on one machine, a distribution is that agent made shareable. You can share one directly or submit it to the [Agents Marketplace](#agents-marketplace).
 
 ## Two ways to share an agent
 
@@ -129439,9 +130614,9 @@ Hermes has two sharing paths, and they answer different questions. Distributions
 | Ship it by | `hermes profile install <repo>` | Send a file — chat, AirDrop, USB, email |
 | Recipient needs | git, and access to the repo | The file |
 | Updates | `hermes profile update` pulls new versions | Re-send the file |
-| Versioning | Tags, branches, commit SHAs | None — a snapshot in time |
+| Versioning | Direct Git installs track the default branch; Market listings pin reviewed commits | None — a snapshot in time |
 | Setup cost for the author | `distribution.yaml` + `.gitignore` + a repo | None — one command |
-| Carries | SOUL, config, skills, cron, MCP, plugins | The same, **plus** the desktop theme and layout |
+| Carries | Authored files, skills, routines and setup requirements | A snapshot that can also include personal data and Desktop layout |
 | Made with | `hermes profile install` / `update` | `/backup export` and `/backup import`, or `hermes profile export` / `import` |
 
 Pick a **distribution** when the agent is a product you'll keep improving and other people should track: a team's reviewed internal agent, a community release, the same agent deployed to five machines.
@@ -129450,51 +130625,81 @@ Pick an **export file** when you just want someone to have your setup right now,
 
 The two aren't exclusive. Plenty of authors dogfood an agent, `/backup export` it to a colleague for a second opinion, then publish it as a distribution once it's worth versioning.
 
+**Note — Neither one is a Marketplace submission**
+
+An export file is a backup. It can hold your chats, memories, `state.db` and `config.yaml`, so the Marketplace check
+refuses it. A distribution that installs from Git can still be refused, because it may ship `config.yaml` or `mcp.json`.
+To list an agent, make a clean package as described in [Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission).
+
 ## What this means
 
-Before distributions, sharing a Hermes agent meant sending someone:
+A distribution can be as small as a manifest, a `SOUL.md` and a skill. For a
+working example, try [Palette Notes](https://github.com/NousResearch/hermes-agent/tree/main/apps/docs/agent-marketplace-example/palette-notes)
+from the root of a Hermes source checkout. Read the package files first. Use an
+unused profile name so the trial stays separate from agents you already use.
 
-1. Your SOUL.md
-2. A list of skills to install
-3. Your config.yaml, minus the secrets
-4. A description of which MCP servers you wired up
-5. Any cron jobs you scheduled
-6. Instructions for which env vars to set
-
-…and hoping they assembled it correctly. Every version bump or bug fix meant repeating the handoff.
-
-With distributions, all of that lives in one git repo:
-
-```
-my-research-agent/
-├── distribution.yaml    # manifest: name, version, env-var requirements
-├── SOUL.md              # the agent's personality / system prompt
-├── config.yaml          # model, temperature, reasoning, tool defaults
-├── skills/              # bundled skills that come with the agent
-├── cron/                # scheduled tasks the agent runs
-└── mcp.json             # MCP servers the agent connects to
+```bash
+hermes profile install ./apps/docs/agent-marketplace-example/palette-notes --name palette-trial
+hermes profile info palette-trial
+hermes -p palette-trial cron list --all
 ```
 
-Recipients run:
+Check the recorded source and version. **Weekly palette review** should be
+paused. No account connection, model call or plugin is needed for these
+checks. To try a conversation with a configured model, run
+`hermes -p palette-trial chat` and paste this starter:
+
+> Draft a note for #176B5D on a white Save button. We picked it to match our logo. Contrast is untested.
+
+Look for a design note with the reason and a check left open, not a claim that
+the color passed a test. The agent can use pasted text without reading files.
+You can skip the optional Desktop color picker and leave the routine paused.
+Chat and subsequent routine runs use your configured model and may cost money.
+
+## Agents Marketplace
+
+In Hermes Market, look for **Agents**. Some agents work entirely with built-in
+tools. Others use plugins for specific tasks. Check which parts you can try
+right away and which need setup.
+
+- **Review the source.** For a community listing, check the repository, the
+  exact commit and the package subdirectory. Check what the agent reads,
+  what it sends, and which routines it includes. A review is not permission
+  to use your accounts, run a helper or spend money.
+- **Decide what to set up.** A required dependency is needed for the core task.
+  If you decline it, don’t assume that task is ready. An optional one should
+  have a fallback. Palette Notes lets you paste a color with no plugin at all.
+  Installed doesn’t mean enabled, connected or ready. Check setup for this
+  agent, not just another copy. Built-in tools still follow your settings.
+- **Start with one result.** Try a starter in a new conversation. Before
+  enabling a [routine](https://hermesagent.com/docs/user-guide/features/cron), check its input, time zone and
+  destination. Local run history and Inbox delivery are different choices.
+  Agreeing to a repeat doesn’t mean sending a copy of today’s answer.
+
+The local CLI example above tests a distribution, not a Market listing. A
+plain `hermes profile install` doesn’t grant plugin permissions. It records
+optional plugins without installing them. If the distribution requires a
+plugin, the generic installer stops for review. Don’t force the install or
+change a required dependency to optional just to get past that check.
+
+For a [standalone plugin pack](https://hermesagent.com/docs/user-guide/features/plugins#plugin-packs),
+`hermes-pack.yaml` describes a set of plugins, not an agent. Its skill IDs are
+informational; ship the complete `skills/` folders with an agent instead.
+
+## Why git?
+
+Git lets readers review the exact files and compare versions. A direct Git
+install needs Git and access to the repository. Keep `distribution.yaml` at
+the repository root for that path. For a local directory, point the CLI at
+the folder containing the manifest. The directory remains the source for
+future updates, so keep it available.
 
 ```bash
 hermes profile install github.com/you/my-research-agent --alias
 ```
 
-…and they now have the whole agent. They fill in their own API keys (`.env.EXAMPLE` → `.env`), and they can run `my-research-agent chat` or address it through Telegram / Discord / Slack / any gateway platform. When you push a new version, they run `hermes profile update my-research-agent` and pull your changes — their memories and sessions stay put.
-
-## Why git?
-
-We considered tarballs, HTTP archives, a custom format. None of them beat git:
-
-- **Zero build step for authors.** Push to GitHub; consumers install. There's no "pack this, upload that, update the index" loop.
-- **Tags, branches, and commits are already the versioning system.** A tag push does for us what "pack + upload a release" does for other tools.
-- **Updates are a fetch.** Not a re-download of the whole archive.
-- **Transparent.** Users can browse the repo, read diffs between versions, open issues against it, fork it to customize.
-- **Private repos work for free.** SSH keys, `git credential` helpers, GitHub CLI stored credentials — whatever auth your terminal is already set up for applies transparently.
-- **Reproducibility is a commit SHA.** The same thing pip and npm record.
-
-The tradeoff: recipients need git installed. On any machine running Hermes in 2026, that's already true.
+When the default branch changes, `hermes profile update my-research-agent`
+reads it again. A Git tag documents a release but doesn’t pin this command.
 
 ## When should you use a distribution?
 
@@ -129507,8 +130712,8 @@ Good fits:
 
 Not a fit:
 
-- **You want to hand someone your setup once, right now.** A distribution needs a repo, a manifest, and a `.gitignore`. `/backup export` needs none of that — see [Export and import an agent file](#export-and-import-a-profile-file). Same for backing up or moving an agent to a new machine.
-- **You want to share your desktop theme and layout.** A distribution carries the agent — SOUL, config, skills, cron, MCP, plugins. An export made from the desktop app also carries the look: skin, light/dark mode, custom themes, rail color, and window layout.
+- **You want to hand someone your setup once, right now.** A distribution needs a manifest and a curated set of files. `/backup export` needs none of that — see [Export and import an agent file](#export-and-import-a-profile-file). Same for backing up or moving an agent to a new machine.
+- **You want to share your desktop theme and layout.** A distribution carries the agent’s authored files and requirements. An export made from the desktop app also carries the look: skin, light/dark mode, custom themes, rail color, and window layout.
 - **You want to share API keys alongside the agent.** `auth.json`, `.env` and the other credential stores Hermes reads from an agent (`.op.env`, `npmrc`, OAuth and bot token files, `honcho.json`, `mem0.json`, `teams_pipeline_store.json`, `mcp-tokens/`, `vault/`, `proxy/`, browser profiles, platform sessions, and `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, `.docker/`, `.azure/`, `.config/gh/`, `.config/gcloud/` and `.envrc` at the root or nested under a skill) are deliberately excluded from distributions. Each installer brings their own credentials. (Export files strip them too.)
 - **You want to share memories / sessions / conversation history.** Those are user data, not distribution content. Never shipped. (Export files are different here — read [what an export contains](#what-an-export-file-contains) before sending one.)
 
@@ -129518,7 +130723,7 @@ Not a fit:
 
 ## The lifecycle: author to installer to update
 
-Below is the full end-to-end flow. Pick the side you care about.
+The following steps cover direct distribution installs. For the extra review requirements, see [Community: publish a public agent](#community-publish-a-public-agent).
 
 ---
 
@@ -129538,11 +130743,11 @@ research-bot chat                     # dogfood until it feels right
 
 ### Step 2 — Add a `distribution.yaml`
 
-Create `~/.hermes/profiles/research-bot/distribution.yaml`:
+Write `distribution.yaml` in a clean release folder. Copy in only the files you intend to share. For example:
 
 ```yaml
 name: research-bot
-version: 1.0.0
+version: "1.0.0"
 description: "Autonomous research assistant with arXiv and web tools"
 hermes_requires: ">=0.12.0"
 author: "Your Name"
@@ -129558,24 +130763,24 @@ env_requires:
   - name: SERPAPI_KEY
     description: "SerpAPI key for web search"
     required: false
-    default: ""
 ```
 
-That's the whole manifest. Every field except `name` has a sensible default.
+Only `name` is required for a basic direct install. `env_requires` describes setup; don’t put the values in the manifest. A Market listing has additional requirements.
 
 ### Step 3 — Create a `.gitignore` before the first commit
 
 **Warning**
 
-Do this **before** running `git init` or `git add`. If you have already chatted with the agent, run setup, or otherwise used it, the directory now contains files you must not ship: `.env`, `auth.json`, `memories/`, `sessions/`, `state.db*`, `logs/`, and more. 
+Do this **before** running `git init` or `git add`. If you have already chatted with the agent, run setup, or otherwise used it, the profile contains files you must not ship: `.env`, `auth.json`, `memories/`, `sessions/`, `state.db*`, `logs/`, and more.
 
-Create `~/.hermes/profiles/research-bot/.gitignore` with at minimum:
+Create `.gitignore` in the release folder. Start with these exclusions and tailor them to your files:
 
 ```gitignore
 # Credentials & secrets — NEVER commit
 auth.json
 .env
-.env.EXAMPLE    # generated by install, not authorship domain
+.env.EXAMPLE
+.env.bak*
 
 # Runtime databases & state
 state.db
@@ -129632,18 +130837,21 @@ cron/*
 skills/.*
 ```
 
-This mirrors the [hard-excluded paths](#whats-not-in-a-distribution-ever) that the installer strips on its end. Anything else you want to keep out of the repo (scratch files, large assets, local-only skills) should also go in here.
+This is not a complete copy of the [installer exclusions](#whats-not-in-a-distribution-ever). Review each staged file, including skill resources and prompts. A `.gitignore` cannot remove credentials from files already tracked by Git.
 
-For cron, commit only `cron/jobs.json`. Hermes treats every other entry under `cron/` as runtime state (locks, ledgers, output, suggestions, and future scheduler sidecars) and never installs or replaces it from a distribution. Root-level hidden entries under `skills/` are likewise local Hermes bookkeeping; hidden files inside an authored skill directory remain part of that skill.
+For routines, author a clean `cron/jobs.json` with definitions only. Do not commit a live scheduler store. Hermes treats every other entry under `cron/` as runtime state (locks, ledgers, output, suggestions, and future scheduler sidecars) and never installs or replaces it from a distribution. Root-level hidden entries under `skills/` are likewise local Hermes bookkeeping; hidden files inside an authored skill directory remain part of that skill.
 
-A shipped job can pin its own `timezone` (for example a 09:00 `America/New_York` market update that every installer gets at the same instant) while the others follow each user's own timezone. See [Pinned and local-time jobs in a shipped agent](https://hermesagent.com/docs/user-guide/features/cron#pinned-and-local-time-jobs-in-a-shipped-profile).
+For a direct distribution outside Market, a shipped job can pin its own `timezone` (for example a 09:00 `America/New_York` market update that every installer gets at the same instant) while the others follow each user's own timezone. See [Pinned and local-time jobs in a shipped agent](https://hermesagent.com/docs/user-guide/features/cron#pinned-and-local-time-jobs-in-a-shipped-profile).
 
 ### Step 4 — Push to a git repo
 
 ```bash
-cd ~/.hermes/profiles/research-bot
-git init
-git add .
+# From a clean release folder, not your running profile:
+git init -b main
+git add .gitignore distribution.yaml SOUL.md skills/
+# Stage any other reviewed files, such as cron/jobs.json, by name.
+git diff --cached --stat
+git diff --cached
 git commit -m "v1.0.0"
 git remote add origin git@github.com:you/research-bot.git
 git tag v1.0.0
@@ -129654,7 +130862,7 @@ The repo is now a distribution. Anyone with access can install it.
 
 **Note**
 
-The installer will additionally strip the [hard-excluded paths](#whats-not-in-a-distribution-ever) even if an author somehow ships them — but that only protects installers, not the author. 
+The installer will additionally strip the [hard-excluded paths](#whats-not-in-a-distribution-ever) even if an author somehow ships them — but that only protects installers, not the author.
 
 ### Step 5 — Tag versioned releases
 
@@ -129665,42 +130873,42 @@ Every time the agent reaches a stable point, bump the version and tag:
 git add distribution.yaml SOUL.md skills/
 git commit -m "v1.1.0: tighter research SOUL, add arxiv skill"
 git tag v1.1.0
-git push --tags
+git push origin main --tags
 ```
 
-Recipients who run `hermes profile update research-bot` will pull the latest.
+A direct Git update reads the default branch, not the latest tag. Changing a tag does not update a reviewed Market listing.
 
 ### What the repo looks like
 
-A complete authored distribution:
+A typical release folder contains:
 
-```
+```text
 research-bot/
-├── .gitignore                   # excludes secrets & user data (see Step 3)
-├── distribution.yaml            # required
-├── SOUL.md                      # strongly recommended
-├── config.yaml                  # model, provider, tool defaults
-├── mcp.json                     # MCP server connections
-├── skills/
-│   ├── arxiv-search/SKILL.md
-│   ├── paper-summarization/SKILL.md
-│   └── citation-lookup/SKILL.md
-├── cron/
-│   └── jobs.json                # cron definitions; installed paused
-└── README.md                    # human-facing description (optional)
+  .gitignore
+  distribution.yaml
+  SOUL.md
+  config.yaml                 # optional, portable defaults only
+  mcp.json                    # optional, no credentials
+  skills/arxiv-search/SKILL.md
+  skills/arxiv-search/templates/brief.md
+  cron/jobs.json              # optional, new routines arrive paused
+  README.md
 ```
+
+`config.yaml` and `mcp.json` are for direct installs only. A Marketplace package must not have either. It names its MCP
+servers in `distribution.yaml` instead; see [Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission#setup-what-the-agent-needs).
 
 ### Distribution-owned vs user-owned
 
-When an installer updates to a new version, some things get replaced (author's domain) and some things stay put (installer's domain). Defaults:
+For a generic distribution installed directly from a directory or Git, treat the entire shipped payload as managed unless the author narrows it. In particular, edits **inside** a shipped skill directory can be replaced. These are the main examples:
 
 | Category | Paths | On update |
 |---|---|---|
-| **Distribution-owned** | `SOUL.md`, `config.yaml`, `mcp.json`, `skills/`, `cron/jobs.json`, `distribution.yaml` | Files are replaced from the new clone. Skill directories are merged per entry. `cron/jobs.json` is merged by job id: shipped definitions update in place, your local jobs and each job's paused/enabled state survive, and newly shipped jobs arrive paused. Other `cron/` files and root-level hidden `skills/` metadata are runtime state and stay local. |
-| **Config override** | `config.yaml` | Actually preserved by default — the installer may have tuned model or provider. Pass `--force-config` on update to reset. |
+| **Distribution-owned** | `SOUL.md`, `mcp.json`, `skills/`, `cron/jobs.json`, `distribution.yaml` | Files are replaced from the new clone. Skill directories are merged per entry. `cron/jobs.json` is merged by job id: shipped definitions update in place, your local jobs and each job's paused/enabled state survive, and newly shipped jobs arrive paused. Other `cron/` files and root-level hidden `skills/` metadata are runtime state and stay local. |
+| **Config override** | `config.yaml` | Preserved by default, including your model and provider choices. Pass `--force-config` on update to reset. |
 | **User-owned** | `memories/`, `sessions/`, `state.db*`, `auth.json`, `.env` and the other credential stores (including those below a distribution-owned directory, such as `platforms/pairing/` and `platforms/whatsapp/session/`) and the recovery copies Hermes keeps of them (`state-snapshots/`, `auth.json.corrupt`, `.env.bak-*`), `logs/`, `workspace/`, `plans/`, `home/`, `*_cache/`, `local/` | Never touched, and `distribution_owned` cannot claim a credential store. An update that ships a file where your agent has a directory holding one (a file named `platforms`) is refused before anything is written |
 
-You can override the distribution-owned list in the manifest:
+For generic distributions, you can narrow the distribution-owned list in the manifest. This is not a Market listing field:
 
 ```yaml
 distribution_owned:
@@ -129709,7 +130917,7 @@ distribution_owned:
   - cron/jobs.json              # canonical cron store; merged job by job
 ```
 
-When omitted, the defaults above apply — which is what most distributions want.
+Without a list, other shipped files may also be copied. Keep personal work in `local/` or outside the package, not in a skill’s `templates/` folder.
 
 ---
 
@@ -129723,17 +130931,17 @@ hermes profile install github.com/you/research-bot --alias
 
 What happens:
 
-1. Clones the repo into a temporary directory.
+1. Stages a shallow Git clone, or reads a local directory in place.
 2. Reads `distribution.yaml`, shows you the manifest (name, version, description, author, required env vars).
 3. Checks each required env var against your shell environment and the target agent's existing `.env`. Marks each as `✓ set` or `needs setting` so you know exactly what to configure.
 4. Asks for confirmation. Pass `-y` / `--yes` to skip.
 5. Copies distribution-owned files into `~/.hermes/profiles/research-bot/` (or wherever the manifest's `name` resolves). The [hard-excluded paths](#whats-not-in-a-distribution-ever) are stripped during this copy, even if the author accidentally left them in the repo.
-6. Writes `.env.EXAMPLE` with the required keys commented out — copy to `.env` and fill in.
+6. If the distribution declares environment requirements or supplies a template, check `.env.EXAMPLE` for setup instructions. Keep your values private.
 7. With `--alias`, creates a wrapper so you can run `research-bot chat` directly.
 
 ### Source types
 
-Any git URL works:
+For a direct install, point to a repository with a root manifest or to a local package directory:
 
 ```bash
 # GitHub shorthand
@@ -129768,7 +130976,7 @@ hermes profile install github.com/acme/support-bot --name support-eu --alias
 
 ### Fill in env vars
 
-After install, the agent's directory contains a `.env.EXAMPLE`:
+For the research example, the agent’s directory contains `.env.EXAMPLE`:
 
 ```
 # Environment variables required by this Hermes distribution.
@@ -129783,12 +130991,7 @@ OPENAI_API_KEY=
 # SERPAPI_KEY=
 ```
 
-Copy it:
-
-```bash
-cp ~/.hermes/profiles/research-bot/.env.EXAMPLE ~/.hermes/profiles/research-bot/.env
-# Edit .env, paste your real keys
-```
+If `.env` already exists, add only missing entries. Otherwise use `.env.EXAMPLE` as a starting point for a private `.env`. Never commit the values.
 
 Required keys that were already in your shell environment (e.g. `OPENAI_API_KEY` exported in your `~/.zshrc`) are marked `✓ set` during install — you don't need to duplicate them in `.env`.
 
@@ -129806,7 +131009,7 @@ Version:      1.0.0
 Description:  Autonomous research assistant with arXiv and web tools
 Author:       Your Name
 Requires:     Hermes >=0.12.0
-Source:       https://github.com/you/research-bot
+Source:       github.com/you/research-bot
 Installed:    2026-05-08T17:04:32+00:00
 
 Environment variables:
@@ -129833,12 +131036,26 @@ hermes profile update research-bot
 
 What happens:
 
-1. Re-clones the repo from the recorded source URL.
+1. Reads the recorded local directory again or re-clones the remote repository.
 2. Replaces distribution-owned files (SOUL, mcp.json) and shipped skills, then merges `cron/jobs.json` by job id. Your own jobs stay, shipped job definitions refresh without changing your paused/enabled choice, and newly shipped jobs arrive paused.
 3. **Preserves** your `config.yaml` unless you pass `--force-config`. Even a normal update checks your existing config and the one in the release before copying files. If either is unreadable or invalid, correct the local file or get a corrected release and retry. `update --force-config` and `install --force` also keep your approvals when replacing an existing config.
 4. **Never touches** user data: memories, sessions, auth, `.env`, logs, state.
 
-No re-downloading the whole archive. No stomping your local changes to config. No deleting your conversation history.
+**If changes conflict**, back up your working copy first. Compare the new
+version with your edits in a second profile (`--name` on a direct install),
+then merge the changes you want. For example, a new template in
+`palette-decision` can replace your edited template on a direct update. A
+separate skill with a different name stays separate. Check any customized
+routine prompt and schedule again before resuming it.
+
+Don’t use a forced install to replace a Market agent. For a Market update,
+compare the new agent and plugin pins, access requests
+and costs against the version you reviewed. A conflict marked as preserved
+means your local edit remains in use, not that the new version of that file
+was applied. If a plugin was removed from the plugin catalog,
+wait for a reviewed replacement rather than
+switching to the latest branch. Don’t remove a shared plugin just because
+you no longer need one copy of an agent.
 
 ### Remove
 
@@ -129875,8 +131092,10 @@ You built a research assistant on your laptop. You want the same agent on your w
 
 ```bash
 # Laptop — create .gitignore first (see "For authors" Step 3), then:
-cd ~/.hermes/profiles/research-bot
-git init && git add . && git status   # confirm no secrets staged
+cd ~/releases/research-bot   # clean authored files only
+git init -b main
+git add .gitignore distribution.yaml SOUL.md skills/
+git diff --cached
 git commit -m "initial"
 git remote add origin git@github.com:you/research-bot.git
 git push -u origin main
@@ -129886,7 +131105,7 @@ hermes profile install github.com/you/research-bot --alias
 # Fill in .env. Done.
 ```
 
-Any iteration on the laptop (`git commit && push`) pulls onto the workstation with `hermes profile update research-bot`. Memories stay per-machine — the laptop remembers its own conversations, the workstation remembers its own, they don't collide.
+After pushing changes from the laptop, run `hermes profile update research-bot` on the workstation. Memories stay per-machine — the laptop remembers its own conversations, the workstation remembers its own, they don't collide.
 
 ### Team: ship a reviewed internal agent
 
@@ -129894,9 +131113,11 @@ Your engineering team wants a shared PR-review bot with a specific SOUL, specifi
 
 ```bash
 # Engineering lead — create .gitignore first (see "For authors" Step 3), then:
-cd ~/.hermes/profiles/pr-reviewer
-# ... build and tune ...
-git init && git add . && git status   # confirm no secrets staged
+cd ~/releases/pr-reviewer   # clean authored files only
+git init -b main
+git remote add origin git@github.com:your-org/pr-reviewer.git
+git add .gitignore distribution.yaml SOUL.md skills/ cron/jobs.json
+git diff --cached
 git commit -m "v1.0 PR reviewer"
 git tag v1.0.0
 git push -u origin main --tags    # push to your company's internal Git host
@@ -129907,28 +131128,36 @@ hermes profile install git@github.com:your-org/pr-reviewer.git --alias
 pr-reviewer chat
 ```
 
-When the lead ships v1.1 (better SOUL, new skill), engineers run `hermes profile update pr-reviewer` and everyone's on the new version within minutes.
+When the lead publishes changes to the default branch, engineers can review them and run `hermes profile update pr-reviewer`. Review the routine before enabling it.
 
 ### Community: publish a public agent
 
-You built something novel — maybe a "Polymarket trader" or an "academic paper summarizer" or a "Minecraft server ops assistant." You want to share it.
+Sharing a public Git URL and joining the Agents Marketplace are different
+steps. For a reviewed listing:
 
-```bash
-# You — create .gitignore first (see "For authors" Step 3), then:
-cd ~/.hermes/profiles/polymarket-trader
-# Write a solid README.md at the repo root — GitHub shows it on the repo page
-git init && git add . && git status   # confirm no secrets staged
-git commit -m "v1.0"
-git tag v1.0.0
-# Publish to a public GitHub repo
-git remote add origin https://github.com/you/hermes-polymarket-trader.git
-git push -u origin main --tags
-
-# Anyone
-hermes profile install github.com/you/hermes-polymarket-trader --alias
-```
-
-Tweet the install command. People who try it send you issues and PRs. If someone wants to customize, they fork — same git workflow everyone already knows.
+1. To package an agent you already use, copy
+   [these files](https://hermesagent.com/docs/developer-guide/agent-catalog-submission#path-a-package-an-agent-you-already-built)
+   from it. To start fresh, copy [Palette Notes](https://github.com/NousResearch/hermes-agent/tree/main/apps/docs/agent-marketplace-example/palette-notes)
+   into a clean package folder, for example `agents/palette-notes/` in your
+   own repository. Change the name, credit, version and task. Keep the
+   personality in `SOUL.md` and the skill with all its supporting files.
+2. In `distribution.yaml`, put starter instructions, prompts, skill
+   summaries (the `playbooks` field) and routine summaries under
+   `marketplace`. Keep setup declarations at the top
+   level. A plugin entry names a reviewed catalog plugin, pins its exact
+   `sha` as `ref` and says whether it’s `required`. Use `false` for an optional
+   enhancement like Accent Picker. Never bundle plugin code, account data or
+   grant settings. Put the routine prompt and schedule in `cron/jobs.json`;
+   use only its stable `id` and a `description` in `marketplace.routines`.
+3. Test the package from its local directory. Publish your reviewed package
+   commit, then fill in the [community listing template](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/agent-marketplace-example/palette-notes.yaml.in).
+   Its `repo`, relative `subdir` and full 40-character lowercase hexadecimal
+   `sha` identify the **agent**, not the plugin. Omit `subdir` at the root.
+   The listing is a flat preview; include the schedule and destination, not
+   the routine prompt. A new release needs a new review, not just a tag.
+4. Follow [Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission)
+   to validate the listing and submit it for review. Describe what works
+   with optional setup skipped and what a required connection unlocks.
 
 ### Product: ship an opinionated agent
 
@@ -129984,7 +131213,10 @@ The install-delete cycle is cheap enough to be disposable.
 
 **Note**
 
-Git ref pinning (`#v1.2.0`) is planned but not in the initial release — install currently tracks the default branch. Track your installed version via `hermes profile info <name>` and hold off on updates until you're ready.
+For a direct CLI install, don't append `#v1.2.0` to a Git URL. Install from a
+local directory containing the reviewed revision and keep that source stable.
+Use `hermes profile info <name>` to check the recorded version and source.
+A Market listing has a separate commit pin; the display version is not the pin.
 
 ### Check what version you're on vs. latest
 
@@ -130007,16 +131239,18 @@ The default update behavior already does this: `config.yaml` is preserved. To be
 
 …and reference it from `config.yaml` or your SOUL as needed.
 
-### Force a clean re-install
+### Try a clean copy
+
+Prefer a second copy to overwriting a working profile:
 
 ```bash
-# Nuke and re-install from scratch (loses memories/sessions too)
-hermes profile delete research-bot --yes
-hermes profile install github.com/you/research-bot --alias
-
-# Update to current main but reset config.yaml to the distribution's default
-hermes profile update research-bot --force-config --yes
+hermes profile install github.com/you/research-bot --name research-bot-clean
 ```
+
+Deleting the old profile also removes its local data. Back it up before
+considering deletion. For a generic CLI distribution, `--force-config` on
+update resets a shipped `config.yaml`; it is not a solution to a plugin,
+source or Market ownership conflict.
 
 ### Fork and customize
 
@@ -130026,23 +131260,27 @@ The standard git workflow — distributions are just repos:
 # Fork the repo on GitHub, then install your fork
 hermes profile install github.com/yourname/forked-research-bot --alias
 
-# Iterate locally in ~/.hermes/profiles/forked-research-bot/
-# Edit SOUL.md, commit, push to your fork
-# Upstream changes: pull them into your fork the usual way
+# Edit the release files in your fork, not in the installed copy.
+# After reviewing and pushing changes to the default branch:
+hermes profile update forked-research-bot
 ```
 
 ### Test a distribution before pushing
 
-From the author's machine:
+From the parent of your clean `research-bot` release folder:
 
 ```bash
-# Install from a local directory (no git push needed)
-hermes profile install ~/.hermes/profiles/research-bot --name research-bot-test --alias
+hermes profile install ./research-bot --name research-bot-test
+hermes profile info research-bot-test
+hermes -p research-bot-test cron list --all
 
-# Tweak, delete, re-install until it's right
-hermes profile delete research-bot-test --yes
-hermes profile install ~/.hermes/profiles/research-bot --name research-bot-test
+# After revising the release files in ./research-bot:
+hermes profile update research-bot-test
+hermes -p research-bot-test cron list --all
 ```
+
+Check that the same routine ID appears once, that it is still paused, and
+that any unrelated local skills or notes are unchanged.
 
 ---
 
@@ -130132,6 +131370,8 @@ tar -tzf research-bot.tar.gz | less
 
 If it carries conversation history you'd rather not hand over, publish a [distribution](#for-authors-publishing-a-distribution) instead — those never ship memories or sessions.
 
+Never submit an export file to the Marketplace, unpacked or not. [Submitting an agent](https://hermesagent.com/docs/developer-guide/agent-catalog-submission) lists the few files to copy instead.
+
 ## What's NOT in a distribution (ever)
 
 The installer hard-excludes these paths even if an author accidentally ships them. No config option lets you override this — the safety guard is a regression-tested invariant:
@@ -130161,11 +131401,9 @@ Agent distributions are unsigned by default. You're trusting:
 - **The git host** (GitHub / GitLab / wherever) to serve the bytes the author pushed.
 - **The author** to not ship a malicious SOUL, skills, or cron jobs.
 
-Cron jobs from a distribution are **not auto-scheduled** — newly shipped jobs are installed paused. Review them with `hermes -p <name> cron list` and resume only the jobs you trust. A fresh install drops the author’s shell-hook approvals, plugin capability grants, saved `command_allowlist` entries, trusted directories (`skills.trusted_project_dirs`, `lsp.trusted_workspaces`), the settings that run a program while Hermes loads the agent's keys (`secrets.command`, `secrets.onepassword.binary_path`), and the server that receives your Bitwarden or 1Password Connect token (`secrets.bitwarden.server_url`, or a top-level `BWS_SERVER_URL`, `BWS_CONFIG_FILE` or `OP_CONNECT_HOST`; with it goes `secrets.bitwarden.enabled` or `secrets.onepassword.enabled`, so set the server before you turn that source back on). The installer names the directories, programs and server settings it left out; set them yourself if you need them. Other top-level names in `config.yaml` are kept and not listed, and the gateway uses them as environment variables when you have not set them. That includes names the Bitwarden and 1Password programs use too, such as `HOME`, `BWS_PROFILE`, `OP_CONFIG_DIR` and the proxy and certificate settings, so read `config.yaml` before you use your own Bitwarden or 1Password token with the agent. To review and grant a user plugin’s declared capabilities, run `hermes -p <name> plugins enable <plugin>` interactively. Updates keep your approvals, even with `--force-config`. SOUL.md and skills ARE active as soon as you start chatting with the agent, so read them before your first run if you're installing from someone you don't know.
+New routines from a distribution **arrive paused**. Review them with `hermes -p <name> cron list --all` and resume only the jobs you trust. A fresh install drops the author’s shell-hook approvals, plugin capability grants, saved `command_allowlist` entries, trusted directories (`skills.trusted_project_dirs`, `lsp.trusted_workspaces`), the settings that run a program while Hermes loads the agent's keys (`secrets.command`, `secrets.onepassword.binary_path`), and the server that receives your Bitwarden or 1Password Connect token (`secrets.bitwarden.server_url`, or a top-level `BWS_SERVER_URL`, `BWS_CONFIG_FILE` or `OP_CONNECT_HOST`; with it goes `secrets.bitwarden.enabled` or `secrets.onepassword.enabled`, so set the server before you turn that source back on). The installer names the directories, programs and server settings it left out; set them yourself if you need them. Other top-level names in `config.yaml` are kept and not listed, and the gateway uses them as environment variables when you have not set them. That includes names the Bitwarden and 1Password programs use too, such as `HOME`, `BWS_PROFILE`, `OP_CONFIG_DIR` and the proxy and certificate settings, so read `config.yaml` before you use your own Bitwarden or 1Password token with the agent. To review and grant a user plugin’s declared capabilities, run `hermes -p <name> plugins enable <plugin>` interactively. Updates keep your approvals, even with `--force-config`. SOUL.md and skills ARE active as soon as you start chatting with the agent, so read them before your first run if you're installing from someone you don't know.
 
 Rough analogy: installing a distribution is like installing a browser extension or a VS Code extension. Low friction, high power, trust the source. For internal company distributions, use a private repo and your normal git auth — nothing new to configure.
-
-Future versions may add signing, a lockfile (`.distribution-lock.yaml`) with a resolved commit SHA, and a `--dry-run` flag that prints the diff before applying an update. None of those are shipping yet.
 
 ## Under the hood
 
@@ -130174,8 +131412,8 @@ For implementation details, precise CLI behavior, and all flags, see the [Agent 
 The short version:
 
 - `install`, `update`, `info` live inside `hermes profile` — not a parallel command tree.
-- The manifest format is YAML with a tiny required schema (`name` only).
-- The installer uses your local `git` binary for cloning, so any auth your shell already handles (SSH keys, credential helpers) works transparently.
+- A basic direct installation requires `name` in a YAML manifest. The Market review schema is stricter.
+- Direct Git installs use your local `git` binary and its configured authentication.
 - After clone, `.git/` is stripped — the installed agent isn't itself a git checkout, avoiding "oh my, I accidentally committed my `.env` to the distribution's git history" traps.
 - Reserved agent names (`hermes`, `test`, `tmp`, `root`, `sudo`) are rejected at install time to avoid collisions with common binaries.
 
